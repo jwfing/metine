@@ -148,8 +148,13 @@
   - 未解决：未实现。
     - 现有 GEMM（`quant_act` → `gemm_q4`）激活是 int8。A17 实测其 logits 与逐 token fp32 路径相差约 1%，部分提示 256 个 token 内贪心分叉；用它判定接受，推测输出与逐 token 贪心不能逐字相同（PRD 5.5）。
     - 现有 MTP 验证用 fp32 批量 GEMV，logits 最大差 1.9e-4（bench/mtp.md T3.2），`check_spec.py` 256/256 一致；nb = 8 为 235 ms。
-    - 未探索的路线：激活不量化的矩阵乘验证（fp16 输入的 `matmul2d`，或 fp32 的 simdgroup 矩阵 / 权重只解码一次的批量 GEMV）。fp32 标量乘加的算力下限约每 token 8.3 ms（bench/mtp.md），nb = 8 约 66 ms；fp16 的精度是否满足 PRD 5.5 未测。DFlash2 草稿也未实现。
+    - 其它验证路线：激活不量化的矩阵乘验证（fp16 输入的 `matmul2d`，或 fp32 的 simdgroup 矩阵 / 权重只解码一次的批量 GEMV）。fp32 标量乘加的算力下限约每 token 8.3 ms（bench/mtp.md），nb = 8 约 66 ms；fp32 simdgroup 矩阵未试。fp16 与批量 GEMV 的实测见下。
     - 本轮试了 fp32 批量 GEMV 按 K 方向每段 512 把各 token 输入放进线程组内存（线程组由 64 线程、8 行改为 256 线程、32 行；nb ≠ 4 时读输入降到约 1/8）：`build/verify_bench` nb = 2 / 5 / 8 由 64.6 / 124.6 / 235.0 ms 变为 72.9 / 147.0 / 290.0 ms，更慢，已撤回。这次同时改了线程组大小、每组行数与分段屏障，减少读输入没有带来收益，不能确定瓶颈在哪一项；nb = 8 仍是标量算力下限（约 66 ms）的约 3.6 倍，原因未定位。
+    - fp16 激活的 `matmul2d` 验证：临时实现 `half_act` + `gemm_q4_f16`（A 为 half、B 为 int4b、float 累加），已撤回。
+      - 精度：`batch_test` 的 GEMM 预填充对逐 token 路径 logits 最大差 0.0020（int8 为 0.104，fp32 批量 GEMV 为 1.35e-4–1.9e-4），argmax 相同。
+      - 速度：pp9 50.3、pp16 88.2、pp512 335.8、pp2048 308.2 tok/s（int8 为 59.1、103.7、402、355）。GEMM 按 64 行分块，8 行与 9 行成本相近，按 pp9 估 9 个 token 约 179 ms（预填充 8 行以下走 GEMV）。
+      - 估计：DFlash2 每轮 6.1 个 token、起草约 14 ms（bench/mtp.md），逐行 lm_head 按 5 ms 估，约 (179 + 14 + 5) / 6.1 ≈ 32.5 ms/token，约 30.8 tok/s。与 MTP 实测 28.5–30.5 持平，未必更快；未计逐位置状态保存，偏乐观。
+      - 据此估计，DFlash2 草稿未实现。只有 int8 路径估计更快，但不能保证输出一致。
   - 本轮实测：GEMM 预填充 9 个 token 152 ms（pp9 59.1 tok/s）、16 个 token 154 ms（pp16 103.7 tok/s）；DFlash 草稿是 DFlash2（5 层、hidden 5120、块内动态卷积、16 候选的选择器格，Q8_0 约 2 GB，llama.cpp `src/models/dflash2.cpp`）。按 bench/mtp.md 的接受长度估约 36 tok/s，前提是验证走 GEMM。
   - DeltaNet 回滚不是障碍：验证时把投影写入 `L.hist`，部分接受时用 `encode_deltanet` 从旧状态重算前 a + 1 个 token（与 MTP 路径相同）。
 
