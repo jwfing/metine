@@ -1,0 +1,36 @@
+# Inkling 2 Mini：m5e 与 oMLX 对比
+
+2026-11-25，本机 M5 Pro 48 GB，m5e 提交 5feddb0，oMLX 0.8.3（`/Applications/oMLX.app`）。
+
+## 结果
+
+| 指标 | m5e | oMLX | m5e / oMLX |
+|---|---|---|---|
+| 预填充，501 个 token | 314 tok/s | 875–889 tok/s | 0.36 |
+| 预填充，1937 个 token | 312 tok/s | 1048–1065 tok/s | 0.30 |
+| 预填充，3853 个 token | 309 tok/s | 1052–1054 tok/s | 0.29 |
+| 逐 token 解码 | 50.4 tok/s | 35.2 tok/s | 1.43 |
+| 推测解码，代码提示 | 55.2 tok/s | 43.6–46.0 tok/s | 1.23 |
+| 推测解码，长文提示 | 41.4 tok/s | 31.8–35.5 tok/s | 1.23 |
+
+- 推测解码两行两边的测法与 token 区间不同（见“方法”），比值只作参考。
+- m5e 推测解码：DSpark，草稿长度 2；代码提示每轮 2.34 个 token，长文提示每轮 1.74 个。
+- oMLX 推测解码：日志显示 MTP 路径与模型自带的 DSpark 草稿（`Inkling 2 DSpark drafter loaded`、`DFlash drafter attached`、`MTP path activated`）。日志里每轮 1.82–2.10 个 token（`tok/cycle`），分不出属于哪个提示；它与 m5e 的“每轮 token”是否同口径未核对。
+- m5e 在长文提示上推测解码慢于逐 token 解码（41.4 对 50.4）。oMLX 在长文提示上推测解码不比逐 token 快，两次相差较大（31.8 与 35.5，逐 token 35.2）。
+
+## 方法
+
+- 预填充与逐 token 解码：两边都走 OpenAI 兼容的 `/v1/chat/completions`，同一个测量脚本，温度 0，非流式。
+  - 预填充：每次用不同的随机词提示（避免缓存命中），`max_tokens` 为 1，按整个请求的耗时计算，每种长度 3 次。
+  - 逐 token 解码：同一提示（长文：“Write a long, detailed essay about the history of the Roman Empire.”；代码：PRD 的 ISO 8601 提示）分别生成 128 与 256 个 token（代码为 32 与 256），用两次耗时之差除以多出的 token 数，抵消预填充与 HTTP 开销，各 2 次。每次请求都生成满 `max_tokens`（脚本打印的是响应里的 `completion_tokens`，均为 `128->256`、`32->256`）。
+- 推测解码：oMLX 用上面的差分法（代码 32 → 256，长文 128 → 256）。m5e 服务端不支持 DSpark，用 `m5e run --temp 0 -n 256 --dspark <DSPARK Q8_0 gguf> --spec 2`，取日志里第 1 到 255 个 token 的解码速度（不含预填充）。两边的计时路径与 token 区间不同，这一行只作参考。
+- m5e：`m5e serve --models inkling=models/inkling-2-mini-m5w`。
+- oMLX：`omlx-cli serve --no-cache --headless --base-path <项目内临时目录>`，模型指向 `~/.omlx/models/inkling-2-mini`。逐 token 解码时在模型设置里关掉 `mtp_enabled`，日志里确认没有 `MTP path activated`。推测解码时打开 `mtp_enabled`，与本机 oMLX 对这个模型的设置相同。
+
+## 差异与限制
+
+- 权重：两边都来自同一份官方权重（oMLX 目录与官方 safetensors 都约 19.5 GB）。oMLX 稠密层是 bf16；专家按 oMLX `patches/inkling2/model.py` 以 MLX 的 `nvfp4`（组 16，U8 存 E4M3 尺度，另有每个专家的 F32 amax）与 `mxfp8`（组 32）读取，4 / 8 bit 码打包进 U32，即原生格式重新打包。m5e 的 m5w 稠密层转为 Q8_0，专家保留原生 NVFP4 / MXFP8 字节。
+- 每个 token 读的字节：按 A19，m5e 约 3.7 GB，稠密层 bf16 时约 5.4 GB，比值约 1.46，与逐 token 解码的 1.43 倍相近。逐 token 解码的差距大部分可以由这个格式差异解释。
+- 本文只比速度，没有比输出质量；m5e 把稠密层从 bf16 重量化为 Q8_0。
+- 解码与推测解码各只测 2 次；oMLX 推测解码在长文提示上两次相差约 11%。
+- 本机 oMLX 对这个模型默认开启推测解码；表中 oMLX 的逐 token 数字是关闭后测的。

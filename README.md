@@ -90,5 +90,5 @@ PRD 第 6 节的原目标中，Qwen 逐 token 解码（含“不低于最快现�
 ## 目录
 
 - `src/`：引擎（`qwen_gpu`、`inkling_gpu`、`gpu.mm` 运行时、`convert`、`server`、分词与模板、CPU 参考 `qwen_ref`、`inkling_ref`）；`src/kernels/*.metal`：GPU 内核。
-- `bench/`：基准工具与结果文档（`baseline.md`、`decode.md`、`mtp.md`、`prefill.md`、`regression.md`）。
+- `bench/`：基准工具与结果文档（`baseline.md`、`decode.md`、`mtp.md`、`prefill.md`、`regression.md`；与 oMLX 的对比见 `omlx.md`）。
 - `tests/`：单测与对照脚本。`docs/`：Inkling 实现说明、服务说明。
