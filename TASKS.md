@@ -118,7 +118,7 @@
 - [x] T7.1 HTTP 服务：OpenAI 兼容 `/v1/chat/completions`，流式，思考内容单独字段。
 - [x] T7.2 模型切换，单模型驻留，切换 < 3 秒。
 - [x] T7.3 工具调用格式。
-- [ ] T7.4 回归基准脚本，对比 llama.cpp 等。
+- [x] T7.4 回归基准脚本，对比 llama.cpp 等。
 - [ ] T7.5 README。
 - [ ] T7.6 验收：逐条实测 PRD 第 6 节全部指标（含 GPU 内存 ≤ 24 GB、加载 ≤ 3 秒、贪心一致性），结果写入 `bench/acceptance.md`。
 
