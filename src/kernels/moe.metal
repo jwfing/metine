@@ -271,33 +271,33 @@ kernel void moe_gather_half(device const float *x [[buffer(0)]], device const ui
     ((device half4 *)(xg + (ulong)i * p.y))[q] = half4(((device const float4 *)(x + (ulong)(list[i] / p.z) * p.y))[q]);
 }
 
-template <bool GATE, int TT, int TR, int SG>
+template <bool GATE>
 inline void moe_mm(device const uchar *w, device const uchar *s, device const float *factor, device const uint *offs, device const uint *list,
-                    device half *xg, device half *ag, device float *part, constant MoeParams &p, uint2 tg, uint t, threadgroup half *ws,
-                    threadgroup float *cs) {
+                   device half *xg, device half *ag, device float *part, constant MoeParams &p, uint2 tg, uint t, threadgroup half *ws) {
     using ext = dextents<int32_t, 2>;
-    constexpr uint NT = SG * 32;
+    constexpr int TR = GATE ? 32 : 64;
     const uint e = tg.y, begin = offs[e], end = offs[e + 1], row0 = tg.x * TR;
     if (begin == end) return;
     const uint wbytes = p.mx ? p.k : p.k / 2, sbytes = p.mx ? p.k / 32 : p.k / 16;
     const float f = p.mx ? 1.0f : factor[e];
-    tensor<device half, ext, tensor_inline> A(GATE ? xg : ag, ext(p.k, int(end + TT)), array<int, 2>{1, int(p.k)});
-    tensor<threadgroup half, ext, tensor_inline> W(ws, ext(64, TR), array<int, 2>{1, 64});
-    tensor<threadgroup float, ext, tensor_inline> C(cs, ext(TR, TT), array<int, 2>{1, TR});
-    constexpr auto desc = matmul2d_descriptor(TT, TR, 64, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
-    matmul2d<desc, execution_simdgroups<SG>> op;
-    for (uint e0 = begin; e0 < end; e0 += TT) {
-        const uint n = min(uint(TT), end - e0);
+    tensor<device half, ext, tensor_inline> A(GATE ? xg : ag, ext(p.k, int(end + 64)), array<int, 2>{1, int(p.k)});
+    tensor<threadgroup half, ext, tensor_inline> W0(ws, ext(64, TR), array<int, 2>{1, 64});
+    tensor<threadgroup half, ext, tensor_inline> W1(ws + 32 * 64, ext(64, TR), array<int, 2>{1, 64});
+    constexpr auto desc = matmul2d_descriptor(64, TR, 64, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroups<4>> op;
+    for (uint e0 = begin; e0 < end; e0 += 64) {
+        const uint n = min(64u, end - e0);
         auto a0 = A.slice(0, e0);
-        auto acc = op.template get_destination_cooperative_tensor<decltype(a0), decltype(W), float>();
+        auto acc = op.template get_destination_cooperative_tensor<decltype(a0), decltype(W0), float>();
+        auto acc_u = op.template get_destination_cooperative_tensor<decltype(a0), decltype(W0), float>();
 #pragma unroll
         for (uint16_t i = 0; i < acc.get_capacity(); ++i)
-            if (acc.is_valid_element(i)) acc[i] = 0;
+            if (acc.is_valid_element(i)) acc[i] = 0, acc_u[i] = 0;
         for (uint k0 = 0; k0 < p.k; k0 += 64) {
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            for (uint i = t; i < TR * 4; i += NT) {
+            for (uint i = t; i < 64 * 4; i += 128) {
                 const uint r = i / 4, b = i % 4;
-                const ulong wrow = (ulong)e * p.expert_rows + row0 + r;
+                const ulong wrow = (ulong)e * p.expert_rows + (GATE ? 2 * (row0 + r % 32) + r / 32 : row0 + r);
                 float4 v[4];
                 block_vals(w + wrow * wbytes, s + wrow * sbytes, k0 / 16 + b, p.mx, v);
                 threadgroup half4 *dst = (threadgroup half4 *)(ws + r * 64 + b * 16);
@@ -305,23 +305,22 @@ inline void moe_mm(device const uchar *w, device const uchar *s, device const fl
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
             auto ak = A.slice(k0, e0);
-            op.run(ak, W, acc);
+            op.run(ak, W0, acc);
+            if (GATE) op.run(ak, W1, acc_u);
         }
-        acc.store(C);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (GATE) {
-            for (uint i = t; i < TR / 2 * n; i += NT) {
-                const uint j = i % (TR / 2), tok = i / (TR / 2);
-                const float g = cs[tok * TR + 2 * j] * f, u = cs[tok * TR + 2 * j + 1] * f;
-                ag[(ulong)(e0 + tok) * p.rows + row0 / 2 + j] = half(softcap(g, p.gate_cap) / (1.0f + exp(-g)) * softcap(u, p.up_cap));
-            }
-        } else {
-            for (uint i = t; i < TR * n; i += NT) {
-                const uint r = i % TR, tok = i / TR;
-                part[(ulong)list[e0 + tok] * p.rows + row0 + r] = cs[tok * TR + r] * f;
+#pragma unroll
+        for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+            if (!acc.is_valid_element(i)) continue;
+            const auto idx = acc.get_multidimensional_index(i);
+            const uint r = idx[0], tok = idx[1];
+            if (tok >= n) continue;
+            if (GATE) {
+                const float g = acc[i] * f, u = acc_u[i] * f;
+                ag[(ulong)(e0 + tok) * p.rows + row0 + r] = half(softcap(g, p.gate_cap) / (1.0f + exp(-g)) * softcap(u, p.up_cap));
+            } else {
+                part[(ulong)list[e0 + tok] * p.rows + row0 + r] = acc[i] * f;
             }
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
 
@@ -330,8 +329,7 @@ kernel void moe_gate_up_mm(device const uchar *w [[buffer(0)]], device const uch
                            device half *ag [[buffer(6)]], constant MoeParams &p [[buffer(7)]], uint2 tg [[threadgroup_position_in_grid]],
                            uint t [[thread_index_in_threadgroup]]) {
     threadgroup half ws[64 * 64];
-    threadgroup float cs[64 * 64];
-    moe_mm<true, 64, 64, 4>(w, s, factor, offs, list, xg, ag, nullptr, p, tg, t, ws, cs);
+    moe_mm<true>(w, s, factor, offs, list, xg, ag, nullptr, p, tg, t, ws);
 }
 
 kernel void moe_down_mm(device const uchar *w [[buffer(0)]], device const uchar *s [[buffer(1)]], device const float *factor [[buffer(2)]],
@@ -339,6 +337,5 @@ kernel void moe_down_mm(device const uchar *w [[buffer(0)]], device const uchar 
                         device float *part [[buffer(6)]], constant MoeParams &p [[buffer(7)]], uint2 tg [[threadgroup_position_in_grid]],
                         uint t [[thread_index_in_threadgroup]]) {
     threadgroup half ws[64 * 64];
-    threadgroup float cs[64 * 64];
-    moe_mm<false, 64, 64, 4>(w, s, factor, offs, list, nullptr, ag, part, p, tg, t, ws, cs);
+    moe_mm<false>(w, s, factor, offs, list, nullptr, ag, part, p, tg, t, ws);
 }

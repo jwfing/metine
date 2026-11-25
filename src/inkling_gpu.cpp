@@ -508,6 +508,16 @@ void InklingGpu::encode_visit_b(int li, int vi, int msg_layer, uint32_t T) {
         const uint32_t rank = (uint32_t)c.gate_rank, mt = (T + 31) / 32;
         const CtrlBParams cb{H, nc, x_stride, (uint32_t)msg_layer * 4 + first, x_tok, core * 4, TM};
         auto wa = [&](uint32_t k, uint32_t part) { return gpu.addr(*L.ctrl[first + k][part]); };
+        if (T <= kInkDenseGemv) {
+            const CtrlParams cp{H, rank, nc, x_stride, (uint32_t)msg_layer * 4 + first, x_tok, core * 4};
+            auto wc = [&](uint32_t k, uint32_t part) { return wa(std::min(k, nc - 1), part); };
+            gpu.dispatch("ink_ctrl_down", (nc * rank + 7) / 8, T, 256, {wc(0, 0), wc(1, 0), wc(2, 0), x, pmsgs.addr, pz.addr}, &cp, sizeof(cp));
+            gpu.barrier();
+            gpu.dispatch("ink_ctrl_apply", (H + 255) / 256, nc * T, 256,
+                         {wc(0, 1), wc(1, 1), wc(2, 1), wc(0, 2), wc(1, 2), wc(2, 2), x, pmsgs.addr, pz.addr, psrc.addr}, &cp, sizeof(cp));
+            gpu.barrier();
+            return;
+        }
         auto gemm = [&](uint64_t a, uint64_t b, uint64_t out, uint32_t n, uint32_t k, uint32_t ldc) {
             const GemmF32Params gp{k, k, k, ldc};
             gpu.dispatch("ink_gemm_nt", n / 32, mt, 128, {a, b, out}, &gp, sizeof(gp));
