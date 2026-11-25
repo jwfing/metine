@@ -11,8 +11,8 @@ struct AttnParams {
     float eps, theta, scale;
 };
 
-kernel void attn_prep(device const float *in [[buffer(0)]], device const bfloat *q_norm [[buffer(1)]],
-                      device const bfloat *k_norm [[buffer(2)]], device float *q_out [[buffer(3)]],
+kernel void attn_prep(device const float *in [[buffer(0)]], device const float *q_norm [[buffer(1)]],
+                      device const float *k_norm [[buffer(2)]], device float *q_out [[buffer(3)]],
                       device half *kcache [[buffer(4)]], device half *vcache [[buffer(5)]],
                       constant AttnParams &p [[buffer(6)]], uint h [[threadgroup_position_in_grid]],
                       uint t [[thread_index_in_threadgroup]]) {
@@ -26,7 +26,7 @@ kernel void attn_prep(device const float *in [[buffer(0)]], device const bfloat 
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float total = 0;
     for (uint i = 0; i < HD / 32; i++) total += scratch[i];
-    x = x * rsqrt(total / float(HD) + p.eps) * float(is_q ? q_norm[t] : k_norm[t]);
+    x = x * rsqrt(total / float(HD) + p.eps) * (is_q ? q_norm[t] : k_norm[t]);
     row[t] = x;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     uint half_r = p.rope_dims / 2;

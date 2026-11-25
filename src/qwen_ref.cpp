@@ -128,10 +128,11 @@ std::vector<float> QwenRef::forward(int32_t token, std::vector<float> *layer_out
             matvec(L.z, h.data(), z.data());
             matvec(L.a, h.data(), a.data());
             matvec(L.b, h.data(), b.data());
-            std::vector<float> cw = to_f32(L.conv), alog = to_f32(L.a_log), dtb = to_f32(L.dt_bias), gw = to_f32(L.gnorm);
+            std::vector<float> cw = to_f32(L.conv), ssm_a = to_f32(L.a_log), dtb = to_f32(L.dt_bias), gw = to_f32(L.gnorm);
+            for (float &v : ssm_a) v = -std::exp(v);
             std::vector<float> y((size_t)Hv * Dv);
-            DeltaNetDims dims{C, K, Hk, Hv, Dk, Dv, c.eps};
-            deltanet_step(dims, qkv.data(), z.data(), a.data(), b.data(), cw.data(), alog.data(), dtb.data(), gw.data(),
+            DeltaNetDims dims{C, K, Hk, Hv, Dk, Dv, c.eps, false};
+            deltanet_step(dims, qkv.data(), z.data(), a.data(), b.data(), cw.data(), ssm_a.data(), dtb.data(), gw.data(),
                           L.conv_state.data(), L.ssm_state.data(), y.data());
             matvec(L.out, y.data(), tmp.data());
         } else {

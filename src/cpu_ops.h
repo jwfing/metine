@@ -18,10 +18,11 @@ inline float softplus(float x) { return std::max(x, 0.0f) + std::log1p(std::exp(
 struct DeltaNetDims {
     int C, K, Hk, Hv, Dk, Dv;
     float eps;
+    bool tiled;
 };
 
 inline void deltanet_step(const DeltaNetDims &d, const float *qkv, const float *z, const float *a, const float *b,
-                          const float *cw, const float *alog, const float *dtb, const float *gw, float *conv_state,
+                          const float *cw, const float *ssm_a, const float *dtb, const float *gw, float *conv_state,
                           float *ssm_state, float *y) {
     std::vector<float> conv((size_t)d.C);
     for (int ch = 0; ch < d.C; ch++) {
@@ -43,8 +44,9 @@ inline void deltanet_step(const DeltaNetDims &d, const float *qkv, const float *
         }
     }
     for (int hv = 0; hv < d.Hv; hv++) {
-        const float *qh = q + (hv / (d.Hv / d.Hk)) * d.Dk, *kh = kk + (hv / (d.Hv / d.Hk)) * d.Dk, *vh = v + hv * d.Dv;
-        float g = std::exp(-std::exp(alog[hv]) * softplus(a[hv] + dtb[hv])), beta = sigmoid(b[hv]);
+        const int kv = d.tiled ? hv % d.Hk : hv / (d.Hv / d.Hk);
+        const float *qh = q + kv * d.Dk, *kh = kk + kv * d.Dk, *vh = v + hv * d.Dv;
+        float g = std::exp(ssm_a[hv] * softplus(a[hv] + dtb[hv])), beta = sigmoid(b[hv]);
         float *S = ssm_state + (size_t)hv * d.Dv * d.Dk;
         for (int i = 0; i < d.Dv * d.Dk; i++) S[i] *= g;
         for (int dv = 0; dv < d.Dv; dv++) {

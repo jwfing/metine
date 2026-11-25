@@ -56,3 +56,57 @@
 ## 剩余差距
 
 约 1.8 ms/token：GEMV 之间的依赖调度空泡与 DeltaNet 状态读写（每 token 约 302 MB）。逐 token 路径上没有找到可行的进一步优化；按 PRD 第 4.1 节，明显超过 MLX 要靠推测解码（M3）把多个 token 的验证合并进同一次权重读取。
+
+# Qwen 3.5 bpw 档解码（T2.9）
+
+模型：`models/qwen3.8-27b-iq3s-m5w`，由 `ISTA-DASLab/Qwen3.8-27B-GSQ-RCO-GGUF` 的 IQ3_S 文件转换（逐张量混合 10 种类型，每 token 读 11.353 GB）。
+
+## 正确性
+
+| 检查 | 结果 |
+|---|---|
+| `tests/check_gguf.py gpu-greedy 256`（GPU argmax，对照 llama.cpp 同一 GGUF） | 256/256 token 一致 |
+| `tests/check_gguf.py gpu 16`（逐层与 logits） | 64 层最大相对误差 6.4e-5；logits 最大绝对差 0.0010，argmax 一致 |
+| `kernel_test` 每种类型的 GEMV（norm、add）与 embed，对照 CPU 反量化 | 40 项通过，最大相对误差 ≤ 7e-7，embed 逐位一致 |
+
+## 速度
+
+同一热状态交替运行（`m5e bench -p 16 -n 128`；`llama-bench -p 0 -n 128`）：
+
+| 轮次 | m5e tg128 | llama.cpp tg128 |
+|---|---|---|
+| 1 | 16.27 | 18.17 |
+| 2 | 16.23 | 18.18 |
+
+结论：16.2 tok/s，未达到 23 的目标，比 llama.cpp 慢约 11%。
+
+## 各类型 GEMV 吞吐（`gemv_bench`，同类型全部矩阵连续调度、无屏障）
+
+| 类型 | GB/token | GB/s |
+|---|---|---|
+| IQ3_S | 3.643 | 259 |
+| IQ4_XS | 3.022 | 288 |
+| IQ3_XXS | 2.075 | 243 |
+| Q4_K | 1.582 | 275 |
+| IQ2_S | 0.393 | 209 |
+| Q2_K | 0.241 | 79 |
+| IQ2_XS | 0.221 | 182 |
+| IQ2_XXS | 0.099 | 168 |
+| BF16 | 0.047 | 93 |
+| IQ1_M | 0.019 | 124 |
+
+## 本条做的优化与尝试
+
+| 改动 | 结果 |
+|---|---|
+| Q2_K、Q4_K、IQ4_XS 按 uint/uint2/uint4 读权重，输入按 float4 读 | Q4_K 141 → 275 GB/s，Q2_K 35 → 79，各类型合计 61 → 46 ms |
+| SwiGLU 从 down 投影的输入里拆成单独的逐元素内核（原先每个 SIMD 组重算 17408 个 exp） | 14.84 → 16.47 tok/s |
+| IQ3_S、IQ3_XXS 按 ushort 读 | 持平，未达到 IQ4_XS 的水平 |
+| IQ3 码表拷进线程组内存 | 持平，未采用 |
+| 每个 SIMD 组 8 行（宿主网格同步调整） | 15.59 tok/s，变慢，未采用 |
+
+## 剩余差距
+
+- 去掉全部屏障（结果错误、只看计时）时为 18.26 tok/s，屏障与依赖空泡约 6.6 ms/token；MLX 4-bit 路径同样测得约 4.6 ms。
+- 即使 GEMV 全部达到 T0.5 峰值 303 GB/s，权重读取也要 37.5 ms，加上 DeltaNet、注意力与屏障约 5 ms，上限约 23.5 tok/s；23 tok/s 需要接近峰值的内核。
+- 现有逐 token 路径的 GEMV 原位吞吐约 210 GB/s（无屏障 54.8 ms/token），比单独测的 246 GB/s 低；SIMD 组只复用 4 行的输入，输入读取与反量化指令占比高。

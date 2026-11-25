@@ -16,28 +16,27 @@ struct TypeInfo {
     const char *name;
     int64_t block_elems, block_bytes;
     int gguf_id;
-    const char *st_name;
 };
 
 const TypeInfo kTypes[] = {
-    {DType::F32, "F32", 1, 4, 0, "F32"},
-    {DType::F16, "F16", 1, 2, 1, "F16"},
-    {DType::BF16, "BF16", 1, 2, 30, "BF16"},
-    {DType::U32, "U32", 1, 4, -1, "U32"},
-    {DType::U8, "U8", 1, 1, -1, "U8"},
-    {DType::F8_E4M3, "F8_E4M3", 1, 1, -1, "F8_E4M3"},
-    {DType::Q8_0, "Q8_0", 32, 34, 8, nullptr},
-    {DType::Q2_K, "Q2_K", 256, 84, 10, nullptr},
-    {DType::Q4_K, "Q4_K", 256, 144, 12, nullptr},
-    {DType::Q6_K, "Q6_K", 256, 210, 14, nullptr},
-    {DType::IQ2_XXS, "IQ2_XXS", 256, 66, 16, nullptr},
-    {DType::IQ2_XS, "IQ2_XS", 256, 74, 17, nullptr},
-    {DType::IQ2_S, "IQ2_S", 256, 82, 22, nullptr},
-    {DType::IQ3_XXS, "IQ3_XXS", 256, 98, 18, nullptr},
-    {DType::IQ3_S, "IQ3_S", 256, 110, 21, nullptr},
-    {DType::IQ1_M, "IQ1_M", 256, 56, 29, nullptr},
-    {DType::IQ4_NL, "IQ4_NL", 32, 18, 20, nullptr},
-    {DType::IQ4_XS, "IQ4_XS", 256, 136, 23, nullptr},
+    {DType::F32, "F32", 1, 4, 0},
+    {DType::F16, "F16", 1, 2, 1},
+    {DType::BF16, "BF16", 1, 2, 30},
+    {DType::U32, "U32", 1, 4, -1},
+    {DType::U8, "U8", 1, 1, -1},
+    {DType::F8_E4M3, "F8_E4M3", 1, 1, -1},
+    {DType::Q8_0, "Q8_0", 32, 34, 8},
+    {DType::Q2_K, "Q2_K", 256, 84, 10},
+    {DType::Q4_K, "Q4_K", 256, 144, 12},
+    {DType::Q6_K, "Q6_K", 256, 210, 14},
+    {DType::IQ2_XXS, "IQ2_XXS", 256, 66, 16},
+    {DType::IQ2_XS, "IQ2_XS", 256, 74, 17},
+    {DType::IQ2_S, "IQ2_S", 256, 82, 22},
+    {DType::IQ3_XXS, "IQ3_XXS", 256, 98, 18},
+    {DType::IQ3_S, "IQ3_S", 256, 110, 21},
+    {DType::IQ1_M, "IQ1_M", 256, 56, 29},
+    {DType::IQ4_NL, "IQ4_NL", 32, 18, 20},
+    {DType::IQ4_XS, "IQ4_XS", 256, 136, 23},
 };
 
 const TypeInfo &info(DType t) {
@@ -54,7 +53,7 @@ DType from_gguf(uint32_t id, const std::string &tensor) {
 
 DType from_safetensors(const std::string &s, const std::string &tensor) {
     for (const auto &ti : kTypes)
-        if (ti.st_name && s == ti.st_name) return ti.t;
+        if (s == ti.name) return ti.t;
     M5E_FAIL("tensor %s: unsupported safetensors dtype %s", tensor.c_str(), s.c_str());
 }
 

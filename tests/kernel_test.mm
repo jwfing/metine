@@ -1,4 +1,5 @@
 #include "../src/cpu_ops.h"
+#include "../src/dequant.h"
 #include "../src/gpu.h"
 #include "../src/log.h"
 
@@ -48,7 +49,7 @@ double test_gemv_q4(Gpu &gpu, uint32_t rows, uint32_t k, GemvKind kind) {
     uint32_t groups = k / 64;
     GpuBuf w = gpu.alloc_buffer((uint64_t)rows * k / 2), sb = gpu.alloc_buffer((uint64_t)rows * groups * 4),
            x = gpu.alloc_buffer((uint64_t)k * 4), y = gpu.alloc_buffer((uint64_t)out_rows * 4),
-           nw = gpu.alloc_buffer((uint64_t)k * 2);
+           nw = gpu.alloc_buffer((uint64_t)k * 4);
     uint32_t *wq = (uint32_t *)w.cpu;
     uint16_t *s = (uint16_t *)sb.cpu;
     float *xf = (float *)x.cpu, *yf = (float *)y.cpu;
@@ -59,7 +60,7 @@ double test_gemv_q4(Gpu &gpu, uint32_t rows, uint32_t k, GemvKind kind) {
     }
     for (uint32_t i = 0; i < k; i++) xf[i] = 3.0f * nd(rng);
     std::vector<float> xin(xf, xf + k), nwf(k);
-    for (uint32_t i = 0; i < k; i++) nwf[i] = from_bf16(((uint16_t *)nw.cpu)[i] = to_bf16(1.0f + 0.2f * nd(rng)));
+    for (uint32_t i = 0; i < k; i++) nwf[i] = ((float *)nw.cpu)[i] = 1.0f + 0.2f * nd(rng);
     if (norm) rms_norm(xf, nwf.data(), (int)k, p.eps, xin.data());
     for (uint32_t i = 0; i < out_rows; i++) yf[i] = nd(rng);
     std::vector<float> dots(rows), ref(out_rows);
@@ -86,41 +87,143 @@ double test_gemv_q4(Gpu &gpu, uint32_t rows, uint32_t k, GemvKind kind) {
     return max_rel_err(yf, ref);
 }
 
-double test_deltanet(Gpu &gpu, int steps) {
+enum GgMode { kGgNorm, kGgAdd, kGgEmbed };
+
+struct GgType {
+    DType t;
+    const char *name;
+    uint32_t bytes;
+};
+
+void set_f16(uint8_t *p, float v) {
+    _Float16 h = (_Float16)v;
+    memcpy(p, &h, 2);
+}
+
+double test_gemv_gg(Gpu &gpu, GgType ty, uint32_t rows, uint32_t k, GgMode mode) {
+    std::mt19937 rng(13);
+    std::normal_distribution<float> nd(0.f, 1.f);
+    const uint64_t row_bytes = (uint64_t)(k / 256) * ty.bytes;
+    GpuBuf w = gpu.alloc_buffer(rows * row_bytes), x = gpu.alloc_buffer((uint64_t)k * 2 * 4),
+           y = gpu.alloc_buffer((uint64_t)std::max(rows, k) * 4), nw = gpu.alloc_buffer((uint64_t)k * 4),
+           tokens = gpu.alloc_buffer(16);
+    for (uint64_t i = 0; i < w.bytes; i++) w.cpu[i] = (uint8_t)(rng() & 0xff);
+    for (uint64_t b = 0; b < rows * (uint64_t)(k / 256); b++) {
+        uint8_t *blk = w.cpu + b * ty.bytes;
+        float d = 0.002f + 0.01f * std::fabs(nd(rng));
+        if (ty.t == DType::BF16) {
+            for (int i = 0; i < 256; i++) ((uint16_t *)blk)[i] = to_bf16(0.05f * nd(rng));
+        } else if (ty.t == DType::Q2_K) {
+            set_f16(blk + 80, d);
+            set_f16(blk + 82, d);
+        } else if (ty.t == DType::Q4_K) {
+            set_f16(blk, d);
+            set_f16(blk + 2, d);
+        } else if (ty.t == DType::IQ1_M) {
+            _Float16 h = (_Float16)d;
+            uint16_t s16;
+            memcpy(&s16, &h, 2);
+            for (int j = 0; j < 4; j++) {
+                uint16_t *sc = (uint16_t *)(blk + 48 + 2 * j);
+                *sc = (uint16_t)((*sc & 0x0fff) | (((s16 >> (4 * j)) & 0xf) << 12));
+            }
+        } else {
+            set_f16(blk, d);
+        }
+    }
+    Tensor t{"w", ty.t, {(int64_t)rows, (int64_t)k}, w.cpu, w.bytes};
+    std::vector<float> wr((size_t)rows * k);
+    for (uint32_t r = 0; r < rows; r++) dequant_row(t, r, wr.data() + (size_t)r * k);
+    float *xf = (float *)x.cpu, *yf = (float *)y.cpu;
+    for (uint32_t i = 0; i < 2 * k; i++) xf[i] = 2.0f * nd(rng);
+    std::vector<float> xin(k), nwf(k);
+    for (uint32_t i = 0; i < k; i++) nwf[i] = ((float *)nw.cpu)[i] = 1.0f + 0.2f * nd(rng);
+    if (mode == kGgNorm) rms_norm(xf, nwf.data(), (int)k, 1e-6f, xin.data());
+    for (uint32_t i = 0; i < k; i++) xin[i] = mode == kGgNorm ? xin[i] : xf[i];
+    for (uint32_t i = 0; i < rows; i++) yf[i] = nd(rng);
+    std::vector<float> ref(mode == kGgEmbed ? k : rows);
+    const uint32_t token = rows / 2;
+    ((uint32_t *)tokens.cpu)[2] = token;
+    if (mode == kGgEmbed) std::copy(wr.begin() + (size_t)token * k, wr.begin() + (size_t)(token + 1) * k, ref.begin());
+    for (uint32_t r = 0; mode != kGgEmbed && r < rows; r++) {
+        double acc = 0;
+        for (uint32_t i = 0; i < k; i++) acc += (double)wr[(size_t)r * k + i] * xin[i];
+        ref[r] = (float)(mode == kGgNorm ? acc : yf[r] + acc);
+    }
+    struct {
+        uint32_t rows, k;
+        float eps;
+    } p{rows, k, 1e-6f};
+    struct {
+        uint32_t k, slot;
+    } ep{k, 2};
+    std::string n = ty.name;
+    gpu.begin();
+    if (mode == kGgNorm) gpu.dispatch(("gemv_" + n + "_norm").c_str(), (rows + 7) / 8, 1, 64, {w.addr, x.addr, y.addr, nw.addr}, &p, sizeof(p));
+    if (mode == kGgAdd) gpu.dispatch(("gemv_" + n + "_add").c_str(), (rows + 7) / 8, 1, 64, {w.addr, x.addr, y.addr}, &p, sizeof(p));
+    if (mode == kGgEmbed)
+        gpu.dispatch(("embed_" + n).c_str(), (k / 32 + 255) / 256, 1, 256, {w.addr, y.addr, tokens.addr}, &ep, sizeof(ep));
+    gpu.end_and_wait();
+    return max_rel_err(yf, ref);
+}
+
+const GgType kGgTypes[] = {
+    {DType::BF16, "bf16", 512},      {DType::Q2_K, "q2_k", 84},       {DType::Q4_K, "q4_k", 144},
+    {DType::IQ1_M, "iq1_m", 56},     {DType::IQ2_XXS, "iq2_xxs", 66}, {DType::IQ2_XS, "iq2_xs", 74},
+    {DType::IQ2_S, "iq2_s", 82},     {DType::IQ3_XXS, "iq3_xxs", 98}, {DType::IQ3_S, "iq3_s", 110},
+    {DType::IQ4_XS, "iq4_xs", 136},
+};
+
+double test_swiglu(Gpu &gpu, uint32_t n) {
+    std::mt19937 rng(17);
+    std::normal_distribution<float> nd(0.f, 3.f);
+    GpuBuf x = gpu.alloc_buffer((uint64_t)n * 2 * 4);
+    float *xf = (float *)x.cpu;
+    std::vector<float> ref(n);
+    for (uint32_t i = 0; i < 2 * n; i++) xf[i] = nd(rng);
+    for (uint32_t i = 0; i < n; i++) ref[i] = silu(xf[i]) * xf[n + i];
+    gpu.begin();
+    gpu.dispatch("swiglu", (n + 255) / 256, 1, 256, {x.addr}, &n, sizeof(n));
+    gpu.end_and_wait();
+    return max_rel_err(xf, ref);
+}
+
+double test_deltanet(Gpu &gpu, int steps, bool tiled) {
     const int C = 10240, K = 4, Hk = 16, Hv = 48, Dk = 128, Dv = 128, P = 16480;
     struct {
-        uint32_t channels, hk, hv, z_off, b_off, a_off;
+        uint32_t channels, hk, hv, z_off, b_off, a_off, tiled;
         float eps;
-    } p{(uint32_t)C, Hk, Hv, 10240, 16384, 16432, 1e-6f};
+    } p{(uint32_t)C, Hk, Hv, 10240, 16384, 16432, tiled, 1e-6f};
     std::mt19937 rng(11);
     std::normal_distribution<float> nd(0.f, 1.f);
-    GpuBuf proj = gpu.alloc_buffer(P * 4), cw = gpu.alloc_buffer(C * K * 2), alog = gpu.alloc_buffer(Hv * 2),
-           dtb = gpu.alloc_buffer(Hv * 2), gw = gpu.alloc_buffer(Dv * 2), cs0 = gpu.alloc_buffer(3 * C * 4),
+    GpuBuf proj = gpu.alloc_buffer(P * 4), cw = gpu.alloc_buffer(C * K * 4), ssm_a = gpu.alloc_buffer(Hv * 4),
+           dtb = gpu.alloc_buffer(Hv * 4), gw = gpu.alloc_buffer(Dv * 4), cs0 = gpu.alloc_buffer(3 * C * 4),
            cs1 = gpu.alloc_buffer(3 * C * 4), sstate = gpu.alloc_buffer((uint64_t)Hv * Dk * Dv * 4),
            y = gpu.alloc_buffer(Hv * Dv * 4);
-    std::vector<float> cwf(C * K), alogf(Hv), dtbf(Hv), gwf(Dv);
+    std::vector<float> cwf(C * K), ssm_af(Hv), dtbf(Hv), gwf(Dv);
     auto fill = [&](GpuBuf &b, std::vector<float> &f, float mean, float sd) {
-        for (size_t i = 0; i < f.size(); i++) f[i] = from_bf16(((uint16_t *)b.cpu)[i] = to_bf16(mean + sd * nd(rng)));
+        for (size_t i = 0; i < f.size(); i++) f[i] = ((float *)b.cpu)[i] = mean + sd * nd(rng);
     };
     fill(cw, cwf, 0.f, 0.3f);
-    fill(alog, alogf, 0.5f, 1.f);
+    fill(ssm_a, ssm_af, 0.5f, 1.f);
+    for (int i = 0; i < Hv; i++) ssm_af[i] = ((float *)ssm_a.cpu)[i] = -std::exp(ssm_af[i]);
     fill(dtb, dtbf, 0.f, 1.f);
     fill(gw, gwf, 1.f, 0.1f);
     memset(cs0.cpu, 0, cs0.bytes);
     memset(cs1.cpu, 0x7f, cs1.bytes);
     memset(sstate.cpu, 0, sstate.bytes);
     std::vector<float> ref_cs(3 * C, 0.f), ref_ss((size_t)Hv * Dv * Dk, 0.f), ref_y(Hv * Dv);
-    DeltaNetDims dims{C, K, Hk, Hv, Dk, Dv, p.eps};
+    DeltaNetDims dims{C, K, Hk, Hv, Dk, Dv, p.eps, tiled};
     double worst = 0;
     for (int st = 0; st < steps; st++) {
         float *pf = (float *)proj.cpu;
         for (int i = 0; i < P; i++) pf[i] = nd(rng);
-        deltanet_step(dims, pf, pf + 10240, pf + 16432, pf + 16384, cwf.data(), alogf.data(), dtbf.data(), gwf.data(),
+        deltanet_step(dims, pf, pf + 10240, pf + 16432, pf + 16384, cwf.data(), ssm_af.data(), dtbf.data(), gwf.data(),
                       ref_cs.data(), ref_ss.data(), ref_y.data());
         const GpuBuf &cin = st % 2 ? cs1 : cs0, &cout = st % 2 ? cs0 : cs1;
         gpu.begin();
         gpu.dispatch("deltanet_fused", Hv, 1, 4 * Dv,
-                     {proj.addr, cw.addr, cin.addr, cout.addr, alog.addr, dtb.addr, gw.addr, sstate.addr, y.addr}, &p,
+                     {proj.addr, cw.addr, cin.addr, cout.addr, ssm_a.addr, dtb.addr, gw.addr, sstate.addr, y.addr}, &p,
                      sizeof(p));
         gpu.end_and_wait();
         worst = std::max(worst, max_rel_err((const float *)y.cpu, ref_y));
@@ -141,14 +244,14 @@ double test_attention(Gpu &gpu, int steps) {
     } p{Hq, Hkv, R, 0, MAXC, MAXC / CH, 1e-6f, 1e7f, 1.0f / 16.0f};
     std::mt19937 rng(5);
     std::normal_distribution<float> nd(0.f, 1.f);
-    GpuBuf in = gpu.alloc_buffer(IN * 4), qn = gpu.alloc_buffer(D * 2), kn = gpu.alloc_buffer(D * 2),
+    GpuBuf in = gpu.alloc_buffer(IN * 4), qn = gpu.alloc_buffer(D * 4), kn = gpu.alloc_buffer(D * 4),
            q = gpu.alloc_buffer(Hq * D * 4), kc = gpu.alloc_buffer((uint64_t)Hkv * MAXC * D * 2),
            vc = gpu.alloc_buffer((uint64_t)Hkv * MAXC * D * 2),
            part = gpu.alloc_buffer((uint64_t)Hq * (MAXC / CH) * (D + 2) * 4), out = gpu.alloc_buffer(Hq * D * 4);
     std::vector<float> qnf(D), knf(D), ref(Hq * D), rk, rv;
     for (int i = 0; i < D; i++) {
-        qnf[i] = from_bf16(((uint16_t *)qn.cpu)[i] = to_bf16(1.0f + 0.2f * nd(rng)));
-        knf[i] = from_bf16(((uint16_t *)kn.cpu)[i] = to_bf16(1.0f + 0.2f * nd(rng)));
+        qnf[i] = ((float *)qn.cpu)[i] = 1.0f + 0.2f * nd(rng);
+        knf[i] = ((float *)kn.cpu)[i] = 1.0f + 0.2f * nd(rng);
     }
     AttnDims dims{Hq, Hkv, D, R, p.eps, p.theta};
     double worst = 0;
@@ -240,12 +343,24 @@ int main(int argc, char **argv) {
         {"gemv_q4_norm 53x5184 (partial, tail)", 1e-5, [](Gpu &g) { return test_gemv_q4(g, 53, 5184, kNorm); }},
         {"gemv_q4_swiglu_norm 34816x5120", 1e-5, [](Gpu &g) { return test_gemv_q4(g, 34816, 5120, kSwigluNorm); }},
         {"gemv_q4_swiglu_norm 106x5184", 1e-5, [](Gpu &g) { return test_gemv_q4(g, 106, 5184, kSwigluNorm); }},
-        {"deltanet_fused x6 (double-buffered conv state)", 1e-5, [](Gpu &g) { return test_deltanet(g, 6); }},
+        {"deltanet_fused x6 (double-buffered conv state)", 1e-5, [](Gpu &g) { return test_deltanet(g, 6, false); }},
+        {"swiglu 17408 (partial group)", 1e-6, [](Gpu &g) { return test_swiglu(g, 17408 + 77); }},
+        {"deltanet_fused x6 tiled heads", 1e-5, [](Gpu &g) { return test_deltanet(g, 6, true); }},
         {"attention prep+partial+combine x300", 2e-3, [](Gpu &g) { return test_attention(g, 300); }},
         {"penalty+topk k=20 (ties, seen)", 0, [](Gpu &g) { return test_topk(g, 20, 1.5f, 1.1f); }},
         {"penalty+topk k=32 no penalty", 0, [](Gpu &g) { return test_topk(g, 32, 0.0f, 1.0f); }},
         {"penalty+topk+argmax k=1", 0, [](Gpu &g) { return test_topk(g, 1, 1.5f, 1.0f); }},
     };
+    std::vector<std::string> gg_names;
+    for (const GgType &t : kGgTypes)
+        for (const char *m : {"norm 53x5120", "add 37x6144", "add 29x17408", "embed 9x5120"}) gg_names.push_back(std::string("gg ") + t.name + " " + m);
+    size_t gi = 0;
+    for (const GgType &t : kGgTypes) {
+        cases.push_back({gg_names[gi++].c_str(), 1e-5, [t](Gpu &g) { return test_gemv_gg(g, t, 53, 5120, kGgNorm); }});
+        cases.push_back({gg_names[gi++].c_str(), 1e-5, [t](Gpu &g) { return test_gemv_gg(g, t, 37, 6144, kGgAdd); }});
+        cases.push_back({gg_names[gi++].c_str(), 1e-5, [t](Gpu &g) { return test_gemv_gg(g, t, 29, 17408, kGgAdd); }});
+        cases.push_back({gg_names[gi++].c_str(), 0, [t](Gpu &g) { return test_gemv_gg(g, t, 9, 5120, kGgEmbed); }});
+    }
     int fails = 0, ran = 0;
     for (const Case &c : cases) {
         if (argc > 1 && strstr(c.name, argv[1]) == nullptr) continue;

@@ -13,13 +13,15 @@ struct QwenGpu {
     uint32_t max_ctx;
     struct QMat {
         const Tensor *w = nullptr, *sb = nullptr;
-        uint32_t rows = 0, k = 0;
+        uint32_t rows = 0, k = 0, off = 0;
+        std::string type;
     };
     struct Layer {
         bool linear = false;
         const Tensor *in_norm = nullptr, *post_norm = nullptr;
-        QMat proj_in, proj_out, gate_up, down;
-        const Tensor *conv = nullptr, *a_log = nullptr, *dt_bias = nullptr, *gnorm = nullptr;
+        std::vector<QMat> proj_in, ffn_in;
+        QMat proj_out, down;
+        const Tensor *conv = nullptr, *ssm_a = nullptr, *dt_bias = nullptr, *gnorm = nullptr;
         const Tensor *q_norm = nullptr, *k_norm = nullptr;
         GpuBuf conv_state[2], ssm, kcache, vcache;
     };
@@ -28,6 +30,7 @@ struct QwenGpu {
     const Tensor *final_norm = nullptr;
     GpuBuf x, proj, lin_y, ffn, q, part, att, logits, tokens, seen, top;
     uint32_t pos = 0;
+    bool tiled = false;
 
     QwenGpu(const std::string &m5w_dir, uint32_t max_ctx);
     const float *forward(int32_t token, std::vector<float> *layer_out = nullptr);
@@ -39,5 +42,6 @@ private:
     std::vector<Candidate> top_out;
     std::vector<int32_t> greedy_out;
     void encode_step(uint32_t slot, std::vector<float> *layer_out);
+    void gemv(const char *mode, const QMat &m, uint64_t in, uint64_t out, const Tensor *norm);
     void encode_top(uint32_t k, float presence, float repetition);
 };

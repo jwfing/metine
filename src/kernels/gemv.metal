@@ -9,7 +9,7 @@ struct GemvParams {
 
 template <uint R, bool NORM>
 inline float gemv_q4_acc(device const uint4 *w, device const bfloat2 *sb, device const float4 *x,
-                         device const bfloat4 *nw, uint k, thread const uint *rows, uint n_valid, uint lane,
+                         device const float4 *nw, uint k, thread const uint *rows, uint n_valid, uint lane,
                          thread float *out) {
     const uint words4 = k / 32, groups = k / 64;
     float acc[R] = {0}, sq = 0;
@@ -19,7 +19,7 @@ inline float gemv_q4_acc(device const uint4 *w, device const bfloat2 *sb, device
             xv[i] = x[c * 8 + i];
             if (NORM) {
                 sq += dot(xv[i], xv[i]);
-                xv[i] *= float4(nw[c * 8 + i]);
+                xv[i] *= nw[c * 8 + i];
             }
         }
         float xs = 0;
@@ -46,7 +46,7 @@ enum GemvMode : uint { kStore = 0, kAdd = 1, kSwiglu = 2 };
 
 template <uint MODE, bool NORM>
 inline void gemv_q4_impl(device const uint4 *w, device const bfloat2 *sb, device const float4 *x,
-                         device const bfloat4 *nw, device float *y, constant GemvParams &p, uint tg, uint sg,
+                         device const float4 *nw, device float *y, constant GemvParams &p, uint tg, uint sg,
                          uint nsg, uint lane) {
     uint row0 = (tg * nsg + sg) * 4;
     if (row0 >= p.rows) return;
@@ -90,12 +90,12 @@ kernel void gemv_q4_add(GEMV_ARGS, constant GemvParams &p [[buffer(4)]], GEMV_ID
     gemv_q4_impl<kAdd, false>(w, sb, x, nullptr, y, p, tg, sg, nsg, lane);
 }
 
-kernel void gemv_q4_norm(GEMV_ARGS, device const bfloat4 *nw [[buffer(4)]], constant GemvParams &p [[buffer(5)]],
+kernel void gemv_q4_norm(GEMV_ARGS, device const float4 *nw [[buffer(4)]], constant GemvParams &p [[buffer(5)]],
                          GEMV_IDS) {
     gemv_q4_impl<kStore, true>(w, sb, x, nw, y, p, tg, sg, nsg, lane);
 }
 
-kernel void gemv_q4_swiglu_norm(GEMV_ARGS, device const bfloat4 *nw [[buffer(4)]],
+kernel void gemv_q4_swiglu_norm(GEMV_ARGS, device const float4 *nw [[buffer(4)]],
                                 constant GemvParams &p [[buffer(5)]], GEMV_IDS) {
     gemv_q4_impl<kSwiglu, true>(w, sb, x, nw, y, p, tg, sg, nsg, lane);
 }

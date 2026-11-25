@@ -1,9 +1,13 @@
 #include "convert.h"
 
+#include "dequant.h"
 #include "json.h"
 #include "log.h"
+#include "qwen_ref.h"
+#include "tokenizer.h"
 #include "weights.h"
 
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -24,16 +28,30 @@ struct Writer {
     std::unordered_map<std::string, const Tensor *> by;
     std::vector<OutTensor> out;
 
+    explicit Writer(const WeightFile &wf) {
+        for (const Tensor &x : wf.tensors) by[x.name] = &x;
+    }
+
     const Tensor &get(const std::string &n) const {
         auto it = by.find(n);
         if (it == by.end()) M5E_FAIL("convert: missing tensor %s", n.c_str());
         return *it->second;
     }
 
-    void copy(const std::string &dst, const std::string &src) {
+    void raw(const std::string &dst, const std::string &src) {
         const Tensor &t = get(src);
-        OutTensor o{dst, dtype_name(t.dtype), t.shape, {{t.data, t.bytes}}, t.bytes, nullptr};
-        out.push_back(o);
+        out.push_back(OutTensor{dst, dtype_name(t.dtype), t.shape, {{t.data, t.bytes}}, t.bytes, nullptr});
+    }
+
+    void f32(const std::string &dst, const std::string &src, bool neg_exp = false) {
+        const Tensor &t = get(src);
+        int64_t rows = tensor_rows(t), cols = tensor_cols(t);
+        auto buf = std::make_shared<std::vector<uint8_t>>((size_t)(rows * cols * 4));
+        float *p = (float *)buf->data();
+        for (int64_t r = 0; r < rows; r++) dequant_row(t, r, p + r * cols);
+        if (neg_exp)
+            for (int64_t i = 0; i < rows * cols; i++) p[i] = -std::exp(p[i]);
+        out.push_back(OutTensor{dst, "F32", t.shape, {{buf->data(), buf->size()}}, buf->size(), buf});
     }
 
     void quant(const std::string &dst, const std::vector<std::string> &srcs) {
@@ -62,71 +80,169 @@ struct Writer {
         out.push_back(w);
         out.push_back(sb);
     }
+
+    void write(const std::string &dst, const std::string &v_heads) const {
+        std::string header = "{\"__metadata__\":{\"format\":\"m5w\",\"model\":\"qwen3_5\",\"v_heads\":\"" + v_heads + "\"}";
+        uint64_t off = 0;
+        for (const OutTensor &o : out) {
+            header += ",\"" + o.name + "\":{\"dtype\":\"" + o.dtype + "\",\"shape\":[";
+            for (size_t k = 0; k < o.shape.size(); k++) header += (k ? "," : "") + std::to_string(o.shape[k]);
+            header += "],\"data_offsets\":[" + std::to_string(off) + "," + std::to_string(off + o.bytes) + "]}";
+            off = (off + o.bytes + 255) / 256 * 256;
+        }
+        header += "}";
+        while ((8 + header.size()) % 256) header += ' ';
+        std::filesystem::create_directories(dst);
+        std::string path = dst + "/model.m5w";
+        FILE *f = fopen(path.c_str(), "wb");
+        if (!f) M5E_FAIL("convert: cannot create %s", path.c_str());
+        uint64_t n = header.size();
+        bool ok = fwrite(&n, 8, 1, f) == 1 && fwrite(header.data(), 1, n, f) == n;
+        static const uint8_t zeros[256] = {};
+        for (const OutTensor &o : out) {
+            for (const auto &pc : o.pieces) ok = ok && fwrite(pc.first, 1, pc.second, f) == pc.second;
+            uint64_t pad = (256 - o.bytes % 256) % 256;
+            ok = ok && fwrite(zeros, 1, pad, f) == pad;
+        }
+        if (!ok || fclose(f) != 0) M5E_FAIL("convert: write %s failed", path.c_str());
+        M5E_LOG("convert: wrote %s, %zu tensors, %.3f GB", path.c_str(), out.size(), (8 + n + off) / 1e9);
+    }
 };
 
-void copy_file(const std::string &from, const std::string &to) {
-    std::error_code ec;
-    std::filesystem::copy_file(from, to, std::filesystem::copy_options::overwrite_existing, ec);
-    if (ec) M5E_FAIL("convert: copy %s: %s", from.c_str(), ec.message().c_str());
+void copy_files(const std::string &src, const std::string &dst) {
+    for (const char *name : {"config.json", "generation_config.json", "tokenizer.json", "chat_template.jinja"}) {
+        std::error_code ec;
+        std::filesystem::copy_file(src + "/" + name, dst + "/" + name, std::filesystem::copy_options::overwrite_existing, ec);
+        if (ec) M5E_FAIL("convert: copy %s/%s: %s", src.c_str(), name, ec.message().c_str());
+    }
 }
 
-}
-
-void convert_qwen(const std::string &src, const std::string &dst) {
-    Json cfg = json_parse_file(src + "/config.json");
-    if (cfg.at("model_type").as_string() != "qwen3_5") M5E_FAIL("convert: %s is not a qwen3_5 model", src.c_str());
-    const Json &t = cfg.at("text_config");
-    int layers = (int)t.at("num_hidden_layers").as_int(), interval = (int)t.at("full_attention_interval").as_int();
+void convert_mlx(const std::string &src, const std::string &dst) {
+    QwenConfig c = load_qwen_config(src);
     WeightFile wf = load_weights(src);
-    Writer w;
-    for (const Tensor &x : wf.tensors) w.by[x.name] = &x;
+    Writer w(wf);
     const std::string m = "language_model.model.";
     w.quant("embed", {m + "embed_tokens"});
     w.quant("lm_head", {"language_model.lm_head"});
-    w.copy("final_norm", m + "norm.weight");
-    for (int i = 0; i < layers; i++) {
+    w.f32("final_norm", m + "norm.weight");
+    for (int i = 0; i < c.layers; i++) {
         std::string p = m + "layers." + std::to_string(i) + ".", q = "l" + std::to_string(i) + ".";
-        w.copy(q + "in_norm", p + "input_layernorm.weight");
-        w.copy(q + "post_norm", p + "post_attention_layernorm.weight");
+        w.f32(q + "in_norm", p + "input_layernorm.weight");
+        w.f32(q + "post_norm", p + "post_attention_layernorm.weight");
         w.quant(q + "gate_up", {p + "mlp.gate_proj", p + "mlp.up_proj"});
         w.quant(q + "down", {p + "mlp.down_proj"});
-        if ((i + 1) % interval != 0) {
+        if ((i + 1) % c.full_interval != 0) {
             std::string a = p + "linear_attn.";
             w.quant(q + "lin_in", {a + "in_proj_qkv", a + "in_proj_z", a + "in_proj_b", a + "in_proj_a"});
             w.quant(q + "lin_out", {a + "out_proj"});
-            w.copy(q + "conv", a + "conv1d.weight");
-            w.copy(q + "a_log", a + "A_log");
-            w.copy(q + "dt_bias", a + "dt_bias");
-            w.copy(q + "gnorm", a + "norm.weight");
+            w.f32(q + "conv", a + "conv1d.weight");
+            w.f32(q + "ssm_a", a + "A_log", true);
+            w.f32(q + "dt_bias", a + "dt_bias");
+            w.f32(q + "gnorm", a + "norm.weight");
         } else {
             std::string a = p + "self_attn.";
             w.quant(q + "attn_in", {a + "q_proj", a + "k_proj", a + "v_proj"});
             w.quant(q + "attn_out", {a + "o_proj"});
-            w.copy(q + "q_norm", a + "q_norm.weight");
-            w.copy(q + "k_norm", a + "k_norm.weight");
+            w.f32(q + "q_norm", a + "q_norm.weight");
+            w.f32(q + "k_norm", a + "k_norm.weight");
         }
     }
-    std::string header = "{\"__metadata__\":{\"format\":\"m5w\",\"model\":\"qwen3_5\"}";
-    uint64_t off = 0;
-    for (const OutTensor &o : w.out) {
-        if (o.bytes % 16) M5E_FAIL("convert: tensor %s size %llu is not 16-byte aligned", o.name.c_str(), (unsigned long long)o.bytes);
-        header += ",\"" + o.name + "\":{\"dtype\":\"" + o.dtype + "\",\"shape\":[";
-        for (size_t k = 0; k < o.shape.size(); k++) header += (k ? "," : "") + std::to_string(o.shape[k]);
-        header += "],\"data_offsets\":[" + std::to_string(off) + "," + std::to_string(off + o.bytes) + "]}";
-        off += o.bytes;
+    w.write(dst, "grouped");
+    copy_files(src, dst);
+}
+
+double meta_num(const WeightFile &wf, const std::string &key) {
+    for (const auto &kv : wf.gguf_meta)
+        if (kv.first == key) {
+            const GgufValue &v = kv.second;
+            return v.type == 6 || v.type == 12 ? v.f : v.type == 0 || v.type == 2 || v.type == 4 || v.type == 10 ? (double)v.u : (double)v.i;
+        }
+    M5E_FAIL("convert: gguf has no %s", key.c_str());
+}
+
+void check_gguf_config(const WeightFile &wf, const QwenConfig &c, const Tokenizer &tok) {
+    struct Item {
+        const char *key;
+        double want;
+    } items[] = {
+        {"qwen35.block_count", (double)c.layers},
+        {"qwen35.embedding_length", (double)c.hidden},
+        {"qwen35.feed_forward_length", (double)c.ffn},
+        {"qwen35.attention.head_count", (double)c.heads},
+        {"qwen35.attention.head_count_kv", (double)c.kv_heads},
+        {"qwen35.attention.key_length", (double)c.head_dim},
+        {"qwen35.attention.value_length", (double)c.head_dim},
+        {"qwen35.rope.dimension_count", (double)c.rope_dims},
+        {"qwen35.ssm.conv_kernel", (double)c.conv_kernel},
+        {"qwen35.ssm.state_size", (double)c.lin_k_dim},
+        {"qwen35.ssm.group_count", (double)c.lin_k_heads},
+        {"qwen35.ssm.time_step_rank", (double)c.lin_v_heads},
+        {"qwen35.ssm.inner_size", (double)c.lin_v_heads * c.lin_v_dim},
+        {"qwen35.full_attention_interval", (double)c.full_interval},
+    };
+    for (const Item &it : items)
+        if (meta_num(wf, it.key) != it.want) M5E_FAIL("convert: gguf %s = %g, config says %g", it.key, meta_num(wf, it.key), it.want);
+    if (std::fabs(meta_num(wf, "qwen35.rope.freq_base") - c.rope_theta) > 1e-3 * c.rope_theta ||
+        std::fabs(meta_num(wf, "qwen35.attention.layer_norm_rms_epsilon") - c.eps) > 1e-3 * c.eps)
+        M5E_FAIL("convert: gguf rope base or rms eps differs from config");
+    for (const auto &kv : wf.gguf_meta) {
+        if (kv.first != "tokenizer.ggml.tokens") continue;
+        const auto &toks = kv.second.arr;
+        if ((int)toks.size() != c.vocab || toks.size() < tok.id_to_token.size())
+            M5E_FAIL("convert: gguf has %zu tokens, config vocab %d, tokenizer %zu", toks.size(), c.vocab, tok.id_to_token.size());
+        for (size_t i = 0; i < tok.id_to_token.size(); i++)
+            if (toks[i].s != tok.id_to_token[i]) M5E_FAIL("convert: token %zu differs between gguf and tokenizer.json", i);
+        return;
     }
-    header += "}";
-    while ((8 + header.size()) % 256) header += ' ';
-    std::filesystem::create_directories(dst);
-    std::string path = dst + "/model.m5w";
-    FILE *f = fopen(path.c_str(), "wb");
-    if (!f) M5E_FAIL("convert: cannot create %s", path.c_str());
-    uint64_t n = header.size();
-    bool ok = fwrite(&n, 8, 1, f) == 1 && fwrite(header.data(), 1, n, f) == n;
-    for (const OutTensor &o : w.out)
-        for (const auto &pc : o.pieces) ok = ok && fwrite(pc.first, 1, pc.second, f) == pc.second;
-    if (!ok || fclose(f) != 0) M5E_FAIL("convert: write %s failed", path.c_str());
-    for (const char *name : {"config.json", "generation_config.json", "tokenizer.json", "chat_template.jinja"})
-        copy_file(src + "/" + name, dst + "/" + name);
-    M5E_LOG("convert: wrote %s, %zu tensors, %.3f GB", path.c_str(), w.out.size(), (8 + n + off) / 1e9);
+    M5E_FAIL("convert: gguf has no tokenizer.ggml.tokens");
+}
+
+void convert_gguf(const std::string &src, const std::string &hf, const std::string &dst) {
+    QwenConfig c = load_qwen_config(hf);
+    WeightFile wf = load_weights(src);
+    if (wf.format != "gguf") M5E_FAIL("convert: %s is not a gguf file", src.c_str());
+    Tokenizer tok(hf + "/tokenizer.json");
+    check_gguf_config(wf, c, tok);
+    Writer w(wf);
+    w.raw("embed.weight", "token_embd.weight");
+    w.raw("lm_head.weight", "output.weight");
+    w.f32("final_norm", "output_norm.weight");
+    for (int i = 0; i < c.layers; i++) {
+        std::string p = "blk." + std::to_string(i) + ".", q = "l" + std::to_string(i) + ".";
+        w.f32(q + "in_norm", p + "attn_norm.weight");
+        w.f32(q + "post_norm", p + "post_attention_norm.weight");
+        w.raw(q + "gate.weight", p + "ffn_gate.weight");
+        w.raw(q + "up.weight", p + "ffn_up.weight");
+        w.raw(q + "down.weight", p + "ffn_down.weight");
+        if ((i + 1) % c.full_interval != 0) {
+            w.raw(q + "qkv.weight", p + "attn_qkv.weight");
+            w.raw(q + "z.weight", p + "attn_gate.weight");
+            w.raw(q + "beta.weight", p + "ssm_beta.weight");
+            w.raw(q + "alpha.weight", p + "ssm_alpha.weight");
+            w.raw(q + "lin_out.weight", p + "ssm_out.weight");
+            w.f32(q + "conv", p + "ssm_conv1d.weight");
+            w.f32(q + "ssm_a", p + "ssm_a");
+            w.f32(q + "dt_bias", p + "ssm_dt.bias");
+            w.f32(q + "gnorm", p + "ssm_norm.weight");
+        } else {
+            w.raw(q + "q.weight", p + "attn_q.weight");
+            w.raw(q + "k.weight", p + "attn_k.weight");
+            w.raw(q + "v.weight", p + "attn_v.weight");
+            w.raw(q + "attn_out.weight", p + "attn_output.weight");
+            w.f32(q + "q_norm", p + "attn_q_norm.weight");
+            w.f32(q + "k_norm", p + "attn_k_norm.weight");
+        }
+    }
+    w.write(dst, "tiled");
+    copy_files(hf, dst);
+}
+
+}
+
+void convert_qwen(const std::string &src, const std::string &dst, const std::string &hf_dir) {
+    std::string cfg_dir = hf_dir.empty() ? src : hf_dir;
+    if (json_parse_file(cfg_dir + "/config.json").at("model_type").as_string() != "qwen3_5")
+        M5E_FAIL("convert: %s is not a qwen3_5 model", cfg_dir.c_str());
+    if (hf_dir.empty()) convert_mlx(src, dst);
+    else convert_gguf(src, hf_dir, dst);
 }
