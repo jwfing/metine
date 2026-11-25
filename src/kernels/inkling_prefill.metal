@@ -80,6 +80,43 @@ kernel void ink_q8_mm(device const uchar *w [[buffer(0)]], device const float *x
     }
 }
 
+kernel void ink_q8_gv(device const uchar *w [[buffer(0)]], device const float *x [[buffer(1)]], device float *out [[buffer(2)]],
+                      constant Q8MParams &p [[buffer(3)]], uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                      uint nsg [[simdgroups_per_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    const uint row0 = (tg.x * nsg + sg) * 4, t0 = tg.y * 8, nt = min(8u, p.T - t0);
+    if (row0 >= p.rows) return;
+    const uint row = min(row0 + lane / 8, p.rows - 1), li = lane % 8;
+    device const uchar *wr = w + (ulong)row * (p.k / 32 * 34);
+    device const float *xt = x + (ulong)t0 * p.in_tok;
+    float acc[8];
+    for (uint j = 0; j < 8; j++) acc[j] = 0;
+    for (uint b = li; b < p.k / 32; b += 8) {
+        device const uchar *q = wr + b * 34;
+        const float d = float(*(device const half *)q);
+        device const ushort *qs = (device const ushort *)(q + 2);
+        float4 wv[8];
+        for (uint i = 0; i < 8; i++) {
+            const char2 a = as_type<char2>(qs[2 * i]), c = as_type<char2>(qs[2 * i + 1]);
+            wv[i] = float4(a.x, a.y, c.x, c.y) * d;
+        }
+        for (uint j = 0; j < nt; j++) {
+            device const float4 *xv = (device const float4 *)(xt + (ulong)j * p.in_tok + b * 32);
+            float s = 0;
+            for (uint i = 0; i < 8; i++) s += dot(wv[i], xv[i]);
+            acc[j] += s;
+        }
+    }
+    for (uint j = 0; j < 8; j++) {
+        float v = acc[j];
+        v += simd_shuffle_xor(v, 4);
+        v += simd_shuffle_xor(v, 2);
+        v += simd_shuffle_xor(v, 1);
+        acc[j] = v;
+    }
+    if (li != 0 || row0 + lane / 8 >= p.rows) return;
+    for (uint j = 0; j < nt; j++) out[(ulong)(t0 + j) * p.out_tok + p.row_out0 + row] = acc[j];
+}
+
 struct InkAttnBParams {
     uint hq, hkv, pos0, T, cap, window, ext, d_rel, full, conv, in_tok;
     uint off_q, off_k, off_v, off_gate, off_r, off_sink, off_kd, off_vd;

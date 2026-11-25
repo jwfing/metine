@@ -5,7 +5,7 @@
 #include <string>
 #include <vector>
 
-const uint32_t kInkPrefill = 512, kInkSmallPrefill = 8;
+const uint32_t kInkPrefill = 512, kInkSmallPrefill = 1;
 
 struct InklingGpu {
     struct LayerW {
