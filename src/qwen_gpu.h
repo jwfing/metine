@@ -23,8 +23,8 @@ struct QwenGpu {
         QMat proj_out, down;
         const Tensor *conv = nullptr, *ssm_a = nullptr, *dt_bias = nullptr, *gnorm = nullptr;
         const Tensor *q_norm = nullptr, *k_norm = nullptr;
-        GpuBuf conv_state[2], ssm, kcache, vcache;
-        uint32_t conv_cur = 0;
+        GpuBuf conv_state[2], ssm[2], hist, kcache, vcache;
+        uint32_t cur = 0;
     };
     std::vector<Layer> layers;
     QMat embed, lm_head;
@@ -45,18 +45,24 @@ struct QwenGpu {
     const std::vector<int32_t> &greedy_draft(int32_t token, uint32_t k);
     const float *forward_batch(const int32_t *toks, uint32_t nb);
     const std::vector<int32_t> &verify(const int32_t *toks, uint32_t nb);
+    struct SpecResult {
+        std::vector<int32_t> emitted, drafts;
+    };
+    const SpecResult &spec_step(const std::vector<int32_t> &in);
     void mark_seen(int32_t token);
     void reset();
 
 private:
     std::vector<Candidate> top_out;
     std::vector<int32_t> greedy_out;
+    SpecResult spec;
     void encode_embed(uint32_t slot, uint64_t out);
     void encode_layer(Layer &L, uint64_t xa, uint32_t p, uint32_t nb);
     void encode_batch(const int32_t *toks, uint32_t nb);
     void gemv_batch(const char *mode, const QMat &m, uint64_t in, uint64_t out, const Tensor *norm, uint32_t nb);
     void encode_step(uint32_t slot, std::vector<float> *layer_out);
-    void encode_mtp(uint32_t slot, uint32_t p, bool chain, bool draft);
+    void encode_mtp(uint32_t slot, uint32_t p, uint32_t nb, uint64_t src, const Tensor *src_norm, bool draft);
+    void encode_deltanet(Layer &L, uint64_t pa, uint32_t nb, bool write_y);
     void gemv(const char *mode, const QMat &m, uint64_t in, uint64_t out, const Tensor *norm);
     void encode_top(uint64_t logits_addr, uint32_t k, float presence, float repetition);
 };

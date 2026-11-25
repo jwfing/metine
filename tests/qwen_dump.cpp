@@ -94,7 +94,32 @@ static int run_mtp(bool gpu, int argc, char **argv) {
     return 0;
 }
 
+static int run_spec(int argc, char **argv) {
+    std::vector<int32_t> prompt;
+    int32_t id;
+    while (std::cin >> id) prompt.push_back(id);
+    int n_gen = atoi(argv[4]), k = argc == 6 ? atoi(argv[5]) : 2;
+    if (prompt.size() < 2 || n_gen < 1 || k < 1) M5E_FAIL("spec dump needs >= 2 prompt tokens, n_gen >= 1, k >= 1");
+    auto m = std::make_unique<QwenGpu>(argv[2], 4096);
+    for (size_t i = 0; i + 1 < prompt.size(); i++) m->forward(prompt[i], nullptr, prompt[i + 1]);
+    std::vector<int32_t> out, in(m->greedy_draft(prompt.back(), (uint32_t)k));
+    out.push_back(in[0]);
+    size_t steps = 0;
+    while ((int)out.size() < n_gen) {
+        const QwenGpu::SpecResult &r = m->spec_step(in);
+        out.insert(out.end(), r.emitted.begin(), r.emitted.end());
+        in.assign(1, r.emitted.back());
+        in.insert(in.end(), r.drafts.begin(), r.drafts.end());
+        steps++;
+    }
+    out.resize(n_gen);
+    for (int32_t t : out) printf("%d\n", t);
+    M5E_LOG("spec: %zu verify steps, %.2f tokens per step", steps, (double)(n_gen - 1) / (double)steps);
+    return 0;
+}
+
 int main(int argc, char **argv) {
+    if ((argc == 5 || argc == 6) && strcmp(argv[1], "gpu-spec") == 0) return run_spec(argc, argv);
     if ((argc == 5 || argc == 6) && (strcmp(argv[1], "gpu-mtp") == 0 || strcmp(argv[1], "ref-mtp") == 0))
         return run_mtp(argv[1][0] == 'g', argc, argv);
     if (argc == 5 && strcmp(argv[1], "gpu-greedy") == 0) {
@@ -102,7 +127,7 @@ int main(int argc, char **argv) {
         return run_greedy(*m, atoi(argv[4]));
     }
     if (argc != 5 && argc != 6)
-        M5E_FAIL("usage: qwen_dump <ref|gpu|gpu-greedy|ref-mtp|gpu-mtp> <model_dir> <logits_out> <n_gen|k> [layers_out|mtp_dir]  (stdin: prompt ids)");
+        M5E_FAIL("usage: qwen_dump <ref|gpu|gpu-greedy|ref-mtp|gpu-mtp|gpu-spec> <model_dir> <logits_out> <n_gen|k> [layers_out|mtp_dir|k]  (stdin: prompt ids)");
     if (strcmp(argv[1], "ref") == 0) {
         QwenRef m(argv[2]);
         return run(m, [](QwenRef &mm, int32_t t, std::vector<float> *l) { return mm.forward(t, l); }, argc, argv);

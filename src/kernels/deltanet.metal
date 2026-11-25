@@ -8,7 +8,7 @@ struct DeltaNetParams {
     uint hk, hv;
     uint z_off, b_off, a_off, tiled;
     float eps;
-    uint nb, stride;
+    uint nb, stride, write_y;
 };
 
 constant uint PARTS = 4;
@@ -17,8 +17,9 @@ constant uint SEG = D / PARTS;
 kernel void deltanet_fused(device const float *proj [[buffer(0)]], device const float *cw [[buffer(1)]],
                            device const float *conv_in [[buffer(2)]], device float *conv_out [[buffer(3)]],
                            device const float *ssm_a [[buffer(4)]], device const float *dt_bias [[buffer(5)]],
-                           device const float *gnorm [[buffer(6)]], device float *state [[buffer(7)]],
-                           device float *y [[buffer(8)]], constant DeltaNetParams &p [[buffer(9)]],
+                           device const float *gnorm [[buffer(6)]], device const float *state_in [[buffer(7)]],
+                           device float *y [[buffer(8)]], device float *state_out [[buffer(9)]],
+                           constant DeltaNetParams &p [[buffer(10)]],
                            uint h [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
     threadgroup float qn[D], kn[D], vv[D], red[PARTS][D], scratch[PARTS][D / 32];
     const uint group = p.hv / p.hk, kh = p.tiled ? h % p.hk : h / group, dv = tid % D, part = tid / D;
@@ -36,9 +37,9 @@ kernel void deltanet_fused(device const float *proj [[buffer(0)]], device const 
         s2 = conv_in[2 * p.channels + ch];
     }
     const float A = ssm_a[h], dtb = dt_bias[h], gw = gnorm[dv];
-    device float *S = state + (ulong)h * D * D + (ulong)part * SEG * D + dv;
+    const ulong so = (ulong)h * D * D + (ulong)part * SEG * D + dv;
     float s[SEG];
-    for (uint i = 0; i < SEG; i++) s[i] = S[i * D];
+    for (uint i = 0; i < SEG; i++) s[i] = state_in[so + i * D];
     for (uint b = 0; b < p.nb; b++) {
         device const float *pr = proj + (ulong)b * p.stride;
         float c = 0;
@@ -80,14 +81,14 @@ kernel void deltanet_fused(device const float *proj [[buffer(0)]], device const 
         float os = simd_sum(o * o);
         if (tid % 32 == 0) scratch[part][dv / 32] = os;
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (part == 0) {
+        if (part == 0 && p.write_y) {
             float ys = scratch[0][0] + scratch[0][1] + scratch[0][2] + scratch[0][3];
             float z = pr[p.z_off + h * D + dv];
             y[(ulong)b * p.hv * D + h * D + dv] = o * rsqrt(ys / float(D) + p.eps) * gw * (z / (1.0f + exp(-z)));
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    for (uint i = 0; i < SEG; i++) S[i * D] = s[i];
+    for (uint i = 0; i < SEG; i++) state_out[so + i * D] = s[i];
     if (conv_lane && conv_write) {
         conv_out[ch] = s0;
         conv_out[p.channels + ch] = s1;

@@ -227,8 +227,8 @@ double test_deltanet(Gpu &gpu, int steps, bool tiled, uint32_t nb = 1) {
     struct {
         uint32_t channels, hk, hv, z_off, b_off, a_off, tiled;
         float eps;
-        uint32_t nb, stride;
-    } p{(uint32_t)C, Hk, Hv, 10240, 16384, 16432, tiled, 1e-6f, nb, (uint32_t)P};
+        uint32_t nb, stride, write_y;
+    } p{(uint32_t)C, Hk, Hv, 10240, 16384, 16432, tiled, 1e-6f, nb, (uint32_t)P, 1};
     std::mt19937 rng(11);
     std::normal_distribution<float> nd(0.f, 1.f);
     GpuBuf proj = gpu.alloc_buffer((uint64_t)nb * P * 4), cw = gpu.alloc_buffer(C * K * 4), ssm_a = gpu.alloc_buffer(Hv * 4),
@@ -261,7 +261,7 @@ double test_deltanet(Gpu &gpu, int steps, bool tiled, uint32_t nb = 1) {
         const GpuBuf &cin = st % 2 ? cs1 : cs0, &cout = st % 2 ? cs0 : cs1;
         gpu.begin();
         gpu.dispatch("deltanet_fused", Hv, 1, 4 * Dv,
-                     {proj.addr, cw.addr, cin.addr, cout.addr, ssm_a.addr, dtb.addr, gw.addr, sstate.addr, y.addr}, &p,
+                     {proj.addr, cw.addr, cin.addr, cout.addr, ssm_a.addr, dtb.addr, gw.addr, sstate.addr, y.addr, sstate.addr}, &p,
                      sizeof(p));
         gpu.end_and_wait();
         worst = std::max(worst, max_rel_err((const float *)y.cpu, ref_y));
