@@ -102,6 +102,12 @@ int main(int argc, char **argv) {
                 for (const Case &c : kCases) bench(fname, tile, c, t.tm, t.tn, t.sg * 32);
             }
         }
+        if (only && strcmp(only, "sg_scan") == 0)
+            for (int sg : {1, 2, 4, 8}) {
+                char tile[32];
+                snprintf(tile, sizeof(tile), "64x64_sg%d", sg);
+                for (const Case &c : kCases) bench(std::string("mm_f16_f16_") + tile, tile, c, 64, 64, sg * 32);
+            }
         if (!only || strcmp(only, "sg_f16_f16") == 0)
             for (const Case &c : kCases) bench("sg_f16_f16_64x64_sg4", "64x64_sg4", c, 64, 64, 128);
     }

@@ -34,6 +34,9 @@ inline void mm2d(PA a, PB b, device TC *c, constant Shape &s, uint2 tg) {
     MM2D(NAME, TA, PA, TB, PB, TC, BDIV, 128, 128, 8)
 
 MM2D_TILES(mm_f16_f16, half, device half *, half, device half *, float, 1)
+MM2D(mm_f16_f16, half, device half *, half, device half *, float, 1, 64, 64, 1)
+MM2D(mm_f16_f16, half, device half *, half, device half *, float, 1, 64, 64, 2)
+MM2D(mm_f16_f16, half, device half *, half, device half *, float, 1, 64, 64, 8)
 MM2D_TILES(mm_bf16_bf16, bfloat, device bfloat *, bfloat, device bfloat *, float, 1)
 MM2D_TILES(mm_i8_i8, int8_t, device int8_t *, int8_t, device int8_t *, int32_t, 1)
 MM2D_TILES(mm_f16_i8, half, device half *, int8_t, device int8_t *, float, 1)
