@@ -5,6 +5,8 @@
 #include <unordered_map>
 #include <vector>
 
+size_t complete_utf8(const std::string &s);
+
 struct Tokenizer {
     std::vector<std::string> id_to_token;
     std::unordered_map<std::string, int32_t> token_to_id;

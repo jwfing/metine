@@ -242,3 +242,12 @@ void Tokenizer::decode_append(int32_t id, std::string &out) const {
         i += n;
     }
 }
+
+size_t complete_utf8(const std::string &s) {
+    size_t n = s.size(), i = n;
+    while (i > 0 && n - i < 4 && ((unsigned char)s[i - 1] & 0xC0) == 0x80) i--;
+    if (i == 0) return n;
+    unsigned char c = (unsigned char)s[i - 1];
+    size_t need = c < 0x80 ? 1 : (c >> 5) == 6 ? 2 : (c >> 4) == 14 ? 3 : 4;
+    return n - (i - 1) >= need ? n : i - 1;
+}

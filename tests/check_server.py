@@ -1,0 +1,105 @@
+import json
+import re
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+PORT = 18081
+URL = f"http://127.0.0.1:{PORT}"
+LOG = ROOT / ".tmp/check_server.log"
+
+
+def post(body, raw=False):
+    req = urllib.request.Request(URL + "/v1/chat/completions", data=body if raw else json.dumps(body).encode(), method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=600) as r:
+            return r.status, r.read().decode()
+    except urllib.error.HTTPError as e:
+        return e.code, e.read().decode()
+
+
+def stream(body):
+    status, text = post(dict(body, stream=True))
+    content, reasoning, finish = "", "", None
+    assert status == 200 and text.rstrip().endswith("data: [DONE]"), text[-300:]
+    for line in text.split("\n"):
+        if not line.startswith("data: ") or line == "data: [DONE]":
+            continue
+        ch = json.loads(line[6:])["choices"][0]
+        content += ch["delta"].get("content", "")
+        reasoning += ch["delta"].get("reasoning_content", "")
+        finish = ch["finish_reason"] or finish
+    return content, reasoning, finish
+
+
+LOG.parent.mkdir(exist_ok=True)
+log = open(LOG, "w")
+srv = subprocess.Popen([str(ROOT / "build/m5e"), "serve", "--models", "inkling=models/inkling-2-mini-m5w,qwen=models/qwen3.8-27b-m5w",
+                        "--port", str(PORT), "--ctx", "8192"], cwd=ROOT, stderr=log, stdout=log)
+ok = True
+
+
+def check(name, cond, detail=""):
+    global ok
+    ok &= bool(cond)
+    print(f"{'OK  ' if cond else 'FAIL'} {name} {detail}")
+
+
+try:
+    for _ in range(240):
+        if "listening" in LOG.read_text():
+            break
+        time.sleep(0.5)
+    models = json.loads(urllib.request.urlopen(URL + "/v1/models").read())
+    check("GET /v1/models lists both models", sorted(m["id"] for m in models["data"]) == ["inkling", "qwen"])
+    for model, effort in [("inkling", "low"), ("qwen", "low")]:
+        body = {"model": model, "messages": [{"role": "user", "content": "What is 17 + 25? Reply with the number."}], "temperature": 0, "max_tokens": 400,
+                "reasoning_effort": effort}
+        status, text = post(body)
+        r = json.loads(text)
+        msg = r["choices"][0]["message"]
+        check(f"{model}: non-stream answer", status == 200 and "42" in msg["content"] and r["choices"][0]["finish_reason"] == "stop",
+              repr(msg["content"][:80]))
+        check(f"{model}: reasoning in its own field", len(msg.get("reasoning_content", "")) > 0 and "<" not in msg["content"])
+        check(f"{model}: usage counts", r["usage"]["completion_tokens"] > 0 and r["usage"]["prompt_tokens"] > 0)
+        c, rs, fin = stream(body)
+        check(f"{model}: streamed deltas equal the non-stream message", c == msg["content"] and rs == msg.get("reasoning_content", "") and fin == "stop")
+    status, text = post({"model": "qwen", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 5, "temperature": 0.7, "seed": 1})
+    check("qwen: sampled request", status == 200 and json.loads(text)["usage"]["completion_tokens"] > 0)
+    for name, body, raw in [("bad json", b"{bad", True), ("unknown role", {"messages": [{"role": "x", "content": "a"}]}, False),
+                            ("unknown model", {"model": "nope", "messages": [{"role": "user", "content": "a"}]}, False),
+                            ("context overflow", {"messages": [{"role": "user", "content": "a"}], "max_tokens": 100000}, False),
+                            ("top_p out of range", {"messages": [{"role": "user", "content": "a"}], "max_tokens": 3, "top_p": 2}, False),
+                            ("negative seed", {"messages": [{"role": "user", "content": "a"}], "max_tokens": 3, "seed": -1}, False)]:
+        status, text = post(body, raw)
+        check(f"400 on {name}", status == 400 and "error" in json.loads(text), text[:100])
+    for n in range(3, 13):
+        status, text = post({"model": "qwen", "messages": [{"role": "user", "content": "Reply with exactly these characters and nothing else: \U0001F99C\U00013000\U00013001\U00013002\U00013003"}],
+                             "temperature": 0, "max_tokens": n, "reasoning_effort": "none"})
+        if status != 200:
+            break
+    check("cut multi-byte characters never reach the JSON (max_tokens 3..12)", status == 200, text[:80])
+    req = urllib.request.Request(URL + "/v1/chat/completions", method="POST",
+                                 data=json.dumps({"model": "qwen", "messages": [{"role": "user", "content": "Write a long story."}], "stream": True,
+                                                  "max_tokens": 2000}).encode())
+    r = urllib.request.urlopen(req, timeout=60)
+    r.read(200)
+    r.close()
+    t = time.time()
+    urllib.request.urlopen(URL + "/health").read()
+    check("a dropped stream frees the server", time.time() - t < 15, f"{time.time() - t:.1f} s")
+    check("server still alive after bad requests", json.loads(urllib.request.urlopen(URL + "/health").read())["status"] == "ok")
+    loads = [float(x) for x in re.findall(r"ready in ([0-9.]+) s", LOG.read_text())]
+    check("model switch under 3 s", len(loads) >= 2 and max(loads) < 3.0, f"load times {loads}")
+finally:
+    srv.terminate()
+    srv.wait()
+    log.close()
+if ok:
+    LOG.unlink()
+print("OK" if ok else "FAIL")
+sys.exit(0 if ok else 1)

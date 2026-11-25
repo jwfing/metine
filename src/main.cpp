@@ -5,6 +5,7 @@
 #include "log.h"
 #include "qwen_gpu.h"
 #include "sampler.h"
+#include "server.h"
 #include "tokenizer.h"
 #include "weights.h"
 
@@ -136,15 +137,6 @@ std::set<int32_t> eos_ids(const std::string &dir) {
     else
         ids.insert((int32_t)e.as_int());
     return ids;
-}
-
-size_t complete_utf8(const std::string &s) {
-    size_t n = s.size(), i = n;
-    while (i > 0 && n - i < 4 && ((unsigned char)s[i - 1] & 0xC0) == 0x80) i--;
-    if (i == 0) return n;
-    unsigned char c = (unsigned char)s[i - 1];
-    size_t need = c < 0x80 ? 1 : (c >> 5) == 6 ? 2 : (c >> 4) == 14 ? 3 : 4;
-    return n - (i - 1) >= need ? n : i - 1;
 }
 
 int run_inkling(const Args &a, const std::string &dir) {
@@ -417,6 +409,25 @@ int cmd_bench(int argc, char **argv) {
     return 0;
 }
 
+int cmd_serve(int argc, char **argv) {
+    Args a = parse(argc, argv, {}, {"--models", "--port", "--ctx"});
+    const std::string spec = a.get("--models", "");
+    if (spec.empty()) M5E_FAIL("serve needs --models name=dir[,name=dir...]");
+    std::map<std::string, std::string> models;
+    std::string first;
+    for (size_t b = 0; b <= spec.size();) {
+        size_t e = spec.find(',', b);
+        if (e == std::string::npos) e = spec.size();
+        const std::string item = spec.substr(b, e - b);
+        const size_t eq = item.find('=');
+        if (eq == std::string::npos || eq == 0 || eq + 1 == item.size()) M5E_FAIL("serve: bad --models entry '%s' (want name=dir)", item.c_str());
+        if (!models.emplace(item.substr(0, eq), item.substr(eq + 1)).second) M5E_FAIL("serve: model name %s given twice", item.substr(0, eq).c_str());
+        if (first.empty()) first = item.substr(0, eq);
+        b = e + 1;
+    }
+    return serve(models, first, (uint32_t)integer(a, "--ctx", "32768", 256, 1 << 20), (int)integer(a, "--port", "8080", 1, 65535));
+}
+
 void usage() {
     fprintf(stderr, "usage:\n"
                     "  m5e info <model.gguf | model.safetensors | model_dir>\n"
@@ -426,7 +437,8 @@ void usage() {
                     "  m5e bench -m <m5w_dir> [-p N] [-n N] [--prefill-chunk N]\n"
                     "  m5e convert <mlx_model_dir> <out_dir> [mlx_mtp_dir]\n"
                     "  m5e convert <model.gguf> <out_dir> <hf_config_dir>\n"
-                    "  m5e convert <inkling_dir> <out_dir>\n");
+                    "  m5e convert <inkling_dir> <out_dir>\n"
+                    "  m5e serve --models name=m5w_dir[,name=m5w_dir...] [--port 8080] [--ctx N]\n");
     exit(1);
 }
 
@@ -442,5 +454,6 @@ int main(int argc, char **argv) {
         return 0;
     }
     if (cmd == "bench") return cmd_bench(argc, argv);
+    if (cmd == "serve") return cmd_serve(argc, argv);
     usage();
 }

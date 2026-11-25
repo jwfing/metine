@@ -115,7 +115,7 @@
 
 ## M7 服务与收尾
 
-- [ ] T7.1 HTTP 服务：OpenAI 兼容 `/v1/chat/completions`，流式，思考内容单独字段。
+- [x] T7.1 HTTP 服务：OpenAI 兼容 `/v1/chat/completions`，流式，思考内容单独字段。
 - [ ] T7.2 模型切换，单模型驻留，切换 < 3 秒。
 - [ ] T7.3 工具调用格式。
 - [ ] T7.4 回归基准脚本，对比 llama.cpp 等。
