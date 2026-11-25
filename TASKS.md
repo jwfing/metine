@@ -87,7 +87,8 @@
   - 未解决：pp2048 357 tok/s、pp4096 318 tok/s（段长 1024/512），低于 520；每 token 约 2.8 ms，其中 int8 GEMM 约 2.27 ms（T4.1 只到峰值 57%）。见 bench/prefill.md。
 - [!] T4.5 Qwen 提示缓存与状态快照，命中时首 token ≤ 200 ms。
   - 未解决：命中且剩余 ≤ 8 个 token 时首 token 93–151 ms；剩余一整段新问答（几十个 token）时 356–358 ms，超过 200 ms，时间在短段 GEMM 预填充（按 64 行分块）。见 bench/prefill.md。
-- [ ] T4.6 矩阵单元批量验证落地后复核推测解码：MTP 草稿长度（A14）与 DFlash 长块（A15），保留更快者。
+- [!] T4.6 矩阵单元批量验证落地后复核推测解码：MTP 草稿长度（A14）与 DFlash 长块（A15），保留更快者。
+  - 未解决：矩阵单元批量验证没有落地（验证仍是 nb ≤ 8 的标量 GEMV）。按现有实现复测：MTP 代码类 k = 2 最快（30.4 tok/s），保持默认；DFlash 用现有验证估 24.5 tok/s，若验证改走 GEMM 估约 36 tok/s，会快于 MTP，但 DFlash 草稿模型与矩阵单元验证都未实现。数据见 bench/mtp.md “复核草稿长度与 DFlash（T4.6）”。
 
 ## M5 Inkling 2 Mini 正确性
 
