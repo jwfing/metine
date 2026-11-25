@@ -1,5 +1,8 @@
 #include <metal_stdlib>
+#include <metal_tensor>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 using namespace metal;
+using namespace mpp::tensor_ops;
 
 #include "conv.h"
 
@@ -77,6 +80,46 @@ kernel void ink_q8_mm(device const uchar *w [[buffer(0)]], device const float *x
     for (uint i = t; i < 64 * n; i += 128) {
         const uint r = i % 64, tok = i / 64;
         if (row0 + r < p.rows) out[(ulong)(t0 + tok) * p.out_tok + p.row_out0 + row0 + r] = cs[r * 32 + tok];
+    }
+}
+
+kernel void ink_to_half(device const float4 *x [[buffer(0)]], device half4 *y [[buffer(1)]], constant uint &n4 [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+    if (i < n4) y[i] = half4(x[i]);
+}
+
+kernel void ink_q8_m2d(device const uchar *w [[buffer(0)]], device half *x [[buffer(1)]], device float *out [[buffer(2)]], constant Q8MParams &p [[buffer(3)]],
+                       uint2 tg [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]]) {
+    using ext = dextents<int32_t, 2>;
+    threadgroup half ws[64 * 64];
+    threadgroup float cs[64 * 64];
+    const uint row0 = tg.x * 64, t0 = tg.y * 64, n = min(64u, p.T - t0);
+    tensor<device half, ext, tensor_inline> A(x, ext(p.k, int(t0 + 64)), array<int, 2>{1, int(p.in_tok)});
+    tensor<threadgroup half, ext, tensor_inline> W(ws, ext(64, 64), array<int, 2>{1, 64});
+    tensor<threadgroup float, ext, tensor_inline> C(cs, ext(64, 64), array<int, 2>{1, 64});
+    constexpr auto desc = matmul2d_descriptor(64, 64, 64, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroups<4>> op;
+    auto a0 = A.slice(0, t0);
+    auto acc = op.template get_destination_cooperative_tensor<decltype(a0), decltype(W), float>();
+#pragma unroll
+    for (uint16_t i = 0; i < acc.get_capacity(); ++i)
+        if (acc.is_valid_element(i)) acc[i] = 0;
+    const uint r = t / 2, half_blk = t % 2;
+    device const uchar *wr = w + (ulong)min(row0 + r, p.rows - 1) * (p.k / 32 * 34);
+    for (uint k0 = 0; k0 < p.k; k0 += 64) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        device const uchar *q = wr + (k0 / 32 + half_blk) * 34;
+        const half d = *(device const half *)q;
+        threadgroup half *dst = ws + r * 64 + half_blk * 32;
+        for (uint j = 0; j < 32; j++) dst[j] = d * half(as_type<char>(q[2 + j]));
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        auto ak = A.slice(k0, t0);
+        op.run(ak, W, acc);
+    }
+    acc.store(C);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = t; i < 64 * n; i += 128) {
+        const uint rr = i % 64, tok = i / 64;
+        if (row0 + rr < p.rows) out[(ulong)(t0 + tok) * p.out_tok + p.row_out0 + row0 + rr] = cs[tok * 64 + rr];
     }
 }
 

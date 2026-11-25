@@ -379,6 +379,12 @@ DSpark 最长草稿 7 个，验证块最长 8 个 token（pp8 111.7 tok/s，约 
 
 实测（`m5e bench -p N -n 2`）：pp512 320 → 488、pp2048 299 → 443、pp4096 288 → 419 tok/s；解码不变（tg128 50.8）。
 
+稠密投影：专家改造后再按类别拆分 pp2048（445 tok/s，约 4.60 s）：专家约 1.79 s，稠密投影约 0.85 s，注意力约 0.61 s，消息门（`ink_ctrl_down` / `ink_ctrl_apply`）约 0.57 s，`ink_res_seq` 约 0.12 s，其余（混合、归一、路由等）约 0.66 s。块长 > 16 时稠密投影改用 `ink_q8_m2d`：64 行 × 64 个 token 一块，K 每步 64，Q8_0 权重块解码成 half（d × q 在 half 里舍入）放进线程组内存，左操作数是 `ink_to_half` 转出的 half 输入（`pnorm_h`、`patt_h`），`matmul2d` 累积到 float。块长 ≤ 16 仍用 `ink_q8_gv`；DSpark 注入的 GEMV / 矩阵乘不变。
+
+正确性：`--prefill` 8/8；`--prefill-vs-step` N = 17、33、64、130、300、600、1300 下一个 token 都相同（logits 差 0.007–0.52）；256 个位置 280/282，0 个参考差 ≥ 0.1 的分歧；`check_prompt_cache.py inkling`、`check_dspark.py 128 2` 全部一致。
+
+实测：pp512 488 → 541、pp2048 443 → 524、pp4096 419 → 491 tok/s；tg128 50.9。
+
 ## 推测解码（T6.7）
 
 DSpark 草稿模型的结构（`config.json` 的 `mtp_config`，DSPARK Q8_0 GGUF 的元数据，llama.cpp `src/models/dflash.cpp` 与 `src/models/dspark.cpp`）：
