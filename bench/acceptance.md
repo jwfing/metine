@@ -59,6 +59,33 @@ PRD 第 6 节逐条实测，本机 M5 Pro 48 GB，提交 f3eea86 之后的构建
 
 其余指标（推测解码 Qwen ≥ 25.8、Inkling ≥ 1.3 倍、提交开销、加载时间、Qwen 贪心一致、GPU 内存）未修订，上面两表已记为达成。
 
+## 终验（提交 85e55b4，2026-11-25）
+
+在最终提交上按 PRD 6.1 重跑下表各项（PRD 第 6 节中适用的指标；修订过的按 6.1 的目标，其余按原目标）：
+
+| 指标 | 目标（PRD 6.1） | 实测 | 结论 |
+|---|---|---|---|
+| Qwen 逐 token 解码 4-bit | ≥ 17.4 tok/s | 17.62 tok/s | 达成 |
+| Qwen 相对最快现有实现（逐 token） | ≥ 17.4 tok/s（约 0.95 倍） | 17.62 / 18.36 = 0.96 倍 | 达成 |
+| Qwen 推测解码，代码 | ≥ 25.8 tok/s | 30.57 tok/s | 达成 |
+| Qwen 3.5 bpw | ≥ 15.3 tok/s | 16.05 tok/s | 达成 |
+| Qwen 预填充 2K–4K | ≥ 315 tok/s | pp2048 363.05，pp4096 320.48 tok/s | 达成 |
+| Qwen 带宽 / 提交开销 | ≥ 84% / < 3% | 258.3 GB/s（85.2%）/ 0.19% | 达成 |
+| Qwen 矩阵乘吞吐 | ≥ 55% | 56–58% | 达成 |
+| Qwen 首 token（缓存命中） | 剩 ≤ 8 个 ≤ 200 ms；剩 9–32 个 ≤ 400 ms | 96–155 ms；剩 31 个 360 ms | 达成 |
+| Qwen 贪心与 mlx-lm 一致 | 前 256 个 token | 256/256 | 达成 |
+| Inkling 逐 token 解码 / 相对 llama.cpp / 提交开销 | ≥ 49 tok/s / ≥ 1.3 倍 / < 10% | 49.24 tok/s / 1.39 倍 / 1.59% | 达成 |
+| Inkling 推测解码（DSpark），代码 | ≥ 55 tok/s | 55.44 tok/s | 达成 |
+| Inkling 预填充 2K–4K | ≥ 285 tok/s | pp2048 300.86，pp4096 287.63 tok/s | 达成 |
+| Inkling 贪心与参考一致 | 分歧只在近似并列处 | 280/282，0 个参考差 ≥ 0.1 的分歧 | 达成 |
+| Inkling 首 token（缓存命中） | ≤ 200 ms | 完全命中 53 ms，剩 4 个 token 150 ms | 达成 |
+| 加载到可用（热缓存） | ≤ 3 s | Qwen 4-bit 0.49 s，Qwen IQ3_S 1.88 s，Inkling 0.54 s | 达成 |
+| GPU 内存 | ≤ 24 GB | Qwen 4-bit 18.44 GB，Qwen IQ3_S 14.62 GB，Inkling 19.30 GB | 达成 |
+
+来源：`python bench/regression.py`（regression.md）、`m5e bench -p 4097 / 4096 -n 2`、`build/gemm_q4_bench`、`tests/check_prompt_cache.py qwen` 与 `inkling`、`tests/check_qwen.py gpu 256`、`build/inkling_gpu_test models/inkling-2-mini-m5w 256`、`m5e serve` 日志；`tests/check_dspark.py 128 2` 四个提示的推测输出与逐 token 贪心相同。
+
+Inkling 内存比 T7.6 的 18.89 GB 多约 0.41 GB：主要来自 T6.6 续把预填充块长由 128 提到 512（各按块长分配的预填充缓冲变为 4 倍，滑动层 KV 容量随之加大），DSpark 用的 `pfeat`、`plog`、`hlog` 约 40 MB。
+
 ## 说明
 
 - Qwen 贪心一致性按 A17 用逐 token 路径核对（`check_qwen.py` 走 `qwen_dump` 逐 token 前向）；`m5e run` 默认的 int8 预填充与 fp32 逐 token 的 logits 相差约 1%，部分提示在 256 个 token 内分叉。
