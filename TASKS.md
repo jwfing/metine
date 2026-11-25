@@ -93,7 +93,8 @@
 - [x] T5.2 safetensors 中 NVFP4 / MXFP8 布局确认，专家矩阵解码正确。
 - [x] T5.3 Inkling 分词器与对话模板。
 - [x] T5.4 Inkling CPU 参考前向（注意力、卷积、MoE、softcap）。
-- [ ] T5.5 循环机制（48 次层访问、message、门），贪心前 256 token 与参考一致。
+- [!] T5.5 循环机制（48 次层访问、message、门），贪心前 256 token 与参考一致。
+  - 未解决：同一份 GGUF 上与 llama.cpp 的贪心一致只到 93–116/256 个 token。灯塔、冰箱两个提示的提示末 48 次层访问相差 ≤ 5.1e-4；分叉处前两名 logit 差约 0.02，误差跳变处路由第 8、9 名分数差 0.0012（MoE 路由近似并列放大数值差）；上海提示在提示末第 3 遍层 11 已超容差，未核对路由分数。见 docs/inkling.md。
 - [ ] T5.6 GGUF（IQ4_NL）路径跑通。
 
 ## M6 Inkling 2 Mini 性能（GPU）

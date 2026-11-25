@@ -56,6 +56,8 @@ int main(int argc, char **argv) {
     cp.n_ctx = 4096;
     cp.n_batch = 1;
     cp.n_ubatch = 1;
+    cp.type_k = GGML_TYPE_F32;
+    cp.type_v = GGML_TYPE_F32;
     cp.cb_eval = on_tensor;
     cp.cb_eval_user_data = &cap;
     llama_context *ctx = llama_init_from_model(model, cp);
