@@ -29,4 +29,5 @@ struct Sampler {
     int32_t pick(const std::vector<Candidate> &dist, double u) const;
     int32_t sample(const std::vector<float> &logits);
     int32_t sample_top(const std::vector<Candidate> &top);
+    std::vector<int32_t> speculate(const float *logits, size_t vocab, const std::vector<int32_t> &in);
 };

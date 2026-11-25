@@ -30,7 +30,7 @@ struct QwenGpu {
     QMat embed, lm_head;
     const Tensor *final_norm = nullptr;
     GpuBuf x, proj, lin_y, ffn, q, part, att, logits, tokens, seen, top;
-    uint32_t pos = 0;
+    uint32_t pos = 0, last_base = 0, last_nb = 0;
     bool tiled = false;
     bool has_mtp = false;
     Layer mtp;
@@ -49,6 +49,7 @@ struct QwenGpu {
         std::vector<int32_t> emitted, drafts;
     };
     const SpecResult &spec_step(const std::vector<int32_t> &in);
+    const SpecResult &spec_commit(const std::vector<int32_t> &emitted, uint32_t k);
     void mark_seen(int32_t token);
     void reset();
 

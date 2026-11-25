@@ -112,3 +112,4 @@ add_executable(verify_bench bench/verify_bench.cpp src/json.cpp src/weights.cpp 
 add_dependencies(verify_bench m5e_metallib)
 target_compile_definitions(verify_bench PRIVATE M5E_METALLIB="${CMAKE_BINARY_DIR}/m5e.metallib")
 target_link_libraries(verify_bench "-framework Accelerate" "-framework Metal" "-framework Foundation")
+add_executable(spec_sampler_test tests/spec_sampler_test.cpp src/sampler.cpp)

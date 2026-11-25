@@ -174,12 +174,13 @@ int cmd_run(int argc, char **argv) {
     QwenGpu model(dir, (uint32_t)integer(a, "--ctx", "32768", 256, 262144));
     Sampler sampler(sp);
     const bool greedy = sp.temperature == 0, gpu_top = !greedy && sp.top_k >= 1 && sp.top_k <= 32;
-    const bool can_spec = greedy && model.has_mtp && sp.presence_penalty == 0 && sp.repetition_penalty == 1;
-    const int spec_k = (int)integer(a, "--spec", can_spec ? "2" : "0", 0, 7);
-    if (spec_k && !can_spec) M5E_FAIL("--spec needs --temp 0, no penalties (--presence 0 --repeat 1) and a model with mtp weights");
+    const int spec_k = (int)integer(a, "--spec", model.has_mtp ? "2" : "0", 0, 7);
+    if (spec_k && !model.has_mtp) M5E_FAIL("--spec needs a model with mtp weights (m5e convert with the MTP directory)");
+    const bool spec_fast = spec_k && greedy && sp.presence_penalty == 0 && sp.repetition_penalty == 1;
     if (prompt.size() + (size_t)n_max + 2 * (size_t)spec_k > model.max_ctx)
         M5E_FAIL("prompt plus -n plus 2 x --spec exceeds --ctx %u", model.max_ctx);
-    M5E_LOG("sampling path: %s", spec_k ? "gpu greedy, mtp speculative" : greedy ? "gpu greedy" : gpu_top ? "gpu top-k" : "cpu full logits");
+    M5E_LOG("sampling path: %s", spec_fast ? "gpu greedy, mtp speculative" : spec_k ? "cpu acceptance, mtp speculative"
+                                 : greedy ? "gpu greedy" : gpu_top ? "gpu top-k" : "cpu full logits");
     double t0 = now();
     std::vector<float> logits(model.cfg.vocab);
     std::vector<Candidate> top;
@@ -200,24 +201,34 @@ int cmd_run(int argc, char **argv) {
     shown.reserve((size_t)n_max * 16);
     size_t printed = 0;
     int32_t last = prompt.back();
-    if (!greedy) step(last);
+    if (!greedy && !spec_k) step(last);
+    const size_t V = (size_t)model.cfg.vocab;
     double t1 = now();
     while ((int)out.size() < n_max) {
         int32_t id;
-        if (greedy) {
-            if (pending.empty() && spec_k) {
-                if (spec_in.empty()) {
-                    spec_in = model.greedy_draft(last, (uint32_t)spec_k);
-                    pending.assign(1, spec_in[0]);
-                } else {
-                    const QwenGpu::SpecResult &r = model.spec_step(spec_in);
-                    pending = r.emitted;
-                    spec_in.assign(1, r.emitted.back());
-                    spec_in.insert(spec_in.end(), r.drafts.begin(), r.drafts.end());
-                    spec_steps++;
-                }
-                std::reverse(pending.begin(), pending.end());
+        if (spec_k) {
+            if (pending.empty() && spec_fast && spec_in.empty()) {
+                spec_in = model.greedy_draft(last, (uint32_t)spec_k);
+                pending.assign(1, spec_in[0]);
             } else if (pending.empty()) {
+                const QwenGpu::SpecResult *r;
+                if (spec_in.empty())
+                    r = &model.spec_commit(sampler.speculate(model.forward(last), V, {last}), (uint32_t)spec_k);
+                else if (spec_fast)
+                    r = &model.spec_step(spec_in);
+                else
+                    r = &model.spec_commit(sampler.speculate(model.forward_batch(spec_in.data(), (uint32_t)spec_in.size()), V, spec_in),
+                                           (uint32_t)spec_k);
+                spec_steps += !spec_in.empty();
+                pending = r->emitted;
+                spec_in.assign(1, r->emitted.back());
+                spec_in.insert(spec_in.end(), r->drafts.begin(), r->drafts.end());
+                std::reverse(pending.begin(), pending.end());
+            }
+            id = pending.back();
+            pending.pop_back();
+        } else if (greedy) {
+            if (pending.empty()) {
                 uint32_t n = (uint32_t)std::min(16, n_max - (int)out.size());
                 pending = model.greedy(last, n, sp.presence_penalty, sp.repetition_penalty);
                 std::reverse(pending.begin(), pending.end());
@@ -236,12 +247,12 @@ int cmd_run(int argc, char **argv) {
         fwrite(shown.data() + printed, 1, done - printed, stdout);
         fflush(stdout);
         printed = done;
-        if (!greedy && (int)out.size() < n_max) step(id);
+        if (!greedy && !spec_k && (int)out.size() < n_max) step(id);
     }
     double t2 = now();
     fwrite(shown.data() + printed, 1, shown.size() - printed, stdout);
     printf("\n");
-    size_t prefilled = greedy ? prompt.size() - 1 : prompt.size();
+    size_t prefilled = greedy || spec_k ? prompt.size() - 1 : prompt.size();
     if (prefilled) M5E_LOG("prompt %zu tokens prefilled %.2f tok/s", prefilled, prefilled / (t1 - t0));
     M5E_LOG("generated %zu tokens", out.size());
     if (!out.empty()) M5E_LOG("decode %zu tokens %.2f tok/s", out.size(), out.size() / (t2 - t1));

@@ -79,3 +79,32 @@ int32_t Sampler::sample(const std::vector<float> &logits) {
     seen.push_back(id);
     return id;
 }
+
+std::vector<int32_t> Sampler::speculate(const float *logits, size_t vocab, const std::vector<int32_t> &in) {
+    std::vector<int32_t> out;
+    std::uniform_real_distribution<double> uni(0.0, 1.0);
+    for (size_t b = 0; b < in.size(); b++) {
+        std::vector<Candidate> d = distribution(std::vector<float>(logits + b * vocab, logits + (b + 1) * vocab));
+        if (b + 1 == in.size()) {
+            out.push_back(pick(d, uni(rng)));
+            seen.push_back(out.back());
+            return out;
+        }
+        const int32_t draft = in[b + 1];
+        double pd = 0;
+        for (const Candidate &c : d)
+            if (c.id == draft) pd = c.p;
+        if (uni(rng) < pd) {
+            out.push_back(draft);
+            seen.push_back(draft);
+            continue;
+        }
+        std::vector<Candidate> rest;
+        for (const Candidate &c : d)
+            if (c.id != draft) rest.push_back({c.id, (float)(c.p / (1.0 - pd))});
+        out.push_back(pick(rest, uni(rng)));
+        seen.push_back(out.back());
+        return out;
+    }
+    M5E_FAIL("sampler: speculate called with no tokens");
+}

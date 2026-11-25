@@ -320,6 +320,8 @@ void QwenGpu::encode_layer(Layer &L, uint64_t xa, uint32_t p, uint32_t nb) {
 
 void QwenGpu::encode_step(uint32_t slot, std::vector<float> *layer_out) {
     if (pos >= max_ctx) M5E_FAIL("qwen gpu: context full (%u tokens)", max_ctx);
+    last_base = pos;
+    last_nb = 1;
     encode_embed(slot, x.addr);
     for (Layer &L : layers) {
         encode_layer(L, x.addr, pos, 1);
@@ -442,6 +444,8 @@ void QwenGpu::encode_batch(const int32_t *toks, uint32_t nb) {
         ((uint32_t *)tokens.cpu)[b] = (uint32_t)toks[b];
     }
     const uint64_t H = (uint64_t)cfg.hidden;
+    last_base = pos;
+    last_nb = nb;
     for (uint32_t b = 0; b < nb; b++) encode_embed(b, x.addr + b * H * 4);
     for (Layer &L : layers) encode_layer(L, x.addr, pos, nb);
     gemv_batch("norm", lm_head, x.addr, logits.addr, final_norm, nb);
@@ -476,26 +480,37 @@ const std::vector<int32_t> &QwenGpu::verify(const int32_t *toks, uint32_t nb) {
 }
 
 const QwenGpu::SpecResult &QwenGpu::spec_step(const std::vector<int32_t> &in) {
-    if (!has_mtp) M5E_FAIL("qwen gpu: speculative decoding needs mtp weights");
-    const uint32_t nb = (uint32_t)in.size(), k = nb - 1, P = pos;
+    const uint32_t nb = (uint32_t)in.size();
     if (nb < 2 || nb > kMaxBatch) M5E_FAIL("qwen gpu: speculative step with %u tokens outside 2..%u", nb, kMaxBatch);
     std::vector<int32_t> out = verify(in.data(), nb);
     uint32_t a = 0;
-    while (a < k && in[a + 1] == out[a]) a++;
-    spec.emitted.assign(in.begin() + 1, in.begin() + 1 + a);
-    spec.emitted.push_back(out[a]);
+    while (a + 1 < nb && in[a + 1] == out[a]) a++;
+    std::vector<int32_t> emitted(in.begin() + 1, in.begin() + 1 + a);
+    emitted.push_back(out[a]);
+    return spec_commit(emitted, nb - 1);
+}
+
+const QwenGpu::SpecResult &QwenGpu::spec_commit(const std::vector<int32_t> &emitted, uint32_t k) {
+    if (!has_mtp) M5E_FAIL("qwen gpu: speculative decoding needs mtp weights");
+    const uint32_t a = (uint32_t)emitted.size() - 1, P = last_base;
+    if (emitted.empty() || a >= last_nb || k == 0 || a + k + 1 > kMaxSteps)
+        M5E_FAIL("qwen gpu: commit of %zu tokens after a forward of %u tokens (k=%u)", emitted.size(), last_nb, k);
     gpu.begin();
-    if (a < k)
+    if (a + 1 < last_nb)
         for (Layer &L : layers)
             if (L.linear) encode_deltanet(L, L.hist.addr, a + 1, false);
     gpu.barrier();
     pos = P + a + 1;
     uint32_t *t = (uint32_t *)tokens.cpu;
-    for (uint32_t i = 0; i <= a; i++) t[i] = (uint32_t)spec.emitted[i];
+    for (uint32_t i = 0; i <= a; i++) {
+        if (emitted[i] < 0 || emitted[i] >= cfg.vocab) M5E_FAIL("qwen gpu: token %d out of range", emitted[i]);
+        t[i] = (uint32_t)emitted[i];
+    }
     const uint64_t H = (uint64_t)cfg.hidden;
     encode_mtp(0, P, a + 1, x.addr, final_norm, true);
     for (uint32_t j = 1; j < k; j++) encode_mtp(a + j, P + a + j, 1, mtp_x.addr + (j == 1 ? a * H * 4 : 0), mtp_norm, true);
     gpu.end_and_wait();
+    spec.emitted = emitted;
     spec.drafts.assign(t + a + 1, t + a + 1 + k);
     return spec;
 }
