@@ -66,6 +66,14 @@ struct AttnBParams {
     float alpha, floor_n, qk_clip, rel_clip, eps, conv_scale, scale;
 };
 
+struct GemmF32Params {
+    uint32_t k, lda, ldb, ldc;
+};
+
+struct CtrlBParams {
+    uint32_t h, nc, x_stride, msg0, x_tok, m_tok, tmax;
+};
+
 struct ResParams {
     uint32_t h, T, mode, top_k, conv, block_start;
     float conv_scale;
@@ -84,7 +92,7 @@ InklingGpu::InklingGpu(const std::string &dir, uint32_t max_ctx_)
     if (wf.format != "m5w" || std::find(wf.st_meta.begin(), wf.st_meta.end(), std::make_pair(std::string("model"), std::string("inkling2_loop"))) == wf.st_meta.end())
         M5E_FAIL("inkling gpu: %s is not an inkling m5w directory (run m5e convert)", dir.c_str());
     if (c.head_dim != (int)kHead || c.heads != 3 * c.kv_heads || c.d_rel > 32 || c.experts > 256 || c.top_k > 32 || c.hidden % 256 ||
-        c.ffn % 32 || c.gate_rank % 4 || 3 * c.hidden > 4 * 1728 || c.heads * (int)kHead > 4 * 1728 || c.layers % c.block || c.layers / c.block > 4 || c.loop_start % c.block ||
+        c.ffn % 32 || c.gate_rank % 32 || 3 * c.hidden > 4 * 1728 || c.heads * (int)kHead > 4 * 1728 || c.layers % c.block || c.layers / c.block > 4 || c.loop_start % c.block ||
         c.loop_end - c.loop_start != 2 * c.block || max_ctx == 0)
         M5E_FAIL("inkling gpu: unsupported dimensions or loop structure");
     std::unordered_map<std::string, const Tensor *> by;
@@ -216,6 +224,8 @@ InklingGpu::InklingGpu(const std::string &dir, uint32_t max_ctx_)
     py = gpu.alloc_buffer(TM * H * 4);
     pnorm = gpu.alloc_buffer(TM * 3 * H * 4);
     pnorm_h = gpu.alloc_buffer(TM * 3 * H * 2);
+    pu = gpu.alloc_buffer(3 * TM * 2 * H * 4);
+    pfg = gpu.alloc_buffer(3 * TM * 2 * H * 4);
     patt_h = gpu.alloc_buffer(TM * Q * 2);
     ptok = gpu.alloc_buffer(TM * 4);
     pfeat = gpu.alloc_buffer(4 * TM * H * 4);
@@ -495,12 +505,22 @@ void InklingGpu::encode_visit_b(int li, int vi, int msg_layer, uint32_t T) {
     }
     const bool ctrl = msg_layer >= 0;
     auto control = [&](uint32_t nc, uint32_t first, uint32_t x_stride, uint64_t x, uint32_t x_tok) {
-        CtrlParams cp{H, (uint32_t)c.gate_rank, nc, x_stride, (uint32_t)msg_layer * 4 + first, x_tok, core * 4};
-        auto wa = [&](uint32_t kk, uint32_t part) { return gpu.addr(*L.ctrl[first + std::min(kk, nc - 1)][part]); };
-        gpu.dispatch("ink_ctrl_down", (nc * c.gate_rank + 7) / 8, T, 256, {wa(0, 0), wa(1, 0), wa(2, 0), x, pmsgs.addr, pz.addr}, &cp, sizeof(cp));
+        const uint32_t rank = (uint32_t)c.gate_rank, mt = (T + 31) / 32;
+        const CtrlBParams cb{H, nc, x_stride, (uint32_t)msg_layer * 4 + first, x_tok, core * 4, TM};
+        auto wa = [&](uint32_t k, uint32_t part) { return gpu.addr(*L.ctrl[first + k][part]); };
+        auto gemm = [&](uint64_t a, uint64_t b, uint64_t out, uint32_t n, uint32_t k, uint32_t ldc) {
+            const GemmF32Params gp{k, k, k, ldc};
+            gpu.dispatch("ink_gemm_nt", n / 32, mt, 128, {a, b, out}, &gp, sizeof(gp));
+        };
+        gpu.dispatch("ink_ctrl_prep", nc, T, 256, {x, pmsgs.addr, pu.addr}, &cb, sizeof(cb));
         gpu.barrier();
-        gpu.dispatch("ink_ctrl_apply", (H + 255) / 256, nc * T, 256,
-                     {wa(0, 1), wa(1, 1), wa(2, 1), wa(0, 2), wa(1, 2), wa(2, 2), x, pmsgs.addr, pz.addr, psrc.addr}, &cp, sizeof(cp));
+        for (uint32_t k = 0; k < nc; k++) gemm(pu.addr + (uint64_t)k * TM * 2 * H * 4, wa(k, 0), pz.addr + (uint64_t)k * TM * rank * 4, rank, 2 * H, rank);
+        gpu.barrier();
+        for (uint32_t k = 0; k < nc; k++)
+            for (uint32_t part = 1; part < 3; part++)
+                gemm(pz.addr + (uint64_t)k * TM * rank * 4, wa(k, part), pfg.addr + ((uint64_t)k * TM * 2 * H + (part - 1) * H) * 4, H, rank, 2 * H);
+        gpu.barrier();
+        gpu.dispatch("ink_ctrl_mix", (H + 255) / 256, nc * T, 256, {x, pmsgs.addr, pfg.addr, psrc.addr}, &cb, sizeof(cb));
         gpu.barrier();
     };
     if (ctrl) {

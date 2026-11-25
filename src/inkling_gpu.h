@@ -39,7 +39,7 @@ struct InklingGpu {
     const Tensor *embed = nullptr, *unembed = nullptr, *embed_norm = nullptr, *final_norm = nullptr, *out_query = nullptr;
     GpuBuf slots, mixed, src, proj, q, r, part, att, msgs, msgq, z, scores, counter, ids, wts, xn, act, logits, top, seen, scratch_seen, tokens;
     GpuBuf pslots, pmixed, psrc, pproj, pq, pr, patt, pmsgs, pz, pscores, pcounter, pids, pwts, pxn, offs, list, pact, ppart, py, pnorm, ptok;
-    GpuBuf pfeat, plog, vtok, pxg, pag, pnorm_h, patt_h;
+    GpuBuf pfeat, plog, vtok, pxg, pag, pnorm_h, patt_h, pu, pfg;
     int pos = 0;
     bool feats = false;
     int feat_visit[3] = {-1, -1, -1};

@@ -83,6 +83,57 @@ kernel void ink_q8_mm(device const uchar *w [[buffer(0)]], device const float *x
     }
 }
 
+struct GemmF32Params {
+    uint k, lda, ldb, ldc;
+};
+
+kernel void ink_gemm_nt(device const float *a [[buffer(0)]], device const float *b [[buffer(1)]], device float *c [[buffer(2)]],
+                        constant GemmF32Params &p [[buffer(3)]], uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]]) {
+    const uint m0 = tg.y * 32, n0 = tg.x * 32 + sg * 8;
+    simdgroup_float8x8 acc[4];
+    for (uint i = 0; i < 4; i++) acc[i] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    for (uint k0 = 0; k0 < p.k; k0 += 8) {
+        simdgroup_float8x8 bm, am;
+        simdgroup_load(bm, b + (ulong)n0 * p.ldb + k0, p.ldb, ulong2(0, 0), true);
+        for (uint i = 0; i < 4; i++) {
+            simdgroup_load(am, a + (ulong)(m0 + i * 8) * p.lda + k0, p.lda);
+            simdgroup_multiply_accumulate(acc[i], am, bm, acc[i]);
+        }
+    }
+    for (uint i = 0; i < 4; i++) simdgroup_store(acc[i], c + (ulong)(m0 + i * 8) * p.ldc + n0, p.ldc);
+}
+
+struct CtrlBParams {
+    uint h, nc, x_stride, msg0, x_tok, m_tok, tmax;
+};
+
+kernel void ink_ctrl_prep(device const float *x [[buffer(0)]], device const float *msgs [[buffer(1)]], device float *u [[buffer(2)]],
+                          constant CtrlBParams &p [[buffer(3)]], uint2 tg [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]],
+                          uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float red[2][8];
+    const uint c = tg.x, tok = tg.y;
+    device const float *xv = x + (ulong)tok * p.x_tok + c * p.x_stride, *mv = msgs + ((ulong)tok * p.m_tok + p.msg0 + c) * p.h;
+    float sx = 0, sm = 0;
+    for (uint i = t; i < p.h; i += 256) sx += xv[i] * xv[i], sm += mv[i] * mv[i];
+    sx = simd_sum(sx), sm = simd_sum(sm);
+    if (lane == 0) red[0][sg] = sx, red[1][sg] = sm;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float ax = 0, am = 0;
+    for (uint g = 0; g < 8; g++) ax += red[0][g], am += red[1][g];
+    const float ix = rsqrt(ax / p.h + 1e-6f), im = rsqrt(am / p.h + 1e-6f);
+    device float *o = u + ((ulong)c * p.tmax + tok) * 2 * p.h;
+    for (uint i = t; i < p.h; i += 256) o[i] = xv[i] * ix, o[p.h + i] = mv[i] * im;
+}
+
+kernel void ink_ctrl_mix(device const float *x [[buffer(0)]], device const float *msgs [[buffer(1)]], device const float *fg [[buffer(2)]],
+                         device float *out [[buffer(3)]], constant CtrlBParams &p [[buffer(4)]], uint2 gid [[thread_position_in_grid]]) {
+    const uint i = gid.x, c = gid.y % p.nc, tok = gid.y / p.nc;
+    if (i >= p.h) return;
+    device const float *r = fg + ((ulong)c * p.tmax + tok) * 2 * p.h;
+    out[((ulong)tok * p.nc + c) * p.h + i] =
+        (1.0f - tanh(r[i])) * x[(ulong)tok * p.x_tok + c * p.x_stride + i] + tanh(r[p.h + i]) * msgs[((ulong)tok * p.m_tok + p.msg0 + c) * p.h + i];
+}
+
 kernel void ink_to_half(device const float4 *x [[buffer(0)]], device half4 *y [[buffer(1)]], constant uint &n4 [[buffer(2)]], uint i [[thread_position_in_grid]]) {
     if (i < n4) y[i] = half4(x[i]);
 }

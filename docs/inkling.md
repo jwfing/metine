@@ -385,6 +385,8 @@ DSpark 最长草稿 7 个，验证块最长 8 个 token（pp8 111.7 tok/s，约 
 
 实测：pp512 488 → 541、pp2048 443 → 524、pp4096 419 → 491 tok/s；tg128 50.9。
 
+消息门：预填充里 `ink_ctrl_down` / `ink_ctrl_apply` 按 token 各开线程组，每个 token 都重读全部 fp32 门控权重。改为 `ink_ctrl_prep`（每个 token 把 x 与消息各自除以 RMS）→ `ink_gemm_nt`（fp32 simdgroup 矩阵乘，32 × 32 一块）算 Z = U·W_dᵀ → 同一内核算 F = Z·W_fᵀ、G = Z·W_gᵀ → `ink_ctrl_mix` 逐元素 (1 − tanh F)·x + tanh G·msg。精度仍为 fp32，只改求和顺序；解码仍用原内核。实测 pp512 541 → 571、pp2048 524 → 540、pp4096 491 → 504 tok/s；正确性同上（`--prefill` 8/8，`--prefill-vs-step` 7 个长度下一个 token 相同，256 个位置 280/282，提示缓存与 DSpark 测试一致，`inkling_attn_test 1300` OK）。按内核去掉调度来估算消息门的耗时不可靠：它的输出决定后面的路由，去掉后专家的分布与耗时也变了。
+
 ## 推测解码（T6.7）
 
 DSpark 草稿模型的结构（`config.json` 的 `mtp_config`，DSPARK Q8_0 GGUF 的元数据，llama.cpp `src/models/dflash.cpp` 与 `src/models/dspark.cpp`）：
