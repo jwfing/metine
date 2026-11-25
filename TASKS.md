@@ -29,7 +29,7 @@
 - [x] T0.5 GPU 带宽：只读内核扫线程组大小，得到峰值 GB/s。写入 `bench/hw.md`，回填 PRD 3.1。
 - [x] T0.6 GPU 与 CPU 同时读内存的总带宽。写入 `bench/hw.md`，在 PRD 5.4 记录 CPU 是否参与起草或 top-k 的决定。
 - [x] T0.7 命令提交开销：空调度提交加等待；单命令缓冲 50、200、500 次调度。写入 `bench/hw.md`。
-- [ ] T0.8 下载模型文件到 `models/`：A3、A4、A7、A8 所列文件。
+- [x] T0.8 下载模型文件到 `models/`：A3、A4、A7、A8 所列文件。
 - [ ] T0.9 现有实现基线：项目内构建 llama.cpp（Metal），跑两个模型 pp512、pp2048、tg128；能装则加 MLX、BaseRT。写入 `bench/baseline.md`，回填 PRD 第 6 节。
 
 ## M1 骨架与 Qwen 参考路径
