@@ -76,8 +76,8 @@ int main() {
         for (uint32_t t = 0; t < 20 * top; t++) ((uint32_t *)ids.cpu)[t] = t * 13 % E;
         for (uint32_t t = 0; t < top; t++) ((float *)wts.cpu)[t] = 1.0f;
         for (uint32_t i = 0; i < Hd; i++) ((float *)x.cpu)[i] = 0.01f * (float)(i % 97);
-        struct { uint32_t rows, k, top_k, expert_rows; float gate_cap, up_cap; uint32_t mx; } pg{F, Hd, top, 2 * F, 4.0f, 25.0f, mx},
-            pd{Hd, F, top, Hd, 4.0f, 25.0f, mx};
+        struct { uint32_t rows, k, top_k, expert_rows; float gate_cap, up_cap; uint32_t mx, conv; float conv_scale; } pg{F, Hd, top, 2 * F, 4.0f, 25.0f, mx, 0, 0},
+            pd{Hd, F, top, Hd, 4.0f, 25.0f, mx, 0, 0};
         double tg = 1e30, td = 1e30;
         for (int r = 0; r < 5; r++) {
             gpu.begin();
@@ -88,7 +88,7 @@ int main() {
             tg = std::min(tg, gpu.end_and_wait() / 20);
             gpu.begin();
             for (int i = 0; i < 20; i++) {
-                gpu.dispatch("moe_down", (Hd + 7) / 8, 1, 64, {w2.addr, s2.addr, fac.addr, ids.addr + i * top * 4, wts.addr, act.addr, y.addr}, &pd, sizeof(pd));
+                gpu.dispatch("moe_down", (Hd + 7) / 8, 1, 64, {w2.addr, s2.addr, fac.addr, ids.addr + i * top * 4, wts.addr, act.addr, y.addr, y.addr, y.addr}, &pd, sizeof(pd));
                 gpu.barrier();
             }
             td = std::min(td, gpu.end_and_wait() / 20);

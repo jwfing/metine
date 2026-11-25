@@ -30,7 +30,9 @@ const GgufValue &gmeta(const WeightFile &wf, const std::string &key) {
     M5E_FAIL("inkling: gguf has no %s", key.c_str());
 }
 
-InklingConfig config_from_json(const std::string &dir) {
+}
+
+InklingConfig load_inkling_config(const std::string &dir) {
     Json j = json_parse_file(dir + "/config.json");
     if (j.at("model_type").as_string() != "inkling2_loop") M5E_FAIL("inkling: %s is not an inkling2_loop model", dir.c_str());
     const Json &t = j.at("text_config"), &loop = t.at("loop_config");
@@ -74,6 +76,8 @@ InklingConfig config_from_json(const std::string &dir) {
             M5E_FAIL("inkling: layer %d attention type does not follow the (i + 1) %% %d rule", i, c.block);
     return c;
 }
+
+namespace {
 
 InklingConfig config_from_gguf(const WeightFile &wf) {
     const std::string a = "inkling2_loop.";
@@ -159,7 +163,7 @@ static void matvec(const InklingRef::Mat &m, int64_t r0, int64_t n, const float 
 
 InklingRef::InklingRef(const std::string &path) : wf(load_weights(path)) {
     const bool gguf = wf.format == "gguf", m5w = wf.format == "m5w";
-    cfg = gguf ? config_from_gguf(wf) : config_from_json(path);
+    cfg = gguf ? config_from_gguf(wf) : load_inkling_config(path);
     if (m5w && std::find(wf.st_meta.begin(), wf.st_meta.end(), std::make_pair(std::string("model"), std::string("inkling2_loop"))) == wf.st_meta.end())
         M5E_FAIL("inkling: %s is not an inkling m5w (run m5e convert)", path.c_str());
     const InklingConfig &c = cfg;

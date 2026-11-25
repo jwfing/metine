@@ -1,5 +1,6 @@
 #include "chat.h"
 #include "convert.h"
+#include "inkling_gpu.h"
 #include "json.h"
 #include "log.h"
 #include "qwen_gpu.h"
@@ -284,12 +285,43 @@ int cmd_run(int argc, char **argv) {
     return 0;
 }
 
+int bench_inkling(const std::string &dir, int np, int ng) {
+    InklingGpu model(dir, (uint32_t)(np + ng));
+    const InklingConfig &c = model.cfg;
+    double bytes = (double)model.unembed->bytes * c.vocab_unpadded / c.vocab;
+    for (int vi = 0; vi < c.visits(); vi++) {
+        const InklingGpu::LayerW &L = model.layers[vi < c.layers ? vi : c.loop_start + (vi - c.layers) % (c.loop_end - c.loop_start)];
+        for (const Tensor *t : {L.attn_in, L.k_in, L.v_in, L.attn_out, L.router})
+            if (t) bytes += (double)t->bytes;
+        bytes += (double)(L.w13->bytes + L.s13->bytes + L.w2->bytes + L.s2->bytes) * c.top_k / c.experts;
+    }
+    model.step(1000);
+    model.reset();
+    double t0 = now();
+    for (int i = 0; i + 1 < np; i++) model.step(1000 + i % 1000);
+    double t1 = now(), g1 = model.gpu.gpu_seconds;
+    int32_t last = 1000 + (np - 1) % 1000;
+    for (int i = 0; i < ng; i++) last = model.step(last);
+    double t2 = now(), gpu_busy = model.gpu.gpu_seconds - g1, tg = ng / (t2 - t1), gbs = bytes * tg / 1e9;
+    printf("pp%d\t%.2f tok/s\t(token by token)\n", np - 1, (np - 1) / (t1 - t0));
+    printf("tg%d\t%.2f tok/s\n", ng, tg);
+    printf("bytes_per_token\t%.3f GB\t(dense Q8_0, 8 of %d experts, router, unembed rows used)\n", bytes / 1e9, c.experts);
+    printf("bandwidth\t%.1f GB/s\t%.1f%% of %.1f GB/s\n", gbs, 100.0 * gbs / kPeakGBs, kPeakGBs);
+    printf("submit_sync_overhead\t%.2f%%\t(gpu busy %.1f ms of %.1f ms decode wall)\n", 100.0 * (1.0 - gpu_busy / (t2 - t1)), gpu_busy * 1e3,
+           (t2 - t1) * 1e3);
+    return 0;
+}
+
 int cmd_bench(int argc, char **argv) {
     Args a = parse(argc, argv, {}, {"-m", "-p", "-n", "--prefill-chunk"});
     std::string dir = a.get("-m", "");
     if (dir.empty()) M5E_FAIL("bench needs -m <model_dir>");
-    check_qwen(dir);
     int np = (int)integer(a, "-p", "512", 2, 1 << 20), ng = (int)integer(a, "-n", "128", 1, 1 << 20);
+    if (json_parse_file(dir + "/config.json").at("model_type").as_string() == "inkling2_loop") {
+        if (a.kv.count("--prefill-chunk")) M5E_FAIL("--prefill-chunk applies to qwen models only");
+        return bench_inkling(dir, np, ng);
+    }
+    check_qwen(dir);
     QwenGpu model(dir, (uint32_t)((np + ng + 255) / 256 * 256));
     model.warmup();
     uint64_t bytes = 0;

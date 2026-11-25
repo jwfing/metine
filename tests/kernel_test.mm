@@ -346,12 +346,13 @@ double test_moe(Gpu &gpu, bool mx) {
     struct {
         uint32_t rows, k, top_k, expert_rows;
         float gate_cap, up_cap;
-        uint32_t mx;
-    } pg{F, Hd, top, 2 * F, 4.0f, 25.0f, mx}, pd{Hd, F, top, Hd, 4.0f, 25.0f, mx};
+        uint32_t mx, conv;
+        float conv_scale;
+    } pg{F, Hd, top, 2 * F, 4.0f, 25.0f, mx, 0, 0}, pd{Hd, F, top, Hd, 4.0f, 25.0f, mx, 0, 0};
     gpu.begin();
     gpu.dispatch("moe_gate_up", (F + 3) / 4, top, 64, {w13.addr, s13.addr, fac.addr, ids.addr, x.addr, act.addr}, &pg, sizeof(pg));
     gpu.barrier();
-    gpu.dispatch("moe_down", (Hd + 7) / 8, 1, 64, {w2.addr, s2.addr, fac.addr, ids.addr, wts.addr, act.addr, y.addr}, &pd, sizeof(pd));
+    gpu.dispatch("moe_down", (Hd + 7) / 8, 1, 64, {w2.addr, s2.addr, fac.addr, ids.addr, wts.addr, act.addr, y.addr, y.addr, y.addr}, &pd, sizeof(pd));
     gpu.end_and_wait();
     return std::max(max_rel_err((const float *)act.cpu, ref_act), max_rel_err((const float *)y.cpu, ref_y));
 }
@@ -386,10 +387,12 @@ double test_moe_route(Gpu &gpu) {
     struct {
         uint32_t experts, k, top_k;
         float scale;
-    } p{E, K, top, 8.0f};
+        uint32_t norm;
+        float eps;
+    } p{E, K, top, 8.0f, 0, 0};
     gpu.begin();
     for (uint32_t rep = 0; rep < 2; rep++) {
-        gpu.dispatch("moe_route", E / 8, 1, 256, {router.addr, bias.addr, x.addr, scores.addr, counter.addr, ids.addr + rep * top * 4, wts.addr + rep * top * 4}, &p,
+        gpu.dispatch("moe_route", E / 8, 1, 256, {router.addr, bias.addr, x.addr, scores.addr, counter.addr, ids.addr + rep * top * 4, wts.addr + rep * top * 4, x.addr, x.addr}, &p,
                      sizeof(p));
         gpu.barrier();
     }

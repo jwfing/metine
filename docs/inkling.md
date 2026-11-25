@@ -244,3 +244,42 @@ KV 缓存：滑动层是 1024 行的环形缓冲（位置 t 存在 t mod 1024，
 把缓存改成 fp32 做过对照：两层误差 1.5e-6 / 2.6e-6，说明余下误差只来自 fp16 KV。保留 fp16：滑动层 40 次访问每 token 读 KV 160 MB，fp32 翻倍。
 
 耗时（GPU 时间，预热后 200 次平均，位置 4095）：滑动层一次访问 20 µs（KV 4 MB）；全注意力层 57 µs（KV 16 MB，其中合并约 9 µs）。每 token 40 次滑动访问约 0.8 ms。块长从 256 改为 64 后，窗口填满后滑动层的并行线程组从 32 增到 128；合并改为 4 个 SIMD 组分块累加，全注意力 4096 处从 27 µs 降到约 9 µs。
+
+## GPU 前向与调度（T6.5）
+
+`InklingGpu`（`src/inkling_gpu.cpp`）读 m5w，每个 token 一条命令缓冲：嵌入 → 48 次层访问 → 最终混合、归一、unembed（softcap 30）→ GPU 上 argmax（`topk_partial` k = 1 + `argmax_final`），CPU 只读回一个 token。`m5e bench -m <inkling_m5w>` 跑它。
+
+状态槽（`slots`，每槽 2304 个 float）：0–3 为块残差（层 0、6、12、18 推入），4 为当前 h，5 为循环前的 h。循环第 2、3 遍开始时，一次调度用上一遍的块 12 与末尾 h 算出 12 层 × 4 路消息（`ink_mix`，网格 4 × 12），再把槽 5 复制回槽 4。
+
+一次层访问的调度：
+
+| 步骤 | 内核 | 说明 |
+|---|---|---|
+| 注意力输入混合 | `ink_mix` | 块与当前 h 的 RMS 后按查询做 softmax 加权；层 0 不混合 |
+| 消息门（仅循环第 2、3 遍） | `ink_ctrl_down`、`ink_ctrl_apply` | z = W_d·[rms(x), rms(msg)]，再 (1 − tanh(W_f z))·x + tanh(W_g z)·msg |
+| 投影 | `ink_q8` | 一次调度算全部投影：按行段选输入与归一权重（滑动层带消息门时 q、k、v 各用自己的输入）；输入先归一后放进线程组内存 |
+| 注意力 | `ink_attn_prep`、`ink_attn_partial`、`ink_attn_combine` | T6.4 |
+| 输出投影 | `ink_q8` 模式 1 | 后接短卷积与残差，块起点层同时把 h 写入块槽 |
+| FFN 输入混合 | `ink_mix` | |
+| 消息门（同上） | `ink_ctrl_down`、`ink_ctrl_apply` | |
+| 路由 | `moe_route` | 输入在内核里 RMS 归一，线程组 0 写出归一后的向量供 gate_up 用 |
+| 专家 | `moe_gate_up`、`moe_down` | down 后接短卷积与残差（加到 h） |
+
+普通访问 10 次调度，带消息门的访问 14 次。
+
+正确性（`build/inkling_gpu_test models/inkling-2-mini-m5w 64 < prompt`，与 `InklingRef` 读同一 m5w 逐位置比较 logits，参考续写自己的贪心 token）：27 个提示 token + 63 个生成位置，top-1 一致 89/90。唯一不一致在位置 55，参考里两个 token 的 logit 只差 0.083（softcap 30 的尺度）。前 10 个位置 logits 最大相对误差 ≤ 2.6e-4；之后个别位置到 0.164，来自路由近似并列处换了专家（用临时日志查过一例：位置 5、第 10 次访问，第 8 与第 9 名专家的分数差 2.2e-6）。
+
+实测（`m5e bench -m models/inkling-2-mini-m5w -p 2 -n 128`，三次）：
+
+| 指标 | 结果 |
+|---|---|
+| tg128 | 49.1–49.9 tok/s（llama.cpp IQ4_NL 35.33 的 1.39–1.41 倍） |
+| 每 token 读取 | 3.758 GB（稠密 Q8_0、8/128 专家、路由、实际用到的 unembed 行） |
+| 有效带宽 | 185–186 GB/s，峰值 303.3 GB/s 的 61% |
+| 提交与同步开销 | 1.55% |
+
+耗时分解（临时按内核名跳过调度测得，每 token 20.2 ms）：稠密 `ink_q8` 约 7.9 ms（约 240 GB/s）；专家 gate_up + down 约 8 ms（约 230 GB/s）；路由约 1.1 ms；`ink_mix` 约 1.7 ms；消息门约 0.9 ms；注意力约 0.4 ms。
+
+试过不采用的：Q8_0 每条 lane 读两块（4 字节对齐的 32 位读）、每 SIMD 组 8 行（更慢，SIMD 组少）；512 线程线程组；把合并并入注意力末线程组（单线程组串行合并 3 个头，注意力从 23 µs 变 33 µs）；`ink_mix` 改 256 线程；把归一放进 gate_up 每个线程组（重复读归一权重，慢 1 ms，改为路由内核写一次）。
+
+未达成：tg128 ≥ 65 tok/s（需 15.4 ms/token，实测约 20.2 ms）；每次访问调度 ≤ 4（现为 10 / 14）。按现有内核带宽（230–240 GB/s）只读权重就要约 15.6 ms，65 tok/s 需要权重读取接近峰值且其余开销接近零。

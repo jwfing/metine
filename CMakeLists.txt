@@ -52,7 +52,7 @@ target_compile_definitions(dispatch_bench PRIVATE DISPATCH_METALLIB="${CMAKE_BIN
 target_link_libraries(dispatch_bench "-framework Metal" "-framework Foundation")
 
 add_executable(m5e src/main.cpp src/json.cpp src/weights.cpp src/dequant.cpp src/tokenizer.mm src/chat.cpp src/qwen_ref.cpp
-  src/qwen_gpu.cpp src/gpu.mm src/sampler.cpp src/convert.cpp src/inkling_ref.cpp)
+  src/qwen_gpu.cpp src/gpu.mm src/sampler.cpp src/convert.cpp src/inkling_ref.cpp src/inkling_gpu.cpp)
 set_source_files_properties(src/tokenizer.mm PROPERTIES COMPILE_OPTIONS -fobjc-arc)
 add_dependencies(m5e m5e_metallib)
 target_compile_definitions(m5e PRIVATE M5E_METALLIB="${CMAKE_BINARY_DIR}/m5e.metallib")
@@ -130,3 +130,8 @@ add_executable(inkling_attn_test tests/inkling_attn_test.cpp src/inkling_ref.cpp
 add_dependencies(inkling_attn_test m5e_metallib)
 target_compile_definitions(inkling_attn_test PRIVATE M5E_METALLIB="${CMAKE_BINARY_DIR}/m5e.metallib")
 target_link_libraries(inkling_attn_test "-framework Accelerate" "-framework Metal" "-framework Foundation")
+
+add_executable(inkling_gpu_test tests/inkling_gpu_test.cpp src/inkling_gpu.cpp src/inkling_ref.cpp src/json.cpp src/weights.cpp src/dequant.cpp src/gpu.mm)
+add_dependencies(inkling_gpu_test m5e_metallib)
+target_compile_definitions(inkling_gpu_test PRIVATE M5E_METALLIB="${CMAKE_BINARY_DIR}/m5e.metallib")
+target_link_libraries(inkling_gpu_test "-framework Accelerate" "-framework Metal" "-framework Foundation")

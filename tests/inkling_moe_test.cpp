@@ -25,31 +25,35 @@ int main(int argc, char **argv) {
         return it->second;
     };
     GpuBuf x = gpu.alloc_buffer(H * 4), scores = gpu.alloc_buffer(E * 4), counter = gpu.alloc_buffer(4), ids = gpu.alloc_buffer(K * 4),
-           wts = gpu.alloc_buffer(K * 4), act = gpu.alloc_buffer((uint64_t)K * F * 4), y = gpu.alloc_buffer(H * 4);
+           wts = gpu.alloc_buffer(K * 4), act = gpu.alloc_buffer((uint64_t)K * F * 4), y = gpu.alloc_buffer(H * 4), xn = gpu.alloc_buffer(H * 4);
     memset(counter.cpu, 0, 4);
     struct {
         uint32_t experts, k, top_k;
         float scale;
-    } rp{E, H, K, c.route_scale};
+        uint32_t norm;
+        float eps;
+    } rp{E, H, K, c.route_scale, 1, c.eps};
     struct MoeParams {
         uint32_t rows, k, top_k, expert_rows;
         float gate_cap, up_cap;
-        uint32_t mx;
+        uint32_t mx, conv;
+        float conv_scale;
     };
     auto encode = [&](int li, bool route_only) {
         const std::string p = "l" + std::to_string(li) + ".";
         const Tensor *w13 = get(p + "w13.weight"), *s13 = get(p + "w13.scale"), *w2 = get(p + "w2.weight"), *s2 = get(p + "w2.scale");
         const uint32_t mx = w13->dtype == DType::F8_E4M3;
         const uint64_t f13 = mx ? gpu.addr(*s13) : gpu.addr(*get(p + "w13.factor")), f2 = mx ? gpu.addr(*s2) : gpu.addr(*get(p + "w2.factor"));
-        MoeParams pg{F, H, K, 2 * F, c.gate_softcap, c.up_softcap, mx}, pd{H, F, K, H, c.gate_softcap, c.up_softcap, mx};
+        MoeParams pg{F, H, K, 2 * F, c.gate_softcap, c.up_softcap, mx, 0, 0}, pd{H, F, K, H, c.gate_softcap, c.up_softcap, mx, 0, 0};
+        const uint64_t nw = gpu.addr(*get(p + "ffn_norm"));
         gpu.dispatch("moe_route", (E + 7) / 8, 1, 256,
-                     {gpu.addr(*get(p + "router")), gpu.addr(*get(p + "router_bias")), x.addr, scores.addr, counter.addr, ids.addr, wts.addr}, &rp,
+                     {gpu.addr(*get(p + "router")), gpu.addr(*get(p + "router_bias")), x.addr, scores.addr, counter.addr, ids.addr, wts.addr, nw, xn.addr}, &rp,
                      sizeof(rp));
         if (route_only) return;
         gpu.barrier();
-        gpu.dispatch("moe_gate_up", (F + 3) / 4, K, 64, {gpu.addr(*w13), gpu.addr(*s13), f13, ids.addr, x.addr, act.addr}, &pg, sizeof(pg));
+        gpu.dispatch("moe_gate_up", (F + 3) / 4, K, 64, {gpu.addr(*w13), gpu.addr(*s13), f13, ids.addr, xn.addr, act.addr}, &pg, sizeof(pg));
         gpu.barrier();
-        gpu.dispatch("moe_down", (H + 7) / 8, 1, 64, {gpu.addr(*w2), gpu.addr(*s2), f2, ids.addr, wts.addr, act.addr, y.addr}, &pd, sizeof(pd));
+        gpu.dispatch("moe_down", (H + 7) / 8, 1, 64, {gpu.addr(*w2), gpu.addr(*s2), f2, ids.addr, wts.addr, act.addr, y.addr, y.addr, y.addr}, &pd, sizeof(pd));
     };
     std::mt19937 rng(11);
     std::normal_distribution<float> nd(0.f, 1.f);
@@ -59,9 +63,10 @@ int main(int argc, char **argv) {
     for (int li = 0; li < c.layers; li++) {
         for (int trial = 0; trial < 3; trial++) {
             double ss = 0;
-            for (uint32_t i = 0; i < H; i++) ss += (double)(mn[i] = nd(rng)) * mn[i];
-            for (uint32_t i = 0; i < H; i++) mn[i] = mn[i] / (float)std::sqrt(ss / H) * m.layers[li].ffn_norm[i];
-            memcpy(x.cpu, mn.data(), H * 4);
+            float *raw = (float *)x.cpu;
+            for (uint32_t i = 0; i < H; i++) ss += (double)(raw[i] = 3.0f * nd(rng)) * raw[i];
+            const float inv = (float)(1.0 / std::sqrt(ss / H + c.eps));
+            for (uint32_t i = 0; i < H; i++) mn[i] = raw[i] * inv * m.layers[li].ffn_norm[i];
             gpu.begin();
             encode(li, false);
             gpu.end_and_wait();

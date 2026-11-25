@@ -4,7 +4,8 @@ using namespace metal;
 struct MoeParams {
     uint rows, k, top_k, expert_rows;
     float gate_cap, up_cap;
-    uint mx;
+    uint mx, conv;
+    float conv_scale;
 };
 
 constant float kE4M3[256] = {
@@ -81,6 +82,14 @@ inline float lane_dot(device const uchar *w, device const uchar *s, ulong row, c
     return acc + simd_shuffle_xor(acc, 1);
 }
 
+inline float conv_out(float x, device const float *cw, device float *hist, uint ch, uint n, uint kc, float scale) {
+    float y = cw[ch * kc + kc - 1] * x;
+    for (uint k = 0; k + 1 < kc; k++) y += cw[ch * kc + k] * hist[k * n + ch];
+    for (uint k = 0; k + 2 < kc; k++) hist[k * n + ch] = hist[(k + 1) * n + ch];
+    hist[(kc - 2) * n + ch] = x;
+    return (y + x) * scale;
+}
+
 inline float softcap(float v, float c) { return precise::tanh(v / c) * c; }
 
 kernel void moe_gate_up(device const uchar *w [[buffer(0)]], device const uchar *s [[buffer(1)]], device const float *factor [[buffer(2)]],
@@ -97,7 +106,8 @@ kernel void moe_gate_up(device const uchar *w [[buffer(0)]], device const uchar 
 
 kernel void moe_down(device const uchar *w [[buffer(0)]], device const uchar *s [[buffer(1)]], device const float *factor [[buffer(2)]],
                      device const uint *ids [[buffer(3)]], device const float *weights [[buffer(4)]], device const float *act [[buffer(5)]],
-                     device float *y [[buffer(6)]], constant MoeParams &p [[buffer(7)]], uint tg [[threadgroup_position_in_grid]],
+                     device float *y [[buffer(6)]], device const float *cw [[buffer(7)]], device float *hist [[buffer(8)]],
+                     constant MoeParams &p [[buffer(9)]], uint tg [[threadgroup_position_in_grid]],
                      uint sg [[simdgroup_index_in_threadgroup]], uint nsg [[simdgroups_per_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
     const uint r0 = (tg * nsg + sg) * 4;
     if (r0 >= p.rows) return;
@@ -106,25 +116,39 @@ kernel void moe_down(device const uchar *w [[buffer(0)]], device const uchar *s 
         const uint e = ids[slot];
         acc += weights[slot] * (p.mx ? 1.0f : factor[e]) * lane_dot(w, s, (ulong)e * p.expert_rows + r0 + lane / 8, p, act + slot * p.k, lane % 8);
     }
-    if (lane % 8 == 0) y[r0 + lane / 8] = acc;
+    if (lane % 8 != 0) return;
+    const uint r = r0 + lane / 8;
+    if (p.conv) y[r] += conv_out(acc, cw, hist, r, p.rows, p.conv, p.conv_scale);
+    else y[r] = acc;
 }
 
 struct RouteParams {
     uint experts, k, top_k;
     float scale;
+    uint norm;
+    float eps;
 };
 
 kernel void moe_route(device const float *router [[buffer(0)]], device const float *bias [[buffer(1)]], device const float *x [[buffer(2)]],
                       device atomic_uint *scores [[buffer(3)]], device atomic_uint *counter [[buffer(4)]], device uint *ids [[buffer(5)]],
-                      device float *weights [[buffer(6)]], constant RouteParams &p [[buffer(7)]], uint tg [[threadgroup_position_in_grid]],
+                      device float *weights [[buffer(6)]], device const float *nw [[buffer(7)]], device float *xn [[buffer(8)]],
+                      constant RouteParams &p [[buffer(9)]],
+                      uint tg [[threadgroup_position_in_grid]],
                       uint ntg [[threadgroups_per_grid]], uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
                       uint nsg [[simdgroups_per_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
     const uint e = tg * nsg + sg;
     if (e < p.experts) {
         device const float4 *w = (device const float4 *)(router + (ulong)e * p.k), *xv = (device const float4 *)x;
-        float acc = 0;
-        for (uint i = lane; i < p.k / 4; i += 32) acc += dot(w[i], xv[i]);
-        acc = simd_sum(acc);
+        float acc = 0, sq = 0;
+        for (uint i = lane; i < p.k / 4; i += 32) {
+            const float4 xi = xv[i];
+            sq += dot(xi, xi);
+            acc += dot(w[i], p.norm ? xi * ((device const float4 *)nw)[i] : xi);
+        }
+        const float inv = p.norm ? rsqrt(simd_sum(sq) / p.k + p.eps) : 1.0f;
+        acc = simd_sum(acc) * inv;
+        if (p.norm && tg == 0 && sg == 0)
+            for (uint i = lane; i < p.k / 4; i += 32) ((device float4 *)xn)[i] = xv[i] * ((device const float4 *)nw)[i] * inv;
         if (lane == 0) atomic_store_explicit(scores + e, as_type<uint>(1.0f / (1.0f + exp(-acc))), memory_order_relaxed);
     }
     threadgroup bool last[1];

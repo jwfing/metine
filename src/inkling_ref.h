@@ -13,6 +13,8 @@ struct InklingConfig {
     int visits() const { return layers + (passes - 1) * (loop_end - loop_start); }
 };
 
+InklingConfig load_inkling_config(const std::string &dir);
+
 struct InklingRef {
     struct Mat {
         const Tensor *w = nullptr, *scale = nullptr;

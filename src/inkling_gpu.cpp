@@ -1,0 +1,348 @@
+#include "inkling_gpu.h"
+
+#include "dequant.h"
+#include "log.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <unordered_map>
+
+namespace {
+
+const uint32_t kTopGroups = 128, kTopMax = 32, kChunk = 64, kHead = 128;
+const uint32_t kSlotH = 4, kSlotPre = 5, kSlots = 6;
+
+struct MixParams {
+    uint32_t h, n, nq;
+    uint32_t idx[8];
+};
+
+struct CtrlParams {
+    uint32_t h, rank, nc, x_stride, msg0;
+};
+
+struct Q8Params {
+    uint32_t k, rows, nseg, mode;
+    uint32_t seg_end[4], seg_w[4], seg_row0[4], seg_in[4], seg_norm[4];
+    float eps, cap, conv_scale;
+    uint32_t conv, block_start;
+};
+
+struct AttnParams {
+    uint32_t hq, hkv, pos, lo, cap, n_chunks, ext, d_rel, full, conv;
+    uint32_t off_q, off_k, off_v, off_gate, off_r, off_sink, off_kd, off_vd;
+    float tau, qk_clip, rel_clip, eps, conv_scale, scale;
+};
+
+struct RouteParams {
+    uint32_t experts, k, top_k;
+    float scale;
+    uint32_t norm;
+    float eps;
+};
+
+struct MoeParams {
+    uint32_t rows, k, top_k, expert_rows;
+    float gate_cap, up_cap;
+    uint32_t mx, conv;
+    float conv_scale;
+};
+
+struct SampleParams {
+    uint32_t vocab, k, groups, slot;
+    float presence, repetition;
+};
+
+struct EmbedParams {
+    uint32_t k, slot;
+};
+
+}
+
+InklingGpu::InklingGpu(const std::string &dir, uint32_t max_ctx_)
+    : cfg(load_inkling_config(dir)), wf(load_weights(dir)), gpu(M5E_METALLIB), max_ctx(max_ctx_) {
+    const InklingConfig &c = cfg;
+    if (wf.format != "m5w" || std::find(wf.st_meta.begin(), wf.st_meta.end(), std::make_pair(std::string("model"), std::string("inkling2_loop"))) == wf.st_meta.end())
+        M5E_FAIL("inkling gpu: %s is not an inkling m5w directory (run m5e convert)", dir.c_str());
+    if (c.head_dim != (int)kHead || c.heads != 3 * c.kv_heads || c.d_rel > 32 || c.experts > 256 || c.top_k > 32 || c.hidden % 256 ||
+        c.ffn % 32 || c.gate_rank % 4 || 3 * c.hidden > 4 * 1728 || c.heads * (int)kHead > 4 * 1728 || c.layers % c.block || c.layers / c.block > 4 || c.loop_start % c.block ||
+        c.loop_end - c.loop_start != 2 * c.block || max_ctx == 0)
+        M5E_FAIL("inkling gpu: unsupported dimensions or loop structure");
+    std::unordered_map<std::string, const Tensor *> by;
+    for (const Tensor &t : wf.tensors) by[t.name] = &t;
+    auto get = [&](const std::string &n) {
+        auto it = by.find(n);
+        if (it == by.end()) M5E_FAIL("inkling gpu: missing tensor %s", n.c_str());
+        return it->second;
+    };
+    const uint32_t H = c.hidden, Q = c.heads * kHead, KV = c.kv_heads * kHead, KC = c.conv, R = c.heads * c.d_rel, DY = c.kv_heads * KC;
+    auto want = [&](const std::string &n, DType t, int64_t rows, int64_t cols) {
+        const Tensor *x = get(n);
+        if (x->dtype != t || tensor_rows(*x) != rows || tensor_cols(*x) != cols)
+            M5E_FAIL("inkling gpu: %s is %s %lldx%lld, expected %s %lldx%lld", n.c_str(), dtype_name(x->dtype), (long long)tensor_rows(*x),
+                     (long long)tensor_cols(*x), dtype_name(t), (long long)rows, (long long)cols);
+        return x;
+    };
+    auto vec = [&](const std::string &n, int64_t size) { return want(n, DType::F32, 1, size); };
+    embed = want("embed", DType::Q8_0, c.vocab, H);
+    unembed = want("unembed", DType::Q8_0, c.vocab, H);
+    embed_norm = vec("embed_norm", H);
+    final_norm = vec("final_norm", H);
+    out_query = vec("out_query", H);
+    layers.resize(c.layers);
+    for (int li = 0; li < c.layers; li++) {
+        LayerW &L = layers[li];
+        const std::string p = "l" + std::to_string(li) + ".";
+        L.full = (li + 1) % c.block == 0;
+        L.attn_in = want(p + "attn_in", DType::Q8_0, L.full ? 2 * Q + R + c.heads : 2 * Q + 2 * KV + R + c.heads, H);
+        L.attn_out = want(p + "attn_out", DType::Q8_0, H, Q);
+        L.norm[0] = vec(p + "norm0", H);
+        if (L.full) {
+            L.k_in = want(p + "k_in", DType::Q8_0, KV + DY, H);
+            L.v_in = want(p + "v_in", DType::Q8_0, KV + DY, H);
+            L.norm[1] = vec(p + "norm1", H);
+            L.norm[2] = vec(p + "norm2", H);
+        }
+        L.ffn_norm = vec(p + "ffn_norm", H);
+        L.q_scale = vec(p + "q_scale", Q);
+        L.rel_scale = vec(p + "rel_scale", R);
+        L.rel_proj = vec(p + "rel_proj", (int64_t)c.d_rel * (L.full ? c.rel_extent : c.window));
+        L.k_conv = vec(p + "k_conv", (int64_t)KV * KC);
+        L.v_conv = vec(p + "v_conv", (int64_t)KV * KC);
+        L.attn_conv = vec(p + "attn_conv", (int64_t)H * KC);
+        L.ffn_conv = vec(p + "ffn_conv", (int64_t)H * KC);
+        if (li > 0) L.attn_query = vec(p + "attn_query", (int64_t)(L.full ? 3 : 1) * H);
+        L.ffn_query = vec(p + "ffn_query", H);
+        L.router = vec(p + "router", (int64_t)c.experts * H);
+        L.router_bias = vec(p + "router_bias", c.experts);
+        L.w13 = get(p + "w13.weight");
+        L.mx = L.w13->dtype == DType::F8_E4M3;
+        const DType wt = L.mx ? DType::F8_E4M3 : DType::U8, st = L.mx ? DType::U8 : DType::F8_E4M3;
+        const int64_t gu = (int64_t)c.experts * 2 * c.ffn, dn = (int64_t)c.experts * H;
+        L.w13 = want(p + "w13.weight", wt, gu, L.mx ? H : H / 2);
+        L.s13 = want(p + "w13.scale", st, gu, L.mx ? H / 32 : H / 16);
+        L.w2 = want(p + "w2.weight", wt, dn, L.mx ? c.ffn : c.ffn / 2);
+        L.s2 = want(p + "w2.scale", st, dn, L.mx ? c.ffn / 32 : c.ffn / 16);
+        if (!L.mx) {
+            L.f13 = vec(p + "w13.factor", c.experts);
+            L.f2 = vec(p + "w2.factor", c.experts);
+        }
+        if (li >= c.loop_start && li < c.loop_end)
+            for (int k = 0; k < 4; k++) {
+                L.ctrl[k][0] = vec(p + "ctrl" + std::to_string(k) + "0", (int64_t)c.gate_rank * 2 * H);
+                L.ctrl[k][1] = vec(p + "ctrl" + std::to_string(k) + "1", (int64_t)H * c.gate_rank);
+                L.ctrl[k][2] = vec(p + "ctrl" + std::to_string(k) + "2", (int64_t)H * c.gate_rank);
+            }
+    }
+    gpu.map_weights(wf, UINT64_MAX);
+    visits.resize(c.visits());
+    uint64_t kv_bytes = 0;
+    for (int vi = 0; vi < c.visits(); vi++) {
+        const int li = vi < c.layers ? vi : c.loop_start + (vi - c.layers) % (c.loop_end - c.loop_start);
+        VisitBufs &V = visits[vi];
+        V.cap = layers[li].full ? max_ctx : std::min<uint32_t>(max_ctx, c.window);
+        V.kc = gpu.alloc_buffer((uint64_t)c.kv_heads * V.cap * kHead * 2);
+        V.vc = gpu.alloc_buffer((uint64_t)c.kv_heads * V.cap * kHead * 2);
+        V.hist[0] = gpu.alloc_buffer((uint64_t)(KC - 1) * KV * 4);
+        V.hist[1] = gpu.alloc_buffer((uint64_t)(KC - 1) * KV * 4);
+        V.hist[2] = gpu.alloc_buffer((uint64_t)(KC - 1) * H * 4);
+        V.hist[3] = gpu.alloc_buffer((uint64_t)(KC - 1) * H * 4);
+        kv_bytes += V.kc.bytes * 2;
+    }
+    const uint32_t core = c.loop_end - c.loop_start, P = 2 * Q + 2 * KV + R + c.heads + 2 * DY;
+    slots = gpu.alloc_buffer((uint64_t)kSlots * H * 4);
+    mixed = gpu.alloc_buffer(3 * H * 4);
+    src = gpu.alloc_buffer(3 * H * 4);
+    proj = gpu.alloc_buffer(P * 4);
+    q = gpu.alloc_buffer(Q * 4);
+    r = gpu.alloc_buffer(R * 4);
+    part = gpu.alloc_buffer((uint64_t)c.heads * ((max_ctx + kChunk - 1) / kChunk) * (kHead + 4) * 4);
+    att = gpu.alloc_buffer(Q * 4);
+    msgs = gpu.alloc_buffer((uint64_t)core * 4 * H * 4);
+    msgq = gpu.alloc_buffer((uint64_t)core * 4 * H * 4);
+    z = gpu.alloc_buffer(3 * c.gate_rank * 4);
+    scores = gpu.alloc_buffer(c.experts * 4);
+    counter = gpu.alloc_buffer(4);
+    ids = gpu.alloc_buffer(c.top_k * 4);
+    wts = gpu.alloc_buffer(c.top_k * 4);
+    xn = gpu.alloc_buffer(H * 4);
+    act = gpu.alloc_buffer((uint64_t)c.top_k * c.ffn * 4);
+    logits = gpu.alloc_buffer((uint64_t)c.vocab_unpadded * 4);
+    top = gpu.alloc_buffer(kTopGroups * kTopMax * 8);
+    seen = gpu.alloc_buffer(c.vocab);
+    tokens = gpu.alloc_buffer(16);
+    for (int j = 0; j < (int)core; j++) {
+        const Tensor *t = vec("l" + std::to_string(c.loop_start + j) + ".msg_query", 4 * (int64_t)H);
+        memcpy(msgq.cpu + (uint64_t)j * 4 * H * 4, t->data, t->bytes);
+    }
+    reset();
+    M5E_LOG("inkling gpu: %d visits, ctx %u, KV caches %.2f GB", c.visits(), max_ctx, kv_bytes / 1e9);
+}
+
+void InklingGpu::reset() {
+    for (VisitBufs &V : visits)
+        for (GpuBuf &b : V.hist) memset(b.cpu, 0, b.bytes);
+    memset(counter.cpu, 0, 4);
+    memset(seen.cpu, 0, seen.bytes);
+    pos = 0;
+}
+
+std::vector<float> InklingGpu::read_logits() const {
+    const float *p = (const float *)logits.cpu;
+    return std::vector<float>(p, p + cfg.vocab_unpadded);
+}
+
+int32_t InklingGpu::step(int32_t token) {
+    if (token < 0 || token >= cfg.vocab_unpadded) M5E_FAIL("inkling gpu: token %d out of range", token);
+    if ((uint32_t)pos >= max_ctx) M5E_FAIL("inkling gpu: context full (%u)", max_ctx);
+    ((uint32_t *)tokens.cpu)[0] = (uint32_t)token;
+    gpu.begin();
+    encode_forward();
+    gpu.end_and_wait();
+    pos++;
+    return (int32_t)((uint32_t *)tokens.cpu)[1];
+}
+
+void InklingGpu::encode_forward() {
+    const InklingConfig &c = cfg;
+    const uint32_t H = c.hidden, core = c.loop_end - c.loop_start;
+    const uint64_t slot = slots.addr, h_addr = slot + kSlotH * H * 4;
+    EmbedParams ep{H, 0};
+    gpu.dispatch("embed_q8_0", (H / 32 + 255) / 256, 1, 256, {gpu.addr(*embed), mixed.addr, tokens.addr}, &ep, sizeof(ep));
+    gpu.barrier();
+    const float rp[2] = {(float)H, c.eps};
+    gpu.dispatch("ink_rmsnorm", 1, 1, 1024, {mixed.addr, gpu.addr(*embed_norm), h_addr}, rp, sizeof(rp));
+    gpu.barrier();
+    const uint32_t n4 = H / 4;
+    for (int li = 0; li < c.loop_start; li++) encode_visit(li, li, -1);
+    gpu.dispatch("ink_copy", (n4 + 255) / 256, 1, 256, {h_addr, slot + kSlotPre * H * 4}, &n4, 4);
+    gpu.barrier();
+    for (int li = c.loop_start; li < c.loop_end; li++) encode_visit(li, li, -1);
+    for (int p = 1; p < c.passes; p++) {
+        MixParams mp{H, 2, 4, {(uint32_t)(c.loop_start / c.block + 1), kSlotH}};
+        gpu.dispatch("ink_mix", 4, core, 1024, {slot, msgq.addr, msgs.addr}, &mp, sizeof(mp));
+        gpu.barrier();
+        gpu.dispatch("ink_copy", (n4 + 255) / 256, 1, 256, {slot + kSlotPre * H * 4, h_addr}, &n4, 4);
+        gpu.barrier();
+        for (int j = 0; j < (int)core; j++) encode_visit(c.loop_start + j, c.layers + (p - 1) * core + j, j);
+    }
+    for (int li = c.loop_end; li < c.layers; li++) encode_visit(li, li, -1);
+    MixParams mp{H, (uint32_t)(c.layers / c.block + 1), 1, {}};
+    for (int b = 0; b < c.layers / c.block; b++) mp.idx[b] = b;
+    mp.idx[c.layers / c.block] = kSlotH;
+    gpu.dispatch("ink_mix", 1, 1, 1024, {slot, gpu.addr(*out_query), mixed.addr}, &mp, sizeof(mp));
+    gpu.barrier();
+    Q8Params up{H, (uint32_t)c.vocab_unpadded, 1, 2, {(uint32_t)c.vocab_unpadded}, {0}, {0}, {0}, {0}, c.eps, c.final_softcap, 0, 0, 0};
+    const uint64_t un = gpu.addr(*unembed), fn = gpu.addr(*final_norm);
+    gpu.dispatch("ink_q8", ((uint32_t)c.vocab_unpadded + 63) / 32, 1, 256, {un, un, un, mixed.addr, fn, fn, fn, logits.addr, fn, logits.addr, h_addr, h_addr},
+                 &up, sizeof(up));
+    gpu.barrier();
+    SampleParams sp{(uint32_t)c.vocab_unpadded, 1, kTopGroups, 1, 0.0f, 1.0f};
+    gpu.dispatch("topk_partial", kTopGroups, 1, 128, {logits.addr, seen.addr, top.addr}, &sp, sizeof(sp));
+    gpu.barrier();
+    gpu.dispatch("argmax_final", 1, 1, 32, {top.addr, tokens.addr, seen.addr}, &sp, sizeof(sp));
+}
+
+void InklingGpu::encode_visit(int li, int vi, int msg_layer) {
+    const InklingConfig &c = cfg;
+    const LayerW &L = layers[li];
+    VisitBufs &V = visits[vi];
+    const uint32_t H = c.hidden, Q = c.heads * kHead, KV = c.kv_heads * kHead, R = c.heads * c.d_rel, S = c.heads, KC = c.conv, DY = c.kv_heads * KC;
+    const uint64_t slot = slots.addr, h_addr = slot + kSlotH * H * 4;
+    const uint32_t nb_attn = li == 0 ? 0 : (li - 1) / c.block + 1, nb_ffn = li / c.block + 1, nq = L.full ? 3 : 1;
+    uint64_t in = h_addr;
+    if (li > 0) {
+        MixParams mp{H, nb_attn + 1, nq, {}};
+        for (uint32_t b = 0; b < nb_attn; b++) mp.idx[b] = b;
+        mp.idx[nb_attn] = kSlotH;
+        gpu.dispatch("ink_mix", nq, 1, 1024, {slot, gpu.addr(*L.attn_query), mixed.addr}, &mp, sizeof(mp));
+        gpu.barrier();
+        in = mixed.addr;
+    }
+    const bool ctrl = msg_layer >= 0;
+    auto control = [&](uint32_t nc, uint32_t first, uint32_t x_stride, uint64_t x) {
+        CtrlParams cp{H, (uint32_t)c.gate_rank, nc, x_stride, (uint32_t)msg_layer * 4 + first};
+        auto wa = [&](uint32_t k, uint32_t part) { return gpu.addr(*L.ctrl[first + std::min(k, nc - 1)][part]); };
+        gpu.dispatch("ink_ctrl_down", (nc * c.gate_rank + 7) / 8, 1, 256, {wa(0, 0), wa(1, 0), wa(2, 0), x, msgs.addr, z.addr}, &cp, sizeof(cp));
+        gpu.barrier();
+        gpu.dispatch("ink_ctrl_apply", (H + 255) / 256, nc, 256,
+                     {wa(0, 1), wa(1, 1), wa(2, 1), wa(0, 2), wa(1, 2), wa(2, 2), x, msgs.addr, z.addr, src.addr}, &cp, sizeof(cp));
+        gpu.barrier();
+    };
+    if (ctrl) {
+        control(3, 0, L.full ? H : 0, in);
+        in = src.addr;
+    }
+    Q8Params pp{H, 0, 0, 0, {}, {}, {}, {}, {}, c.eps, 0, 0, 0, 0};
+    AttnParams ap{};
+    const uint64_t n0 = gpu.addr(*L.norm[0]);
+    uint64_t w[3] = {gpu.addr(*L.attn_in), gpu.addr(*L.attn_in), gpu.addr(*L.attn_in)}, nw[3] = {n0, n0, n0};
+    if (L.full) {
+        const uint32_t a = 2 * Q + R + S;
+        pp.rows = a + 2 * (KV + DY);
+        pp.nseg = 3;
+        const uint32_t ends[3] = {a, a + KV + DY, a + 2 * (KV + DY)};
+        for (int s = 0; s < 3; s++) pp.seg_end[s] = ends[s], pp.seg_w[s] = s, pp.seg_in[s] = s, pp.seg_norm[s] = s;
+        w[1] = gpu.addr(*L.k_in);
+        w[2] = gpu.addr(*L.v_in);
+        nw[1] = gpu.addr(*L.norm[1]);
+        nw[2] = gpu.addr(*L.norm[2]);
+        ap.off_q = 0, ap.off_gate = Q, ap.off_r = 2 * Q, ap.off_sink = 2 * Q + R, ap.off_k = a, ap.off_kd = a + KV, ap.off_v = a + KV + DY,
+        ap.off_vd = a + 2 * KV + DY;
+    } else {
+        pp.rows = 2 * Q + 2 * KV + R + S;
+        pp.nseg = ctrl ? 4 : 1;
+        const uint32_t ends[4] = {Q, Q + KV, Q + 2 * KV, pp.rows}, ins[4] = {0, 1, 2, 0};
+        for (uint32_t s = 0; s < pp.nseg; s++)
+            pp.seg_end[s] = ctrl ? ends[s] : pp.rows, pp.seg_row0[s] = s ? ends[s - 1] : 0, pp.seg_in[s] = ctrl ? ins[s] : 0;
+        ap.off_q = 0, ap.off_k = Q, ap.off_v = Q + KV, ap.off_gate = Q + 2 * KV, ap.off_r = 2 * Q + 2 * KV, ap.off_sink = 2 * Q + 2 * KV + R;
+    }
+    gpu.dispatch("ink_q8", (pp.rows + 63) / 32, 1, 256, {w[0], w[1], w[2], in, nw[0], nw[1], nw[2], proj.addr, n0, proj.addr, h_addr, h_addr}, &pp, sizeof(pp));
+    gpu.barrier();
+    const uint32_t p32 = (uint32_t)pos, lo = L.full ? 0 : (p32 + 1 > V.cap ? p32 + 1 - V.cap : 0), used = (p32 - lo + kChunk) / kChunk;
+    ap.hq = c.heads, ap.hkv = c.kv_heads, ap.pos = p32, ap.lo = lo, ap.cap = V.cap, ap.n_chunks = (max_ctx + kChunk - 1) / kChunk;
+    ap.ext = L.full ? c.rel_extent : c.window, ap.d_rel = c.d_rel, ap.full = L.full, ap.conv = KC;
+    ap.tau = 1.0f + c.log_alpha * std::log(std::max((float)(pos + 1) / c.log_floor, 1.0f));
+    ap.qk_clip = c.qk_clip, ap.rel_clip = c.rel_clip, ap.eps = c.eps, ap.conv_scale = 1.0f / std::sqrt((float)((L.full ? 2 : 1) * KC + 1));
+    ap.scale = 1.0f / std::sqrt((float)kHead);
+    gpu.dispatch("ink_attn_prep", c.heads + c.kv_heads, 1, kHead,
+                 {proj.addr, gpu.addr(*L.q_scale), gpu.addr(*L.rel_scale), gpu.addr(*L.k_conv), gpu.addr(*L.v_conv), V.hist[0].addr, V.hist[1].addr, q.addr,
+                  r.addr, V.kc.addr, V.vc.addr},
+                 &ap, sizeof(ap));
+    gpu.barrier();
+    gpu.dispatch("ink_attn_partial", c.kv_heads, used, 128, {q.addr, r.addr, gpu.addr(*L.rel_proj), V.kc.addr, V.vc.addr, part.addr}, &ap, sizeof(ap));
+    gpu.barrier();
+    gpu.dispatch("ink_attn_combine", c.heads, 1, kHead, {part.addr, proj.addr, att.addr}, &ap, sizeof(ap));
+    gpu.barrier();
+    const float post_scale = 1.0f / std::sqrt((float)(KC + 1));
+    const uint64_t ao = gpu.addr(*L.attn_out);
+    Q8Params op{Q, H, 1, 1, {H}, {0}, {0}, {0}, {3}, c.eps, 0, post_scale, KC, li % c.block == 0};
+    gpu.dispatch("ink_q8", (H + 63) / 32, 1, 256,
+                 {ao, ao, ao, att.addr, n0, n0, n0, h_addr, gpu.addr(*L.attn_conv), V.hist[2].addr, h_addr, slot + (uint64_t)(li / c.block) * H * 4}, &op,
+                 sizeof(op));
+    gpu.barrier();
+    MixParams mp{H, nb_ffn + 1, 1, {}};
+    for (uint32_t b = 0; b < nb_ffn; b++) mp.idx[b] = b;
+    mp.idx[nb_ffn] = kSlotH;
+    gpu.dispatch("ink_mix", 1, 1, 1024, {slot, gpu.addr(*L.ffn_query), mixed.addr}, &mp, sizeof(mp));
+    gpu.barrier();
+    uint64_t fin = mixed.addr;
+    if (ctrl) {
+        control(1, 3, 0, mixed.addr);
+        fin = src.addr;
+    }
+    RouteParams rp{(uint32_t)c.experts, H, (uint32_t)c.top_k, c.route_scale, 1, c.eps};
+    gpu.dispatch("moe_route", (c.experts + 7) / 8, 1, 256,
+                 {gpu.addr(*L.router), gpu.addr(*L.router_bias), fin, scores.addr, counter.addr, ids.addr, wts.addr, gpu.addr(*L.ffn_norm), xn.addr}, &rp,
+                 sizeof(rp));
+    gpu.barrier();
+    const uint64_t f13 = L.mx ? gpu.addr(*L.s13) : gpu.addr(*L.f13), f2 = L.mx ? gpu.addr(*L.s2) : gpu.addr(*L.f2);
+    MoeParams gp{(uint32_t)c.ffn, H, (uint32_t)c.top_k, 2 * (uint32_t)c.ffn, c.gate_softcap, c.up_softcap, L.mx, 0, 0};
+    gpu.dispatch("moe_gate_up", (c.ffn + 3) / 4, c.top_k, 64, {gpu.addr(*L.w13), gpu.addr(*L.s13), f13, ids.addr, xn.addr, act.addr}, &gp, sizeof(gp));
+    gpu.barrier();
+    MoeParams dp{H, (uint32_t)c.ffn, (uint32_t)c.top_k, H, c.gate_softcap, c.up_softcap, L.mx, KC, post_scale};
+    gpu.dispatch("moe_down", (H + 7) / 8, 1, 64,
+                 {gpu.addr(*L.w2), gpu.addr(*L.s2), f2, ids.addr, wts.addr, act.addr, h_addr, gpu.addr(*L.ffn_conv), V.hist[3].addr}, &dp, sizeof(dp));
+    gpu.barrier();
+}
