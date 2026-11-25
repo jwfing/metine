@@ -61,3 +61,55 @@ inline void deltanet_step(const DeltaNetDims &d, const float *qkv, const float *
         for (int dv = 0; dv < d.Dv; dv++) y[(size_t)hv * d.Dv + dv] *= silu(z[(size_t)hv * d.Dv + dv]);
     }
 }
+
+struct AttnDims {
+    int Hq, Hkv, D, R;
+    float eps, theta;
+};
+
+inline void attention_step(const AttnDims &d, const float *in, const float *qn_w, const float *kn_w,
+                           std::vector<float> &kcache, std::vector<float> &vcache, int pos, float *out) {
+    auto rope = [&](float *t) {
+        for (int i = 0; i < d.R / 2; i++) {
+            float f = (float)pos * std::pow(d.theta, -(float)(2 * i) / (float)d.R);
+            float cs = std::cos(f), sn = std::sin(f), x1 = t[i], x2 = t[i + d.R / 2];
+            t[i] = x1 * cs - x2 * sn;
+            t[i + d.R / 2] = x1 * sn + x2 * cs;
+        }
+    };
+    const float *qg = in, *kin = in + (size_t)d.Hq * 2 * d.D, *vin = kin + (size_t)d.Hkv * d.D;
+    std::vector<float> q((size_t)d.Hq * d.D), k(kin, kin + (size_t)d.Hkv * d.D);
+    for (int h = 0; h < d.Hq; h++) {
+        rms_norm(qg + (size_t)h * 2 * d.D, qn_w, d.D, d.eps, q.data() + (size_t)h * d.D);
+        rope(q.data() + (size_t)h * d.D);
+    }
+    for (int h = 0; h < d.Hkv; h++) {
+        rms_norm(k.data() + h * d.D, kn_w, d.D, d.eps, k.data() + h * d.D);
+        rope(k.data() + h * d.D);
+    }
+    kcache.insert(kcache.end(), k.begin(), k.end());
+    vcache.insert(vcache.end(), vin, vin + (size_t)d.Hkv * d.D);
+    const int T = pos + 1;
+    const float scale = 1.0f / std::sqrt((float)d.D);
+    for (int h = 0; h < d.Hq; h++) {
+        int kvh = h / (d.Hq / d.Hkv);
+        std::vector<float> sc(T);
+        float mx = -INFINITY;
+        for (int t = 0; t < T; t++) {
+            float s = 0;
+            vDSP_dotpr(q.data() + (size_t)h * d.D, 1, kcache.data() + ((size_t)t * d.Hkv + kvh) * d.D, 1, &s, d.D);
+            sc[t] = s * scale;
+            mx = std::max(mx, sc[t]);
+        }
+        float sum = 0;
+        for (int t = 0; t < T; t++) sum += sc[t] = std::exp(sc[t] - mx);
+        float *o = out + (size_t)h * d.D;
+        std::fill(o, o + d.D, 0.0f);
+        for (int t = 0; t < T; t++) {
+            const float *vv = vcache.data() + ((size_t)t * d.Hkv + kvh) * d.D, w = sc[t] / sum;
+            for (int i = 0; i < d.D; i++) o[i] += w * vv[i];
+        }
+        const float *gate = qg + (size_t)h * 2 * d.D + d.D;
+        for (int i = 0; i < d.D; i++) o[i] *= sigmoid(gate[i]);
+    }
+}

@@ -140,6 +140,43 @@ double test_deltanet(Gpu &gpu, int steps) {
     return std::max(worst, max_rel_err(st_t.data(), ref_ss));
 }
 
+double test_attention(Gpu &gpu, int steps) {
+    const int Hq = 24, Hkv = 4, D = 256, R = 64, IN = Hq * 2 * D + 2 * Hkv * D, MAXC = 512, CH = 256;
+    struct {
+        uint32_t hq, hkv, rope_dims, pos, max_ctx, n_chunks;
+        float eps, theta, scale;
+    } p{Hq, Hkv, R, 0, MAXC, MAXC / CH, 1e-6f, 1e7f, 1.0f / 16.0f};
+    std::mt19937 rng(5);
+    std::normal_distribution<float> nd(0.f, 1.f);
+    GpuBuf in = gpu.alloc_buffer(IN * 4), qn = gpu.alloc_buffer(D * 2), kn = gpu.alloc_buffer(D * 2),
+           q = gpu.alloc_buffer(Hq * D * 4), kc = gpu.alloc_buffer((uint64_t)Hkv * MAXC * D * 2),
+           vc = gpu.alloc_buffer((uint64_t)Hkv * MAXC * D * 2),
+           part = gpu.alloc_buffer((uint64_t)Hq * (MAXC / CH) * (D + 2) * 4), out = gpu.alloc_buffer(Hq * D * 4);
+    std::vector<float> qnf(D), knf(D), ref(Hq * D), rk, rv;
+    for (int i = 0; i < D; i++) {
+        qnf[i] = from_bf16(((uint16_t *)qn.cpu)[i] = to_bf16(1.0f + 0.2f * nd(rng)));
+        knf[i] = from_bf16(((uint16_t *)kn.cpu)[i] = to_bf16(1.0f + 0.2f * nd(rng)));
+    }
+    AttnDims dims{Hq, Hkv, D, R, p.eps, p.theta};
+    double worst = 0;
+    for (int st = 0; st < steps; st++) {
+        float *f = (float *)in.cpu;
+        for (int i = 0; i < IN; i++) f[i] = 2.0f * nd(rng);
+        attention_step(dims, f, qnf.data(), knf.data(), rk, rv, st, ref.data());
+        p.pos = (uint32_t)st;
+        uint32_t chunks = (uint32_t)(st + CH) / CH;
+        gpu.begin();
+        gpu.dispatch("attn_prep", Hq + Hkv, 1, D, {in.addr, qn.addr, kn.addr, q.addr, kc.addr, vc.addr}, &p, sizeof(p));
+        gpu.barrier();
+        gpu.dispatch("attn_partial", Hkv, chunks, 128, {q.addr, kc.addr, vc.addr, part.addr}, &p, sizeof(p));
+        gpu.barrier();
+        gpu.dispatch("attn_combine", Hq, 1, D, {part.addr, in.addr, out.addr}, &p, sizeof(p));
+        gpu.end_and_wait();
+        worst = std::max(worst, max_rel_err((const float *)out.cpu, ref));
+    }
+    return worst;
+}
+
 struct Case {
     const char *name;
     double tol;
@@ -161,6 +198,7 @@ int main(int argc, char **argv) {
         {"gemv_q4_swiglu 34816x5120", 1e-5, [](Gpu &g) { return test_gemv_q4(g, 34816, 5120, true); }},
         {"gemv_q4_swiglu 106x5184 (partial tile)", 1e-5, [](Gpu &g) { return test_gemv_q4(g, 106, 5184, true); }},
         {"deltanet conv+step x6", 1e-5, [](Gpu &g) { return test_deltanet(g, 6); }},
+        {"attention prep+partial+combine x300", 2e-3, [](Gpu &g) { return test_attention(g, 300); }},
     };
     int fails = 0, ran = 0;
     for (const Case &c : cases) {

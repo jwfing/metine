@@ -135,54 +135,14 @@ std::vector<float> QwenRef::forward(int32_t token, std::vector<float> *layer_out
                           L.conv_state.data(), L.ssm_state.data(), y.data());
             matvec(L.out, y.data(), tmp.data());
         } else {
-            const int Hq = c.heads, Hkv = c.kv_heads, D = c.head_dim, R = c.rope_dims;
-            std::vector<float> qg(L.q.out), k(L.k.out), v(L.v.out), att((size_t)Hq * D);
-            matvec(L.q, h.data(), qg.data());
-            matvec(L.k, h.data(), k.data());
-            matvec(L.v, h.data(), v.data());
+            const int Hq = c.heads, D = c.head_dim;
+            std::vector<float> in(L.q.out + L.k.out + L.v.out), att((size_t)Hq * D);
+            matvec(L.q, h.data(), in.data());
+            matvec(L.k, h.data(), in.data() + L.q.out);
+            matvec(L.v, h.data(), in.data() + L.q.out + L.k.out);
             std::vector<float> qn = to_f32(L.q_norm), kn = to_f32(L.k_norm);
-            auto rope = [&](float *t) {
-                for (int i = 0; i < R / 2; i++) {
-                    float f = (float)pos * std::pow(c.rope_theta, -(float)(2 * i) / (float)R);
-                    float cs = std::cos(f), sn = std::sin(f), x1 = t[i], x2 = t[i + R / 2];
-                    t[i] = x1 * cs - x2 * sn;
-                    t[i + R / 2] = x1 * sn + x2 * cs;
-                }
-            };
-            std::vector<float> q((size_t)Hq * D);
-            for (int hh = 0; hh < Hq; hh++) {
-                rms_norm(qg.data() + (size_t)hh * 2 * D, qn.data(), D, c.eps, q.data() + (size_t)hh * D);
-                rope(q.data() + (size_t)hh * D);
-            }
-            for (int hh = 0; hh < Hkv; hh++) {
-                rms_norm(k.data() + hh * D, kn.data(), D, c.eps, k.data() + hh * D);
-                rope(k.data() + hh * D);
-            }
-            L.kcache.insert(L.kcache.end(), k.begin(), k.end());
-            L.vcache.insert(L.vcache.end(), v.begin(), v.end());
-            const int T = pos + 1;
-            const float scale = 1.0f / std::sqrt((float)D);
-            for (int hh = 0; hh < Hq; hh++) {
-                int kvh = hh / (Hq / Hkv);
-                std::vector<float> sc(T);
-                float mx = -INFINITY;
-                for (int t = 0; t < T; t++) {
-                    float s = 0;
-                    vDSP_dotpr(q.data() + (size_t)hh * D, 1, L.kcache.data() + ((size_t)t * Hkv + kvh) * D, 1, &s, D);
-                    sc[t] = s * scale;
-                    mx = std::max(mx, sc[t]);
-                }
-                float sum = 0;
-                for (int t = 0; t < T; t++) sum += sc[t] = std::exp(sc[t] - mx);
-                float *o = att.data() + (size_t)hh * D;
-                std::fill(o, o + D, 0.0f);
-                for (int t = 0; t < T; t++) {
-                    const float *vv = L.vcache.data() + ((size_t)t * Hkv + kvh) * D, w = sc[t] / sum;
-                    for (int d = 0; d < D; d++) o[d] += w * vv[d];
-                }
-                const float *gate = qg.data() + (size_t)hh * 2 * D + D;
-                for (int d = 0; d < D; d++) o[d] *= sigmoid(gate[d]);
-            }
+            AttnDims dims{Hq, c.kv_heads, D, c.rope_dims, c.eps, c.rope_theta};
+            attention_step(dims, in.data(), qn.data(), kn.data(), L.kcache, L.vcache, pos, att.data());
             matvec(L.o, att.data(), tmp.data());
         }
         for (int i = 0; i < H; i++) x[i] += tmp[i];
