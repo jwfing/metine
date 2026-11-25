@@ -119,7 +119,7 @@ double test_deltanet(Gpu &gpu, int steps) {
                       ref_cs.data(), ref_ss.data(), ref_y.data());
         const GpuBuf &cin = st % 2 ? cs1 : cs0, &cout = st % 2 ? cs0 : cs1;
         gpu.begin();
-        gpu.dispatch("deltanet_fused", Hv, 1, Dv,
+        gpu.dispatch("deltanet_fused", Hv, 1, 4 * Dv,
                      {proj.addr, cw.addr, cin.addr, cout.addr, alog.addr, dtb.addr, gw.addr, sstate.addr, y.addr}, &p,
                      sizeof(p));
         gpu.end_and_wait();
@@ -200,9 +200,7 @@ double test_topk(Gpu &gpu, uint32_t k, float presence, float repetition) {
     std::partial_sort(order.begin(), order.begin() + k, order.end(),
                       [&](uint32_t a, uint32_t b) { return ref[a] > ref[b] || (ref[a] == ref[b] && a < b); });
     gpu.begin();
-    gpu.dispatch("logits_penalty", (V + 255) / 256, 1, 256, {logits.addr, seen.addr}, &p, sizeof(p));
-    gpu.barrier();
-    gpu.dispatch("topk_partial", G, 1, 128, {logits.addr, top.addr}, &p, sizeof(p));
+    gpu.dispatch("topk_partial", G, 1, 128, {logits.addr, seen.addr, top.addr}, &p, sizeof(p));
     gpu.barrier();
     if (k == 1) gpu.dispatch("argmax_final", 1, 1, 32, {top.addr, tokens.addr, seen2.addr}, &p, sizeof(p));
     gpu.end_and_wait();

@@ -18,6 +18,7 @@ struct Gpu {
     void *table = nullptr, *residency = nullptr, *event = nullptr, *lib = nullptr;
     uint64_t event_value = 0;
     bool residency_dirty = false;
+    double gpu_seconds = 0;
     std::unordered_map<std::string, void *> pipelines;
     std::vector<void *> owned;
     GpuBuf consts;

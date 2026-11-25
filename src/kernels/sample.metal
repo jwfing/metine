@@ -13,18 +13,10 @@ struct SampleParams {
     float repetition;
 };
 
-kernel void logits_penalty(device float *logits [[buffer(0)]], device const uchar *seen [[buffer(1)]],
-                           constant SampleParams &p [[buffer(2)]], uint i [[thread_position_in_grid]]) {
-    if (i >= p.vocab || !seen[i]) return;
-    float l = logits[i];
-    if (p.repetition != 1.0f) l = l > 0 ? l / p.repetition : l * p.repetition;
-    logits[i] = l - p.presence;
-}
-
 inline bool better(float a, uint ia, float b, uint ib) { return a > b || (a == b && ia < ib); }
 
-kernel void topk_partial(device const float *logits [[buffer(0)]], device float2 *out [[buffer(1)]],
-                         constant SampleParams &p [[buffer(2)]], uint g [[threadgroup_position_in_grid]],
+kernel void topk_partial(device const float *logits [[buffer(0)]], device const uchar *seen [[buffer(1)]],
+                         device float2 *out [[buffer(2)]], constant SampleParams &p [[buffer(3)]], uint g [[threadgroup_position_in_grid]],
                          uint t [[thread_index_in_threadgroup]]) {
     threadgroup float tv[TOPK_THREADS / 2 * KMAX];
     threadgroup uint ti[TOPK_THREADS / 2 * KMAX];
@@ -37,6 +29,7 @@ kernel void topk_partial(device const float *logits [[buffer(0)]], device float2
     uint per = (p.vocab + p.groups - 1) / p.groups, start = g * per, end = min(p.vocab, start + per);
     for (uint i = start + t; i < end; i += TOPK_THREADS) {
         float x = logits[i];
+        if (seen[i]) x = (p.repetition == 1.0f ? x : x > 0 ? x / p.repetition : x * p.repetition) - p.presence;
         if (!better(x, i, v[p.k - 1], id[p.k - 1])) continue;
         uint j = p.k - 1;
         while (j > 0 && better(x, i, v[j - 1], id[j - 1])) {

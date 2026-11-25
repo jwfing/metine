@@ -183,5 +183,6 @@ double Gpu::end_and_wait() {
     if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC)) != 0)
         M5E_FAIL("gpu: commit feedback timed out");
     if (gpu_err) M5E_FAIL("gpu: command buffer failed: %s", gpu_err.localizedDescription.UTF8String);
+    gpu_seconds += gpu_time;
     return gpu_time;
 }

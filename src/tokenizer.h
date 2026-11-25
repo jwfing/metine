@@ -20,6 +20,7 @@ struct Tokenizer {
 
     std::vector<int32_t> encode(const std::string &text) const;
     std::string decode(const std::vector<int32_t> &ids) const;
+    void decode_append(int32_t id, std::string &out) const;
 
 private:
     void encode_segment(const std::string &text, std::vector<int32_t> &out) const;

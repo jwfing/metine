@@ -212,22 +212,23 @@ std::vector<int32_t> Tokenizer::encode(const std::string &text) const {
 
 std::string Tokenizer::decode(const std::vector<int32_t> &ids) const {
     std::string out;
-    for (int32_t id : ids) {
-        if (id < 0 || id >= (int32_t)id_to_token.size()) M5E_FAIL("tokenizer: id %d out of range", id);
-        const std::string &t = id_to_token[id];
-        bool is_added = false;
-        for (const auto &a : added) is_added |= a.second == id;
-        if (is_added) {
-            out += t;
-            continue;
-        }
-        for (size_t i = 0; i < t.size();) {
-            size_t n = utf8_len((unsigned char)t[i]);
-            auto it = u2b().find(t.substr(i, n));
-            if (it == u2b().end()) M5E_FAIL("tokenizer: token %d has a non byte-level character", id);
-            out += (char)it->second;
-            i += n;
-        }
-    }
+    for (int32_t id : ids) decode_append(id, out);
     return out;
+}
+
+void Tokenizer::decode_append(int32_t id, std::string &out) const {
+    if (id < 0 || id >= (int32_t)id_to_token.size()) M5E_FAIL("tokenizer: id %d out of range", id);
+    const std::string &t = id_to_token[id];
+    for (const auto &a : added)
+        if (a.second == id) {
+            out += t;
+            return;
+        }
+    for (size_t i = 0; i < t.size();) {
+        size_t n = utf8_len((unsigned char)t[i]);
+        auto it = u2b().find(t.substr(i, n));
+        if (it == u2b().end()) M5E_FAIL("tokenizer: token %d has a non byte-level character", id);
+        out += (char)it->second;
+        i += n;
+    }
 }

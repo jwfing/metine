@@ -189,6 +189,10 @@ int cmd_run(int argc, char **argv) {
         }
     };
     std::vector<int32_t> out, pending;
+    std::string shown;
+    out.reserve(n_max);
+    pending.reserve(16);
+    shown.reserve((size_t)n_max * 16);
     size_t printed = 0, forwards = 0;
     int32_t last = prompt.back();
     if (!greedy) step(last);
@@ -211,9 +215,9 @@ int cmd_run(int argc, char **argv) {
         if (eos.count(id)) break;
         out.push_back(id);
         last = id;
-        std::string s = tok.decode(out);
-        size_t done = complete_utf8(s);
-        fwrite(s.data() + printed, 1, done - printed, stdout);
+        tok.decode_append(id, shown);
+        size_t done = complete_utf8(shown);
+        fwrite(shown.data() + printed, 1, done - printed, stdout);
         fflush(stdout);
         printed = done;
         if (!greedy && (int)out.size() < n_max) {
@@ -222,8 +226,7 @@ int cmd_run(int argc, char **argv) {
         }
     }
     double t2 = now();
-    std::string s = tok.decode(out);
-    fwrite(s.data() + printed, 1, s.size() - printed, stdout);
+    fwrite(shown.data() + printed, 1, shown.size() - printed, stdout);
     printf("\n");
     size_t prefilled = greedy ? prompt.size() - 1 : prompt.size();
     if (prefilled) M5E_LOG("prompt %zu tokens prefilled %.2f tok/s", prefilled, prefilled / (t1 - t0));
@@ -244,19 +247,21 @@ int cmd_bench(int argc, char **argv) {
         if (t.name.rfind("embed.", 0) != 0) bytes += t.bytes;
     double t0 = now();
     for (int i = 0; i + 1 < np; i++) model.forward(1000 + i % 1000);
-    double t1 = now();
+    double t1 = now(), g1 = model.gpu.gpu_seconds;
     int32_t last = 1000 + (np - 1) % 1000;
     for (int done = 0; done < ng;) {
         uint32_t n = (uint32_t)std::min(ng - done, 256);
         last = model.greedy(last, n, 0.0f, 1.0f).back();
         done += (int)n;
     }
-    double t2 = now();
+    double t2 = now(), gpu_busy = model.gpu.gpu_seconds - g1;
     double tg = ng / (t2 - t1), gbs = (double)bytes * tg / 1e9;
     printf("pp%d\t%.2f tok/s\n", np - 1, (np - 1) / (t1 - t0));
     printf("tg%d\t%.2f tok/s\n", ng, tg);
     printf("weights_per_token\t%.3f GB\n", bytes / 1e9);
     printf("bandwidth\t%.1f GB/s\t%.1f%% of %.1f GB/s\n", gbs, 100.0 * gbs / kPeakGBs, kPeakGBs);
+    printf("submit_sync_overhead\t%.2f%%\t(gpu busy %.1f ms of %.1f ms decode wall)\n", 100.0 * (1.0 - gpu_busy / (t2 - t1)),
+           gpu_busy * 1e3, (t2 - t1) * 1e3);
     return 0;
 }
 

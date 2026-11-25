@@ -31,11 +31,13 @@ struct QwenGpu {
 
     QwenGpu(const std::string &m5w_dir, uint32_t max_ctx);
     const float *forward(int32_t token, std::vector<float> *layer_out = nullptr);
-    std::vector<Candidate> forward_top(int32_t token, uint32_t k, float presence, float repetition);
-    std::vector<int32_t> greedy(int32_t token, uint32_t n, float presence, float repetition);
+    const std::vector<Candidate> &forward_top(int32_t token, uint32_t k, float presence, float repetition);
+    const std::vector<int32_t> &greedy(int32_t token, uint32_t n, float presence, float repetition);
     void mark_seen(int32_t token);
 
 private:
+    std::vector<Candidate> top_out;
+    std::vector<int32_t> greedy_out;
     void encode_step(uint32_t slot, std::vector<float> *layer_out);
     void encode_top(uint32_t k, float presence, float repetition);
 };
