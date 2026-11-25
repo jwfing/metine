@@ -38,5 +38,5 @@ struct QwenRef {
     int pos = 0;
 
     explicit QwenRef(const std::string &model_dir);
-    std::vector<float> forward(int32_t token);
+    std::vector<float> forward(int32_t token, std::vector<float> *layer_out = nullptr);
 };

@@ -5,15 +5,27 @@
 #include <cstdio>
 #include <iostream>
 
+static void write_layer_dump(const char *path, const std::vector<float> &v, uint32_t width) {
+    uint32_t hdr[3] = {0x444c354d, (uint32_t)(v.size() / width), width};
+    FILE *f = fopen(path, "wb");
+    if (!f || fwrite(hdr, 4, 3, f) != 3 || fwrite(v.data(), 4, v.size(), f) != v.size() || fclose(f) != 0)
+        M5E_FAIL("cannot write %s", path);
+}
+
 int main(int argc, char **argv) {
-    if (argc != 4) M5E_FAIL("usage: qwen_ref_dump <model_dir> <logits_out> <n_gen>  (stdin: prompt ids)");
+    if (argc != 4 && argc != 5)
+        M5E_FAIL("usage: qwen_ref_dump <model_dir> <logits_out> <n_gen> [layers_out]  (stdin: prompt ids)");
     QwenRef m(argv[1]);
     std::vector<int32_t> prompt;
     int32_t id;
     while (std::cin >> id) prompt.push_back(id);
     if (prompt.empty()) M5E_FAIL("empty prompt");
-    std::vector<float> logits;
-    for (int32_t t : prompt) logits = m.forward(t);
+    std::vector<float> logits, layers;
+    for (size_t k = 0; k < prompt.size(); k++) {
+        layers.clear();
+        logits = m.forward(prompt[k], k + 1 == prompt.size() && argc == 5 ? &layers : nullptr);
+    }
+    if (argc == 5) write_layer_dump(argv[4], layers, (uint32_t)m.cfg.hidden);
     FILE *f = fopen(argv[2], "wb");
     if (!f || fwrite(logits.data(), 4, logits.size(), f) != logits.size() || fclose(f) != 0)
         M5E_FAIL("cannot write %s", argv[2]);

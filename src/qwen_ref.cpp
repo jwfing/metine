@@ -1,5 +1,6 @@
 #include "qwen_ref.h"
 
+#include "cpu_ops.h"
 #include "dequant.h"
 #include "json.h"
 #include "log.h"
@@ -19,13 +20,6 @@ std::vector<float> to_f32(const Tensor *t) {
     std::vector<float> v((size_t)(tensor_rows(*t) * tensor_cols(*t)));
     for (int64_t r = 0; r < tensor_rows(*t); r++) dequant_row(*t, r, v.data() + r * tensor_cols(*t));
     return v;
-}
-
-void rms_norm(const float *x, const float *w, int n, float eps, float *y) {
-    float ss = 0;
-    vDSP_svesq(x, 1, &ss, (vDSP_Length)n);
-    float inv = 1.0f / std::sqrt(ss / (float)n + eps);
-    for (int i = 0; i < n; i++) y[i] = x[i] * inv * (w ? w[i] : 1.0f);
 }
 
 void matvec(const QLinear &l, const float *x, float *y) {
@@ -121,7 +115,7 @@ QwenRef::QwenRef(const std::string &dir) : cfg(load_qwen_config(dir)), wf(load_w
     M5E_LOG("qwen ref: %d layers, hidden %d, vocab %d", cfg.layers, cfg.hidden, cfg.vocab);
 }
 
-std::vector<float> QwenRef::forward(int32_t token) {
+std::vector<float> QwenRef::forward(int32_t token, std::vector<float> *layer_out) {
     const QwenConfig &c = cfg;
     const int H = c.hidden;
     std::vector<float> x(H), h(H), tmp(H);
@@ -238,9 +232,11 @@ std::vector<float> QwenRef::forward(int32_t token) {
         for (int i = 0; i < c.ffn; i++) g[i] = silu(g[i]) * u[i];
         matvec(L.down, g.data(), tmp.data());
         for (int i = 0; i < H; i++) x[i] += tmp[i];
+        if (layer_out) layer_out->insert(layer_out->end(), x.begin(), x.end());
     }
     std::vector<float> fw = to_f32(final_norm), logits(c.vocab);
     rms_norm(x.data(), fw.data(), H, c.eps, h.data());
+    if (layer_out) layer_out->insert(layer_out->end(), h.begin(), h.end());
     matvec(lm_head, h.data(), logits.data());
     pos++;
     return logits;

@@ -40,7 +40,7 @@
 - [x] T1.3 Qwen 分词器（tokenizer.json）与对话模板（chat_template.jinja），token 序列与 mlx-lm 一致。
 - [x] T1.4 Qwen CPU 浮点参考前向（MLX 4-bit 权重），logits 与 mlx-lm 对齐，贪心前 256 token 一致。
 - [x] T1.5 Metal 运行时：设备、Metal 4 命令提交（MTL4CommandBuffer）、驻留集、metallib 加载、管线表、零拷贝权重缓冲（超过 30 GB 拆分多个缓冲区）、命令编码封装。
-- [ ] T1.6 内核对拍框架与逐层激活比对工具。
+- [x] T1.6 内核对拍框架与逐层激活比对工具。
 - [ ] T1.7 采样器与 CLI：`m5e run`、`m5e bench`。
 
 ## M2 Qwen 解码（GPU）
