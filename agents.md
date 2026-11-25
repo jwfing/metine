@@ -1,0 +1,23 @@
+# agents.md
+
+## 项目
+
+`m5e`：只面向本机 Apple M5 Pro（16 核 GPU，48 GB）的推理引擎。支持 Qwen3.8-27B 与 Inkling 2 Mini。GPU 为主，CPU 做分词、采样、调度。
+
+需求见 [PRD.md](./PRD.md)，执行清单见 [TASKS.md](./TASKS.md)。
+
+## 技术栈
+
+- C++20 与 Objective-C++（Metal 接口），内核用 MSL（`-std=metal4.0` 起）。
+- CMake 构建；着色器构建时用 `xcrun metal` 编译成 metallib。
+- 除系统框架（Metal、Foundation、Accelerate）外无第三方运行时依赖。
+- 参考与基线：项目内构建的 llama.cpp（`third_party/`，不进 commit），对照 GGUF 路径。
+- Inkling 原生权重对照 transformers：Python 3.12 与依赖装在 `.venv/`，用 `uv` 安装，设 `UV_PYTHON_INSTALL_DIR=third_party/uv-python`、`UV_CACHE_DIR=.tmp/uv-cache`。
+
+## 约定
+
+- 单文件 ≤ 1000 行；注释 ≤ 1 行，非必要不写；无 dead code。
+- 错误直接暴露：失败时打印原因并退出，不吞错。
+- 模型、第三方源码、venv、临时文件放 `models/`、`third_party/`、`.venv/`、`.tmp/`，不进 commit。
+- 只在项目目录内读写。
+- 每条任务：实现 → review → 勾选 TASKS.md → commit → push。

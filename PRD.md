@@ -1,0 +1,229 @@
+# PRD：M5 Pro 专用 Metal 推理引擎（暂定名 `m5e`）
+
+- 日期：2026-11-24
+- 状态：草案 v2（v1 为纯 CPU 方案，已废弃；本版以 GPU 为主）
+- 配套文档：[TASKS.md](./TASKS.md)、[agents.md](./agents.md)
+
+## 1. 目标
+
+在一台 Mac mini（Apple M5 Pro，48 GB，16 核 GPU）上，把下面两个模型跑到这台机器能达到的最快速度，并且把 GPU 用满：
+
+| 模型 | 类型 | 参数量 | 结构要点 |
+|---|---|---|---|
+| Qwen3.8-27B | 稠密混合模型 | 27B | 64 层，16 ×（3 层 Gated DeltaNet + 1 层 Gated Attention），hidden 5120 |
+| Inkling 2 Mini | 循环式 MoE | 26.4B（每 token 激活 5.4B） | 24 层物理权重，中间 12 层循环 3 遍，128 专家选 8，hidden 2304 |
+
+“最快”按三项指标衡量，优先级从高到低：
+
+1. 解码速度（tok/s，单请求）
+2. 预填充速度（tok/s）
+3. 首 token 延迟
+
+“把 GPU 用满”的定义：
+
+- 解码阶段，GPU 读权重的速率达到本机实测 GPU 峰值带宽的 90% 以上。
+- 预填充阶段，矩阵乘吞吐达到本机实测 `matmul2d` 峰值的 80% 以上。
+- 解码循环中 GPU 不因等待 CPU 而空闲（每 token 的提交与同步开销 < 3%）。
+
+不做通用引擎。只支持这一台机器、这两个模型，内核、线程组大小、权重布局全部按本机固定。
+
+## 2. 不做的事
+
+- 不支持其他芯片、其他操作系统、M5 之前的 GPU（不写旧 GPU 的回退路径）。
+- 不用 ANE。
+- 不支持这两个模型以外的结构。
+- v1 不做视觉输入，只做文本。
+- 不做多请求并发批处理。
+- 不做训练、微调、量化算法研究。
+
+## 3. 本机硬件事实
+
+以下由本机 `sysctl`、`system_profiler`、Metal API 读出或实测。
+
+| 项目 | 数值 |
+|---|---|
+| 芯片 | Apple M5 Pro：CPU 15 核（5 + 10），GPU 16 核 |
+| 内存 | 48 GB 统一内存，Apple 标称带宽 307 GB/s |
+| GPU | Metal 4，Apple10 家族；每个 GPU 核内有一个神经加速器（矩阵乘加单元） |
+| GPU 推荐工作集上限 | 40.2 GB |
+| 单个 Metal 缓冲区上限 | 30.15 GB |
+| 系统 | macOS 27.2.1，SDK 27.2 |
+| 工具链 | Xcode 27.2、Metal 工具链 32023.922（离线 `metal` 编译器）、Apple clang 21、cmake |
+| CPU 侧带宽（实测） | 约 240 GB/s，4 到 6 线程饱和 |
+| CPU 指令集 | NEON、I8MM、SME2（512 位） |
+
+GPU 侧能拿到的实际带宽和 `matmul2d` 峰值吞吐还没有测，是 M0 的第一件事。
+
+### 3.1 性能上限估算
+
+解码时每个 token 要把参与计算的权重读一遍，上限 ≈ 带宽 ÷ 读取量。下表按标称 307 GB/s 算，实测值会低一些。
+
+| 模型与量化 | 每 token 读取量 | 解码上限 |
+|---|---|---|
+| Qwen3.8-27B，Q4_K_M | 16.6 GB | 约 18.5 tok/s |
+| Qwen3.8-27B，3.5 bpw | 11.8 GB | 约 26 tok/s |
+| Inkling 2 Mini，4 bit 专家 | 约 3 GB | 约 100 tok/s |
+
+预填充受算力限制。Qwen 每 token 约 54 GFLOP，M5 Pro 的 `matmul2d` 在 fp16 下公开成绩是 21 到 30 TFLOP/s，对应约 400 到 550 tok/s。
+
+## 4. 调研结论
+
+### 4.1 现有实现在这台机型上的成绩
+
+M5 Pro 48 GB，4-bit，GPU。
+
+| 模型 | 实现 | 解码 tok/s | 预填充 tok/s | 来源 |
+|---|---|---|---|---|
+| Qwen3.8-27B | MLX | 16.3 | 465（4K） | llmcheck |
+| Qwen3.8-27B | LM Studio | 16.8 | 118（4K） | llmcheck |
+| Qwen3.8-27B | llama.cpp | 16.5 | — | llmcheck |
+| Qwen3.6-27B（上一代，同规模） | BaseRT | 18.1 | 498 | BaseRT 论文 |
+| Qwen3.6-27B | MLX | 18.4 | 486 | BaseRT 论文 |
+| Qwen3.6-27B | llama.cpp | 15.4 | 390 | BaseRT 论文 |
+| Qwen3.6-35B-A3B（MoE，3B 激活） | BaseRT | 110.7 | 2788 | BaseRT 论文 |
+| Qwen3.6-35B-A3B | llama.cpp | 63.1 | 1698 | BaseRT 论文 |
+| Gemma-4-26B-A4B（MoE，4B 激活） | BaseRT | 85.0 | 3427 | BaseRT 论文 |
+| Inkling 2 Mini | llama.cpp | 约 10（硬件不明，Reddit 转述） | — | HN 讨论 |
+
+读这张表得到三个判断：
+
+- **Qwen 的逐 token 解码已经贴近带宽上限**（16.3 到 18.4，上限约 18.5）。换个更好的内核最多再挤出 10%。要明显更快只能靠推测解码或更低的 bpw。
+- **MoE 的解码差距很大**（同一模型 llama.cpp 63、BaseRT 111）。MoE 每 token 读得少，瓶颈在调度和提交开销，这正是专用引擎能赢的地方。Inkling 每 token 有 48 次层访问，这个问题更突出。
+- **没有找到 Inkling 2 Mini 在 M5 Pro 上的可靠成绩**，基线要自己测。
+
+### 4.2 M5 GPU 的神经加速器怎么用
+
+| 发现 | 来源 |
+|---|---|
+| 入口是 Metal 着色语言里的张量接口：`#include <metal_tensor>`，`matmul2d<descriptor, execution_simdgroups<N>>`，结果写入“协作张量”（分布在各线程寄存器里）。旧的 `simdgroup_matrix` 路径不走加速器 | WWDC26 session 330、BaseRT 论文 |
+| 元素类型：fp16、bf16、int8、4-bit 整数（macOS 26 起）；fp8、fp4、2-bit 整数和 MX 尺度（macOS 27 起，需要 MSL 4.1）。fp32 作左操作数不加速 | WWDC26、kvad issue #52、Rigel 论文 |
+| M5 Pro 实测吞吐：fp16/bf16 约 21 到 30 TFLOP/s，Q8_0 约 16 到 19，普通 ALU 路径约 7.5 | kvad issue #52（20 核 GPU）、LakshyaV、tessl |
+| 加速器只对算力受限的矩阵乘有用，对带宽受限的解码没有帮助 | BaseRT 论文、kvad |
+| 已知的坑：内层步长要 128 字节对齐；不规则的小块会被拒绝或只有 1.4 到 1.9 倍；SDK 头文件里的部分示例在 macOS 27 上编译不过 | Rigel、kvad |
+| 着色器可以在运行时从源码编译，只装命令行工具就行；MSL 4.1 的类型是否也行，没有资料 | LakshyaV |
+| 注意力走矩阵单元是否划算有分歧：Rigel 在 M4 Max 上测出更慢，BaseRT 在 M5 上采用了 | Rigel、BaseRT |
+
+本机是 macOS 27.2，所以 fp4 加 MX 尺度的张量类型理论上可用。**Inkling 的官方权重正是原生 NVFP4**，有可能不经重量化直接喂给加速器。这一点要在 M0 验证。
+
+### 4.3 别人的工程做法
+
+| 做法 | 来源 |
+|---|---|
+| 解码与预填充用两套内核：解码用 SIMD 的 GEMV，预填充用矩阵单元的 GEMM，读同一份权重布局 | BaseRT |
+| 4-bit GEMV：每 32 个权重一个 fp16 尺度，一个 SIMD 组算两行输出，32 个线程沿 K 方向分条，寄存器内解包，`simd_sum` 汇总 | LakshyaV |
+| MoE：一个内核算完所有被选中专家的投影；gate 和 up 投影融合，SiLU 在累加器上做，省一次回写 | BaseRT |
+| 一次前向一个命令缓冲、一个编码器；解码循环零分配 | LakshyaV、BaseRT |
+| Metal 4 命令模型：`MTL4CommandBuffer`、参数表、驻留集；融合后每 token 调度数从 273 降到 225；提交加等待的下限约 0.25 ms | tessl |
+| 预填充用在线 softmax 的 flash attention | BaseRT |
+| 推测解码：llama.cpp 上 MTP 给 Qwen 3.6-35B-A3B 带来 1.13 到 1.31 倍；小模型配独立草稿模型反而变慢（0.36 到 0.83 倍） | llmcheck、LakshyaV |
+
+BaseRT 的引擎是闭源二进制，只能当基线，不能当参考代码。tessl 是开源的（MIT / Apache-2.0），可以参考它的 Metal 4 内核写法。
+
+### 4.4 模型结构摘要
+
+**Qwen3.8-27B**（GGUF 架构名 `qwen35`，Apache-2.0）
+
+- hidden 5120，64 层，FFN 中间维 17408（SiLU 门控），词表 248320，输入输出嵌入不共享。
+- 全注意力层在第 3、7、…、63 层：24 个 Q 头、4 个 KV 头、head_dim 256，带输出门，RoPE 只作用于 25% 的维度。
+- 其余 48 层是 Gated DeltaNet：16 个 key 头、48 个 value 头、头维 128，卷积核 4。这 48 层没有随上下文增长的 KV 缓存，只有固定大小的递归状态。
+- 带 1 层 MTP 头，与主模型共享嵌入；社区另有 DFlash 草稿模型。
+
+**Inkling 2 Mini**（GGUF 架构名 `inkling2_loop`，Apache-2.0，另有使用政策）
+
+- hidden 2304，24 层物理权重；第 0–5 层跑 1 遍，第 6–17 层跑 3 遍，第 18–23 层跑 1 遍，共 48 次层访问，每次访问有各自的 KV 缓存和卷积缓存。
+- 第 2、3 遍读取上一遍的输出，通过秩 64 的门混入 Q、K、V 和 MoE 输入。
+- 注意力：24 个 Q 头、8 个 KV 头、head_dim 128。第 5、11、17、23 层是全注意力，其余是 1024 窗口的滑动注意力。用学习的相对位置偏置和 sink。
+- MoE：每层 128 个专家选 8 个，无共享专家，专家中间维 1152，sigmoid 路由。
+- 官方权重：前 20 层专家是 NVFP4，后 4 层是 MXFP8。GGUF 版本都重新量化成了 IQ4_NL / Q8_0。
+- 带 3 层的 DSpark 草稿模型用于推测解码。
+
+## 5. 方案
+
+### 5.1 总体架构
+
+```
+CLI / HTTP 服务（OpenAI 兼容）
+        │
+   会话层（CPU）：分词、对话模板、采样、提示缓存、推测解码调度
+        │
+   模型层：qwen35、inkling2_loop 各自手写的调度序列，加载时预编码
+        │
+   内核层（GPU，MSL）：解码 GEMV、预填充 GEMM（matmul2d）、注意力、DeltaNet、MoE
+        │
+   运行时：Metal 4 命令提交、驻留集、零拷贝权重缓冲、管线缓存
+```
+
+- 语言：C++20 加 Objective-C++（Metal 接口），内核用 MSL。
+- 着色器在构建时用 `xcrun metal` 离线编译成 metallib，运行时直接加载，不做运行时编译。
+- 权重文件按页对齐，mmap 后用零拷贝方式包成 Metal 缓冲区；超过 30 GB 的张量集合拆成多个缓冲区。
+- CPU 只做 GPU 不擅长的事：分词、采样、调度。CPU 的 SME2 不进主路径。
+
+### 5.2 解码
+
+1. **贴着带宽跑的 GEMV 内核**。自有权重格式，按内核需要排好 4-bit 权重和尺度；线程组大小和每行线程数按本机实测调。目标是 GPU 实测峰值带宽的 90% 以上。
+2. **推测解码**，这是 Qwen 超过带宽上限的主要手段。MTP 头只有 1 层，起草成本约为主模型的 1/64。验证 k 个草稿 token 只读一遍权重，多出来的计算走神经加速器，按公开吞吐估算每多验证一个 token 只多花约 2 到 3 毫秒，而读一遍权重要约 55 毫秒。所以加速比约等于每步平均接受的 token 数。
+3. **每 token 一个命令缓冲，或多个 token 一个**。贪心解码时把 argmax 放到 GPU 上，连续多步不回读 CPU；采样模式下只回读 top-k 的 logits。
+4. **MoE 路由不回读 CPU**。路由内核把选中的专家编号写进缓冲区，后续内核直接按编号取权重，一个内核算完 8 个专家并融合 gate/up。
+5. **调度融合**。Inkling 每 token 有 48 次层访问，按现有实现的水平会有几百次调度。把归一化、残差、门控并进相邻的矩阵内核，目标是每次层访问不超过 4 次调度。
+6. **速度优先预设**。Qwen 提供 3.5 bpw 档，上限约 26 tok/s。
+7. **Inkling 原生 NVFP4**。如果 fp4 张量类型在本机可用，直接用官方权重，免去重量化；否则把 FP4 的 16 个取值映射成整数走自己的内核；再不行退回 GGUF。
+
+### 5.3 预填充
+
+1. `matmul2d` 做全部大矩阵乘，量化权重在内核里解成加速器接受的类型（4-bit 整数或 int8 直接送，或解成 fp16，按实测选）。
+2. 块大小按对齐约束固定，避免不规则小块。
+3. 全注意力层用分块在线 softmax；走矩阵单元还是 SIMD 路径按实测选。
+4. DeltaNet 层用分块并行形式。
+5. MoE 预填充：按专家把 token 分组后做 GEMM。
+6. 提示缓存和状态快照。Qwen 的 DeltaNet 状态大小固定，快照便宜。
+
+### 5.4 CPU 的角色
+
+- 主路径上：分词、采样、命令编码（加载时预编码，运行时只改参数）。
+- 待实验：GPU 验证时，CPU 能否并行做下一轮起草或 LM head 的 top-k。两边共用同一条内存总线，可能互相拖慢，M0 实测后决定。
+
+### 5.5 正确性
+
+以 llama.cpp（同一份 GGUF）为对照，逐层比对激活和最终 logits；Inkling 原生权重路径以 transformers 参考实现为对照。每个内核有 CPU 标量参考实现和随机输入对拍。推测解码要求贪心输出与非推测结果逐 token 一致。
+
+## 6. 验收指标
+
+基线在 M0 实测后回填。目标值由第 3、4 节的上限和公开成绩推出，不是承诺。
+
+| 指标 | Qwen3.8-27B | Inkling 2 Mini |
+|---|---|---|
+| 解码，逐 token，4-bit | ≥ 17 tok/s | ≥ 65 tok/s |
+| 解码，开启推测解码，代码类文本 | ≥ 25 tok/s | ≥ 90 tok/s |
+| 解码，速度优先预设（3.5 bpw，不含推测） | ≥ 23 tok/s | 不适用 |
+| 预填充（2K 到 4K 提示） | ≥ 520 tok/s | ≥ 2000 tok/s |
+| 相对本机最快的现有实现（MLX、llama.cpp、BaseRT 中最好的） | 逐 token 解码不低于它；推测解码 ≥ 1.4 倍 | 解码 ≥ 1.3 倍 |
+| GPU 带宽利用率（解码） | ≥ 实测峰值的 90% | 不适用（非带宽受限） |
+| 矩阵乘吞吐（预填充） | ≥ 实测 `matmul2d` 峰值的 80% | 同左 |
+| 每 token 提交与同步开销 | < 3% | < 10% |
+| 加载到可用（热缓存） | ≤ 3 秒 | ≤ 3 秒 |
+| 贪心输出与参考实现一致 | 前 256 个 token | 前 256 个 token |
+| GPU 内存占用 | ≤ 24 GB | ≤ 24 GB |
+| 首 token 延迟（提示缓存命中） | ≤ 200 ms | ≤ 200 ms |
+
+## 7. 风险与未决问题
+
+| 风险 | 影响 | 应对 |
+|---|---|---|
+| MSL 4.1 的张量类型（fp4、int4）在本机能否编译并正确运行未验证 | Inkling 原生权重路径、4-bit 直送加速器 | M0 先验证；不行就退到 fp16 / int8 路径 |
+| 公开的 `matmul2d` 成绩来自 20 核 GPU 或核数不明的机器，本机是 16 核 | 预填充目标可能偏高 | M0 实测后修正目标 |
+| Qwen 逐 token 解码的提升空间只有约 10% | “最快”主要靠推测解码兑现 | 推测解码提前到 Qwen 解码之后立刻做 |
+| MTP 头的接受率未知，量化后可能下降 | 推测解码的实际收益 | 先测接受率；DFlash 草稿模型作备选 |
+| DeltaNet 层在推测被拒绝时要回滚递归状态 | 推测解码的实现复杂度 | 验证前保存状态副本，状态大小固定，成本可控 |
+| NVFP4 / MXFP8 在检查点里的具体布局未确认 | Inkling 原生权重路径 | 读 safetensors 头和 transformers 源码；退路是 GGUF |
+| Inkling 的若干结构细节未确认：归一化位置、短卷积所在层、循环门是否各遍共享 | Inkling 正确性 | 以 transformers `inkling2_loop` 源码为准 |
+| 张量接口的已知问题（对齐、切片行为的说法互相矛盾） | 内核开发返工 | M0 用最小样例逐条验证 |
+| 推荐工作集上限 40.2 GB，两个模型合计约 34 GB 加缓存 | 不能两个模型同时常驻 | 默认只驻留一个，切换时换驻留集 |
+| Qwen 的分词器类型、对话模板正文未取到 | 会话层 | 从 GGUF 元数据读 |
+
+## 8. 参考来源
+
+- 模型：[Qwen/Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B)、[unsloth GGUF](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF)、[ggml-org GGUF](https://huggingface.co/ggml-org/Qwen3.8-27B-GGUF)、[ISTA-DASLab GSQ-RCO](https://huggingface.co/ISTA-DASLab/Qwen3.8-27B-GSQ-RCO-GGUF)
+- 模型：[thinkingmachines/Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini)、[HF 博客](https://huggingface.co/blog/inkling2mini)、[官方发布](https://thinkingmachines.ai/news/inkling-2-mini/)、[transformers 文档](https://huggingface.co/docs/transformers/v5.24.0/en/model_doc/inkling2_loop)、[ggml-org GGUF](https://huggingface.co/ggml-org/Inkling-2-Mini-GGUF)、[unsloth GGUF](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF)
+- Metal 与神经加速器：[WWDC26 session 330](https://developer.apple.com/videos/play/wwdc2026/330/)、[WWDC25 session 262](https://developer.apple.com/videos/play/wwdc2025/262/)、[BaseRT 论文（M5）](https://arxiv.org/html/2607.19438v1)、[BaseRT 论文（前作）](https://arxiv.org/abs/2607.00501)、[basecompute/baseRT](https://github.com/basecompute/baseRT)、[Rigel 论文](https://arxiv.org/pdf/2606.12765)、[kvad issue #52](https://github.com/bisand/kvad/issues/52)、[tessl](https://github.com/bharathvbcr/tessl)、[LakshyaV/llm-inference-engine](https://github.com/LakshyaV/llm-inference-engine)、[lithos-metal](https://github.com/lithos-ai/lithos-metal)、[herbert-rs](https://github.com/xigh/herbert-rs)
+- 基准：[llmcheck](https://llmcheck.net/benchmarks)、[heyeduardo](https://heyeduardo.app/blog/apple-silicon-ai-benchmarks-2026)、[Inkling 2 Mini 的 HN 讨论](https://news.ycombinator.com/item?id=50581260)
+- CPU 侧（仅作背景）：[llama.cpp issue #26547](https://github.com/ggml-org/llama.cpp/issues/26547)、[arXiv 2511.13450](https://arxiv.org/pdf/2511.13450)

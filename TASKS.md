@@ -1,0 +1,107 @@
+# TASKS：`m5e` 执行清单
+
+依据 [PRD.md](./PRD.md) 章节顺序拆分。从上到下逐条执行，不跳项。
+
+每条流程：实现 → review → 勾选 → commit → push。
+
+状态：`[ ]` 未开始，`[x]` 完成，`[!]` 5 轮 review 未过（条目下写明问题）。
+
+## 假设与决定
+
+查不到资料时取的默认做法。
+
+- A1 远端仓库：本地仓库无 remote。创建 GitHub 私有仓库 `metal-reference` 作为 push 目标。
+- A2 着色器编译：Xcode 已安装，构建时用 `xcrun metal` 离线编译 metallib，不做运行时编译。
+- A3 Qwen 主权重：`lmstudio-community/Qwen3.8-27B-GGUF` 的 Q4_K_M（16.8 GB，llama.cpp b10430 生成）。MTP 用 `ggml-org/Qwen3.8-27B-GGUF` 的 MTP 文件。
+- A4 Inkling 权重：`ggml-org/Inkling-2-Mini-GGUF` 的 IQ4_NL 作为对照与退路；官方 safetensors 作为原生 NVFP4 路径。
+- A5 正确性参考：GGUF 路径（Qwen 全部、Inkling IQ4_NL）对照项目内源码构建的 llama.cpp。Inkling 原生 NVFP4 路径对照 transformers；Python 3.12 由 `uv` 安装到项目内 `.venv/`（系统 Python 3.9 装不了 transformers 5）。
+- A6 模型、第三方源码、venv、临时文件放在项目内的 `models/`、`third_party/`、`.venv/`、`.tmp/`，全部 gitignore。
+- A7 Qwen 3.5 bpw 档：`ISTA-DASLab/Qwen3.8-27B-GSQ-RCO-GGUF` 的 IQ3_S（11.8 GB，带困惑度数据）。
+- A8 草稿模型：Qwen DFlash 用 `ggml-org/Qwen3.8-27B-GGUF` 的 DFLASH Q8_0；Inkling DSpark 用 `unsloth/Inkling-2-Mini-GGUF` 的 DSPARK Q8_0。
+
+## M0 硬件探测与基线
+
+- [x] T0.0 工程初始化：.gitignore、agents.md、TASKS.md、远端仓库。
+- [ ] T0.1 硬件探测：CPU 带宽工具、GPU 属性工具，结果写入 `bench/hw.md`。
+- [ ] T0.2 CMake 工程骨架与 metallib 离线编译；最小 `matmul2d` 内核分别用 fp16、int8、int4、fp4 跑通并与 CPU 结果比对。
+- [ ] T0.3 `matmul2d` 吞吐：各元素类型，Qwen 与 Inkling 的真实形状，对比 `simdgroup_matrix`。结果写入 `bench/gemm.md`，按实测修正 PRD 第 6 节预填充目标。
+- [ ] T0.4 张量接口问题验证：步长对齐、切片偏移、不规则块、`execution_simdgroups<N>`。结论写入 `bench/gemm.md`。
+- [ ] T0.5 GPU 带宽：只读内核扫线程组大小，得到峰值 GB/s。写入 `bench/hw.md`，回填 PRD 3.1。
+- [ ] T0.6 GPU 与 CPU 同时读内存的总带宽。写入 `bench/hw.md`，在 PRD 5.4 记录 CPU 是否参与起草或 top-k 的决定。
+- [ ] T0.7 命令提交开销：空调度提交加等待；单命令缓冲 50、200、500 次调度。写入 `bench/hw.md`。
+- [ ] T0.8 下载模型文件到 `models/`：A3、A4、A7、A8 所列文件。
+- [ ] T0.9 现有实现基线：项目内构建 llama.cpp（Metal），跑两个模型 pp512、pp2048、tg128；能装则加 MLX、BaseRT。写入 `bench/baseline.md`，回填 PRD 第 6 节。
+
+## M1 骨架与 Qwen 参考路径
+
+- [ ] T1.1 GGUF 读取器（元数据、张量表、mmap）与 `m5e info`。
+- [ ] T1.2 CPU 反量化参考（A3、A4、A7、A8 文件用到的全部 GGUF 类型，含 IQ3_S、IQ4_NL），与 gguf-py 结果逐元素一致。
+- [ ] T1.3 Qwen 分词器与对话模板，token 序列与 llama.cpp 一致。
+- [ ] T1.4 Qwen CPU 浮点参考前向，logits 与 llama.cpp 对齐，贪心前 256 token 一致。
+- [ ] T1.5 Metal 运行时：设备、Metal 4 命令提交（MTL4CommandBuffer）、驻留集、metallib 加载、管线表、零拷贝权重缓冲（超过 30 GB 拆分多个缓冲区）、命令编码封装。
+- [ ] T1.6 内核对拍框架与逐层激活比对工具。
+- [ ] T1.7 采样器与 CLI：`m5e run`、`m5e bench`。
+
+## M2 Qwen 解码（GPU）
+
+- [ ] T2.1 `.m5w` 权重格式与 `m5e convert`，转换后输出与 T1.4 一致。
+- [ ] T2.2 4-bit GEMV 内核，带宽利用率 ≥ T0.5 峰值 90%。
+- [ ] T2.3 FFN 融合内核（gate/up 一次读，SiLU 在累加器上）。
+- [ ] T2.4 DeltaNet 解码内核。
+- [ ] T2.5 全注意力解码内核与 KV 缓存。
+- [ ] T2.6 小算子并入相邻内核，每层调度数 ≤ 4。
+- [ ] T2.7 LM head 与 GPU argmax / top-k，贪心模式多步不回读。
+- [ ] T2.8 解码循环零分配、命令预编码；tg128 ≥ 17 tok/s，提交开销 < 3%。
+- [ ] T2.9 3.5 bpw 速度优先档，≥ 23 tok/s。
+
+## M3 Qwen 推测解码
+
+- [ ] T3.1 MTP 头前向与接受率表，选默认草稿长度。
+- [ ] T3.2 小批量验证路径（k 个 token 一次前向）。
+- [ ] T3.3 拒绝回滚（DeltaNet 状态、KV 截断），贪心输出与非推测一致。
+- [ ] T3.4 采样模式接受规则。
+- [ ] T3.5 DFlash 草稿模型对比，保留更快者；代码类文本 ≥ 25 tok/s，且 ≥ T0.9 最快现有实现的 1.4 倍。
+
+## M4 Qwen 预填充
+
+- [ ] T4.1 `matmul2d` GEMM 内核，吞吐 ≥ T0.3 峰值 80%。
+- [ ] T4.2 全注意力预填充（分块在线 softmax）。
+- [ ] T4.3 DeltaNet 分块并行预填充。
+- [ ] T4.4 批大小扫描；pp2048、pp4096 ≥ 520 tok/s。
+- [ ] T4.5 Qwen 提示缓存与状态快照，命中时首 token ≤ 200 ms。
+
+## M5 Inkling 2 Mini 正确性
+
+- [ ] T5.1 读 transformers `inkling2_loop` 与 llama.cpp 实现，结构笔记写入 `docs/inkling.md`。
+- [ ] T5.2 safetensors 中 NVFP4 / MXFP8 布局确认，专家矩阵解码正确。
+- [ ] T5.3 Inkling 分词器与对话模板。
+- [ ] T5.4 Inkling CPU 参考前向（注意力、卷积、MoE、softcap）。
+- [ ] T5.5 循环机制（48 次层访问、message、门），贪心前 256 token 与参考一致。
+- [ ] T5.6 GGUF（IQ4_NL）路径跑通。
+
+## M6 Inkling 2 Mini 性能（GPU）
+
+- [ ] T6.1 权重路径（fp4 直送 / 整数映射 / GGUF）按 T0.2、T0.3 结论实现。
+- [ ] T6.2 `.m5w` 支持 Inkling，专家 gate/up/down 连续存放。
+- [ ] T6.3 MoE 解码内核，路由留在 GPU，无 CPU 回读。
+- [ ] T6.4 滑动窗口注意力与环形 KV 缓存；全注意力加相对位置偏置与 sink。
+- [ ] T6.5 循环调度融合，每次层访问调度 ≤ 4；tg128 ≥ 65 tok/s，且 ≥ T0.9 最快现有实现的 1.3 倍；提交与同步开销 < 10%。
+- [ ] T6.6 MoE 预填充，pp2048 ≥ 2000 tok/s；矩阵乘吞吐 ≥ T0.3 峰值 80%。
+- [ ] T6.7 DSpark 推测解码，代码类文本 ≥ 90 tok/s。
+- [ ] T6.8 Inkling 提示缓存与状态快照（48 份 KV 与卷积缓存），命中时首 token ≤ 200 ms。
+
+## M7 服务与收尾
+
+- [ ] T7.1 HTTP 服务：OpenAI 兼容 `/v1/chat/completions`，流式，思考内容单独字段。
+- [ ] T7.2 模型切换，单模型驻留，切换 < 3 秒。
+- [ ] T7.3 工具调用格式。
+- [ ] T7.4 回归基准脚本，对比 llama.cpp 等。
+- [ ] T7.5 README。
+- [ ] T7.6 验收：逐条实测 PRD 第 6 节全部指标（含 GPU 内存 ≤ 24 GB、加载 ≤ 3 秒、贪心一致性），结果写入 `bench/acceptance.md`。
+
+## 以后再说
+
+- 视觉输入。
+- Inkling 可变循环次数研究版。
+- 多请求并发。
+- CPU SME2 路径（仅当 T0.6 显示 CPU 能分担且不拖慢 GPU）。
