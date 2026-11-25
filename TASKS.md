@@ -12,12 +12,13 @@
 
 - A1 远端仓库：本地仓库无 remote。创建 GitHub 私有仓库 `metal-reference` 作为 push 目标。
 - A2 着色器编译：Xcode 已安装，构建时用 `xcrun metal` 离线编译 metallib，不做运行时编译。
-- A3 Qwen 主权重：`lmstudio-community/Qwen3.8-27B-GGUF` 的 Q4_K_M（16.8 GB，llama.cpp b10430 生成）。MTP 用 `ggml-org/Qwen3.8-27B-GGUF` 的 MTP 文件。
+- A3 Qwen 主权重：`mlx-community/Qwen3.8-27B-4bit`（affine 4-bit，组 64，每 token 读 14.42 GB）；MTP 草稿用 `mlx-community/Qwen3.8-27B-MTP-4bit`。T0.9 实测后改定：GGUF Q4_K_M（`lmstudio-community`，每 token 15.82 GB）达不到 MLX 基线，只作 llama.cpp 基线与对照。
 - A4 Inkling 权重：`ggml-org/Inkling-2-Mini-GGUF` 的 IQ4_NL 作为对照与退路；官方 safetensors 作为原生 NVFP4 路径。
-- A5 正确性参考：GGUF 路径（Qwen 全部、Inkling IQ4_NL）对照项目内源码构建的 llama.cpp。Inkling 原生 NVFP4 路径对照 transformers；Python 3.12 由 `uv` 安装到项目内 `.venv/`（系统 Python 3.9 装不了 transformers 5）。
+- A5 正确性参考：Qwen MLX 4-bit 路径对照项目内 `.venv` 的 mlx-lm；GGUF 路径（Qwen IQ3_S、DFlash、Inkling IQ4_NL、DSpark）对照项目内源码构建的 llama.cpp。Inkling 原生 NVFP4 路径对照 transformers；Python 3.12 由 `uv` 安装到项目内 `.venv/`（系统 Python 3.9 装不了 transformers 5）。
 - A6 模型、第三方源码、venv、临时文件放在项目内的 `models/`、`third_party/`、`.venv/`、`.tmp/`，全部 gitignore。
 - A7 Qwen 3.5 bpw 档：`ISTA-DASLab/Qwen3.8-27B-GSQ-RCO-GGUF` 的 IQ3_S（11.8 GB，带困惑度数据）。
 - A8 草稿模型：Qwen DFlash 用 `ggml-org/Qwen3.8-27B-GGUF` 的 DFLASH Q8_0；Inkling DSpark 用 `unsloth/Inkling-2-Mini-GGUF` 的 DSPARK Q8_0。
+- A9 基线范围：BaseRT CLI 在本机运行被权限系统拒绝，不测；mlx-lm 0.32.2 不支持 `inkling2_loop`，Inkling 只有 llama.cpp 基线。“最快现有实现”只在 llama.cpp 与 MLX 中取。
 
 ## M0 硬件探测与基线
 
@@ -30,14 +31,14 @@
 - [x] T0.6 GPU 与 CPU 同时读内存的总带宽。写入 `bench/hw.md`，在 PRD 5.4 记录 CPU 是否参与起草或 top-k 的决定。
 - [x] T0.7 命令提交开销：空调度提交加等待；单命令缓冲 50、200、500 次调度。写入 `bench/hw.md`。
 - [x] T0.8 下载模型文件到 `models/`：A3、A4、A7、A8 所列文件。
-- [ ] T0.9 现有实现基线：项目内构建 llama.cpp（Metal），跑两个模型 pp512、pp2048、tg128；能装则加 MLX、BaseRT。写入 `bench/baseline.md`，回填 PRD 第 6 节。
+- [x] T0.9 现有实现基线：项目内构建 llama.cpp（Metal），跑两个模型 pp512、pp2048、tg128；能装则加 MLX、BaseRT。写入 `bench/baseline.md`，回填 PRD 第 6 节。
 
 ## M1 骨架与 Qwen 参考路径
 
-- [ ] T1.1 GGUF 读取器（元数据、张量表、mmap）与 `m5e info`。
-- [ ] T1.2 CPU 反量化参考（A3、A4、A7、A8 文件用到的全部 GGUF 类型，含 IQ3_S、IQ4_NL），与 gguf-py 结果逐元素一致。
-- [ ] T1.3 Qwen 分词器与对话模板，token 序列与 llama.cpp 一致。
-- [ ] T1.4 Qwen CPU 浮点参考前向，logits 与 llama.cpp 对齐，贪心前 256 token 一致。
+- [ ] T1.1 GGUF 与 safetensors 读取器（元数据、张量表、mmap）与 `m5e info`。
+- [ ] T1.2 CPU 反量化参考：A4、A7、A8 文件用到的全部 GGUF 类型（含 IQ3_S、IQ4_NL）与 gguf-py 逐元素一致；MLX affine 4-bit 与 `mx.dequantize` 逐元素一致。
+- [ ] T1.3 Qwen 分词器（tokenizer.json）与对话模板（chat_template.jinja），token 序列与 mlx-lm 一致。
+- [ ] T1.4 Qwen CPU 浮点参考前向（MLX 4-bit 权重），logits 与 mlx-lm 对齐，贪心前 256 token 一致。
 - [ ] T1.5 Metal 运行时：设备、Metal 4 命令提交（MTL4CommandBuffer）、驻留集、metallib 加载、管线表、零拷贝权重缓冲（超过 30 GB 拆分多个缓冲区）、命令编码封装。
 - [ ] T1.6 内核对拍框架与逐层激活比对工具。
 - [ ] T1.7 采样器与 CLI：`m5e run`、`m5e bench`。
@@ -51,7 +52,7 @@
 - [ ] T2.5 全注意力解码内核与 KV 缓存。
 - [ ] T2.6 小算子并入相邻内核，每层调度数 ≤ 4。
 - [ ] T2.7 LM head 与 GPU argmax / top-k，贪心模式多步不回读。
-- [ ] T2.8 解码循环零分配、命令预编码；tg128 ≥ 17 tok/s，提交开销 < 3%。
+- [ ] T2.8 解码循环零分配、命令预编码；tg128 ≥ 18.4 tok/s，提交开销 < 3%。
 - [ ] T2.9 3.5 bpw 速度优先档，≥ 23 tok/s。
 
 ## M3 Qwen 推测解码
@@ -60,7 +61,7 @@
 - [ ] T3.2 小批量验证路径（k 个 token 一次前向）。
 - [ ] T3.3 拒绝回滚（DeltaNet 状态、KV 截断），贪心输出与非推测一致。
 - [ ] T3.4 采样模式接受规则。
-- [ ] T3.5 DFlash 草稿模型对比，保留更快者；代码类文本 ≥ 25 tok/s，且 ≥ T0.9 最快现有实现的 1.4 倍。
+- [ ] T3.5 DFlash 草稿模型对比，保留更快者；代码类文本 ≥ 25.8 tok/s（T0.9 最快现有实现 18.4 的 1.4 倍）。
 
 ## M4 Qwen 预填充
 

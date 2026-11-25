@@ -60,8 +60,9 @@
 
 | 模型与量化 | 每 token 读取量 | 解码上限 |
 |---|---|---|
-| Qwen3.8-27B，Q4_K_M | 16.6 GB | 约 18 tok/s |
-| Qwen3.8-27B，3.5 bpw | 11.8 GB | 约 25 tok/s |
+| Qwen3.8-27B，MLX 4-bit（affine，组 64） | 14.42 GB | 约 20.8 tok/s |
+| Qwen3.8-27B，GGUF Q4_K_M | 15.82 GB | 约 19.0 tok/s |
+| Qwen3.8-27B，3.5 bpw（IQ3_S） | 11.35 GB | 约 26 tok/s |
 | Inkling 2 Mini，4 bit 专家 | 约 3 GB | 约 100 tok/s |
 
 预填充受算力限制。本机 `matmul2d` 实测（[bench/gemm.md](./bench/gemm.md)）：fp16 约 26 TFLOP/s，int8×int8 约 48 TOPS，int8×int4 约 41 TOPS。Qwen 每 token 约 54 GFLOP，只算矩阵乘的上限：fp16 约 480 tok/s，int8×int4 约 760 tok/s。Inkling 每 token 约 10.8 GFLOP（5.4B 激活），专家矩阵 M=128 时（gate/up 与 down 按 2:1 加权）fp16 约 18.9 TFLOP/s、int8×int4 约 28.6 TOPS，上限约 1750 tok/s 与 2650 tok/s。
@@ -77,9 +78,9 @@ M5 Pro 48 GB，4-bit，GPU。
 | Qwen3.8-27B | MLX | 16.3 | 465（4K） | llmcheck |
 | Qwen3.8-27B | LM Studio | 16.8 | 118（4K） | llmcheck |
 | Qwen3.8-27B | llama.cpp | 16.5 | — | llmcheck |
-| Qwen3.6-27B（上一代，同规模） | BaseRT | 18.1 | 498 | BaseRT 论文 |
+| Qwen3.6-27B（上一代，同规模） | BaseRT | 18.1 | 497 | BaseRT 论文 |
 | Qwen3.6-27B | MLX | 18.4 | 486 | BaseRT 论文 |
-| Qwen3.6-27B | llama.cpp | 15.4 | 390 | BaseRT 论文 |
+| Qwen3.6-27B | llama.cpp | 15.4 | 385 | BaseRT 论文 |
 | Qwen3.6-35B-A3B（MoE，3B 激活） | BaseRT | 110.7 | 2788 | BaseRT 论文 |
 | Qwen3.6-35B-A3B | llama.cpp | 63.1 | 1698 | BaseRT 论文 |
 | Gemma-4-26B-A4B（MoE，4B 激活） | BaseRT | 85.0 | 3427 | BaseRT 论文 |
@@ -87,7 +88,7 @@ M5 Pro 48 GB，4-bit，GPU。
 
 读这张表得到三个判断：
 
-- **Qwen 的逐 token 解码已经贴近带宽上限**（16.3 到 18.4，上限约 18）。换个更好的内核最多再挤出 10%。要明显更快只能靠推测解码或更低的 bpw。
+- **Qwen 的逐 token 解码已经贴近带宽上限**（16.3 到 18.4；Q4_K_M 上限约 19.0，MLX 4-bit 上限约 20.8）。换个更好的内核最多再挤出 10%。要明显更快只能靠推测解码或更低的 bpw。
 - **MoE 的解码差距很大**（同一模型 llama.cpp 63、BaseRT 111）。MoE 每 token 读得少，瓶颈在调度和提交开销，这正是专用引擎能赢的地方。Inkling 每 token 有 48 次层访问，这个问题更突出。
 - **没有找到 Inkling 2 Mini 在 M5 Pro 上的可靠成绩**，基线要自己测。
 
@@ -121,7 +122,7 @@ BaseRT 的引擎是闭源二进制，只能当基线，不能当参考代码。t
 
 ### 4.4 模型结构摘要
 
-**Qwen3.8-27B**（GGUF 架构名 `qwen35`，Apache-2.0）
+**Qwen3.8-27B**（GGUF 架构名 `qwen35`，mlx-lm 模型名 `qwen3_5`，Apache-2.0）
 
 - hidden 5120，64 层，FFN 中间维 17408（SiLU 门控），词表 248320，输入输出嵌入不共享。
 - 全注意力层在第 3、7、…、63 层：24 个 Q 头、4 个 KV 头、head_dim 256，带输出门，RoPE 只作用于 25% 的维度。
@@ -161,7 +162,7 @@ CLI / HTTP 服务（OpenAI 兼容）
 ### 5.2 解码
 
 1. **贴着带宽跑的 GEMV 内核**。自有权重格式，按内核需要排好 4-bit 权重和尺度；线程组大小和每行线程数按本机实测调。目标是 GPU 实测峰值带宽的 90% 以上。
-2. **推测解码**，这是 Qwen 超过带宽上限的主要手段。MTP 头只有 1 层，起草成本约为主模型的 1/64。验证 k 个草稿 token 只读一遍权重，多出来的计算走神经加速器，按公开吞吐估算每多验证一个 token 只多花约 2 到 3 毫秒，而读一遍权重要约 55 毫秒。所以加速比约等于每步平均接受的 token 数。
+2. **推测解码**，这是 Qwen 超过带宽上限的主要手段。MTP 头只有 1 层，起草成本约为主模型的 1/64。验证 k 个草稿 token 只读一遍权重，多出来的计算走神经加速器，按公开吞吐估算每多验证一个 token 只多花约 2 到 3 毫秒，而读一遍权重要约 48 毫秒（14.42 GB ÷ 300 GB/s）。所以加速比约等于每步平均接受的 token 数。
 3. **每 token 一个命令缓冲，或多个 token 一个**。贪心解码时把 argmax 放到 GPU 上，连续多步不回读 CPU；采样模式下只回读 top-k 的 logits。
 4. **MoE 路由不回读 CPU**。路由内核把选中的专家编号写进缓冲区，后续内核直接按编号取权重，一个内核算完 8 个专家并融合 gate/up。
 5. **调度融合**。Inkling 每 token 有 48 次层访问，按现有实现的水平会有几百次调度。把归一化、残差、门控并进相邻的矩阵内核，目标是每次层访问不超过 4 次调度。
@@ -184,19 +185,31 @@ CLI / HTTP 服务（OpenAI 兼容）
 
 ### 5.5 正确性
 
-以 llama.cpp（同一份 GGUF）为对照，逐层比对激活和最终 logits；Inkling 原生权重路径以 transformers 参考实现为对照。每个内核有 CPU 标量参考实现和随机输入对拍。推测解码要求贪心输出与非推测结果逐 token 一致。
+Qwen 主路径以 mlx-lm（同一份 MLX 4-bit 权重）为对照，GGUF 路径以 llama.cpp（同一份 GGUF）为对照，逐层比对激活和最终 logits；Inkling 原生权重路径以 transformers 参考实现为对照。每个内核有 CPU 标量参考实现和随机输入对拍。推测解码要求贪心输出与非推测结果逐 token 一致。
 
 ## 6. 验收指标
 
-基线在 M0 实测后回填。目标值由第 3、4 节的上限和公开成绩推出，不是承诺。
+目标值由第 3、4 节的上限和公开成绩推出，不是承诺。
+
+本机基线（T0.9 实测，[bench/baseline.md](./bench/baseline.md)）：
 
 | 指标 | Qwen3.8-27B | Inkling 2 Mini |
 |---|---|---|
-| 解码，逐 token，4-bit | ≥ 17 tok/s | ≥ 65 tok/s |
-| 解码，开启推测解码，代码类文本 | ≥ 25 tok/s | ≥ 90 tok/s |
+| 逐 token 解码（4-bit 档） | 18.4 tok/s（MLX）；llama.cpp 16.1 | 35.3 tok/s（llama.cpp） |
+| 逐 token 解码（3.5 bpw 档） | 18.2 tok/s（llama.cpp IQ3_S） | 不适用 |
+| 预填充 pp2048 | 411 tok/s（MLX）；llama.cpp 307 | 373 tok/s（llama.cpp） |
+
+上表 MLX 数值取两次会话所有试验的最大值。“相对本机最快的现有实现”按上表计算：Qwen 逐 token 解码 ≥ 18.4 tok/s，推测解码 ≥ 25.8 tok/s（1.4 倍）；Inkling 解码 ≥ 46 tok/s（1.3 倍）。BaseRT 未能在本机运行（见 baseline.md），不计入。
+
+Qwen 4-bit 档用 MLX 4-bit 权重（每 token 14.42 GB）。GGUF Q4_K_M 每 token 15.82 GB，按 90% 带宽只有约 17.1 tok/s，低于 MLX 基线，不作为 4-bit 主路径。
+
+| 指标 | Qwen3.8-27B | Inkling 2 Mini |
+|---|---|---|
+| 解码，逐 token，4-bit | ≥ 18.4 tok/s | ≥ 65 tok/s |
+| 解码，开启推测解码，代码类文本 | ≥ 25.8 tok/s | ≥ 90 tok/s |
 | 解码，速度优先预设（3.5 bpw，不含推测） | ≥ 23 tok/s | 不适用 |
 | 预填充（2K 到 4K 提示） | ≥ 520 tok/s | ≥ 2000 tok/s |
-| 相对本机最快的现有实现（MLX、llama.cpp、BaseRT 中最好的） | 逐 token 解码不低于它；推测解码 ≥ 1.4 倍 | 解码 ≥ 1.3 倍 |
+| 相对本机最快的现有实现（MLX、llama.cpp 中最好的，见上表） | 逐 token 解码不低于它；推测解码 ≥ 1.4 倍 | 解码 ≥ 1.3 倍 |
 | GPU 带宽利用率（解码） | ≥ 实测峰值的 90% | 不适用（非带宽受限） |
 | 矩阵乘吞吐（预填充） | ≥ 实测 `matmul2d` 峰值的 80% | 同左 |
 | 每 token 提交与同步开销 | < 3% | < 10% |
@@ -220,7 +233,7 @@ CLI / HTTP 服务（OpenAI 兼容）
 | Inkling 的若干结构细节未确认：归一化位置、短卷积所在层、循环门是否各遍共享 | Inkling 正确性 | 以 transformers `inkling2_loop` 源码为准 |
 | 张量接口的已知问题（对齐、切片行为的说法互相矛盾） | 内核开发返工 | M0 用最小样例逐条验证 |
 | 推荐工作集上限 40.2 GB，两个模型合计约 34 GB 加缓存 | 不能两个模型同时常驻 | 默认只驻留一个，切换时换驻留集 |
-| Qwen 的分词器类型、对话模板正文未取到 | 会话层 | 从 GGUF 元数据读 |
+| Qwen 的分词器类型、对话模板正文未取到 | 会话层 | 从 MLX 权重目录的 tokenizer.json 与 chat_template.jinja 读 |
 
 ## 8. 参考来源
 

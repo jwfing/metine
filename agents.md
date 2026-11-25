@@ -11,7 +11,7 @@
 - C++20 与 Objective-C++（Metal 接口），内核用 MSL（`-std=metal4.0` 起）。
 - CMake 构建；着色器构建时用 `xcrun metal` 编译成 metallib。
 - 除系统框架（Metal、Foundation、Accelerate）外无第三方运行时依赖。
-- 参考与基线：项目内构建的 llama.cpp（`third_party/`，不进 commit），对照 GGUF 路径。
+- 参考与基线：Qwen 主路径（MLX 4-bit 权重）对照 `.venv` 中的 mlx-lm；GGUF 路径对照项目内构建的 llama.cpp（`third_party/`，不进 commit）。
 - Inkling 原生权重对照 transformers：Python 3.12 与依赖装在 `.venv/`，用 `uv` 安装，设 `UV_PYTHON_INSTALL_DIR=third_party/uv-python`、`UV_CACHE_DIR=.tmp/uv-cache`。
 
 ## 约定
