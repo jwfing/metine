@@ -52,7 +52,7 @@
 | CPU 侧带宽（实测） | 约 240 GB/s，4 到 6 线程饱和 |
 | CPU 指令集 | NEON、I8MM、SME2（512 位） |
 
-GPU 侧能拿到的实际带宽和 `matmul2d` 峰值吞吐还没有测，是 M0 的第一件事。
+`matmul2d` 峰值吞吐已实测（见下）；GPU 侧实际带宽待 T0.5 实测。
 
 ### 3.1 性能上限估算
 
@@ -64,7 +64,7 @@ GPU 侧能拿到的实际带宽和 `matmul2d` 峰值吞吐还没有测，是 M0 
 | Qwen3.8-27B，3.5 bpw | 11.8 GB | 约 26 tok/s |
 | Inkling 2 Mini，4 bit 专家 | 约 3 GB | 约 100 tok/s |
 
-预填充受算力限制。Qwen 每 token 约 54 GFLOP，M5 Pro 的 `matmul2d` 在 fp16 下公开成绩是 21 到 30 TFLOP/s，对应约 400 到 550 tok/s。
+预填充受算力限制。本机 `matmul2d` 实测（[bench/gemm.md](./bench/gemm.md)）：fp16 约 26 TFLOP/s，int8×int8 约 48 TOPS，int8×int4 约 41 TOPS。Qwen 每 token 约 54 GFLOP，只算矩阵乘的上限：fp16 约 480 tok/s，int8×int4 约 760 tok/s。Inkling 每 token 约 10.8 GFLOP（5.4B 激活），专家矩阵 M=128 时（gate/up 与 down 按 2:1 加权）fp16 约 18.9 TFLOP/s、int8×int4 约 28.6 TOPS，上限约 1750 tok/s 与 2650 tok/s。
 
 ## 4. 调研结论
 
@@ -205,12 +205,14 @@ CLI / HTTP 服务（OpenAI 兼容）
 | GPU 内存占用 | ≤ 24 GB | ≤ 24 GB |
 | 首 token 延迟（提示缓存命中） | ≤ 200 ms | ≤ 200 ms |
 
+预填充目标经 T0.3 实测确认：两者都高于 fp16 路径上限，须走 int8 激活路径才能达到。
+
 ## 7. 风险与未决问题
 
 | 风险 | 影响 | 应对 |
 |---|---|---|
 | MSL 4.1 的张量类型（fp4、int4）在本机能否编译并正确运行未验证 | Inkling 原生权重路径、4-bit 直送加速器 | M0 先验证；不行就退到 fp16 / int8 路径 |
-| 公开的 `matmul2d` 成绩来自 20 核 GPU 或核数不明的机器，本机是 16 核 | 预填充目标可能偏高 | M0 实测后修正目标 |
+| fp16 路径上限（Qwen 约 480 tok/s）低于预填充目标 | 预填充目标须 int8 激活路径才能达到 | T4.1 实现 int8 激活 × 4-bit 权重的分块尺度方案；达不到则按实测下调目标 |
 | Qwen 逐 token 解码的提升空间只有约 10% | “最快”主要靠推测解码兑现 | 推测解码提前到 Qwen 解码之后立刻做 |
 | MTP 头的接受率未知，量化后可能下降 | 推测解码的实际收益 | 先测接受率；DFlash 草稿模型作备选 |
 | DeltaNet 层在推测被拒绝时要回滚递归状态 | 推测解码的实现复杂度 | 验证前保存状态副本，状态大小固定，成本可控 |

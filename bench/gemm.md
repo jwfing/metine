@@ -24,3 +24,48 @@
 - fp4、fp8 格式类型只在 `-std=metal4.1` 下定义（metal_config 中 `__METAL_VERSION__ == 410` 段）。
 - 格式类型张量的数据指针类型为 `device uchar *`（直接传 `device int4b_format *` 编译报错）。
 - `matmul2d` 的 8 位整数只接受 `int8_t`、`uint8_t`（MPPTensorOpsTypes.h；用 `char` 编译报 "Unsupported type"）。
+
+## 吞吐（`build/gemm_bench`，T0.3）
+
+着色器：`bench/gemm_bench.metal`。每个配置在一个命令缓冲里连续调度 10 次，用 GPU 时间戳（`GPUEndTime - GPUStartTime`）除以 10，测 3 次取最小值。右操作数为 N×K（`transpose_right=true`），操作数直接从 device 内存读，不经线程组内存。输入为 [0.25, 0.5) 区间的 fp16 位模式（整数类型按字节解释）。
+
+`sg_f16_f16` 为 `simdgroup_matrix` 对照：每个 SIMD 组算 32×32 输出，8×8 块直接从 device 内存加载，不走神经加速器。
+
+单位：TFLOP/s（整数为 TOPS）。每格取 4 种 tile（64×32/sg4、64×64/sg4、128×64/sg4、128×128/sg8）中的最大值。
+
+| case | mm_f16_f16 | mm_bf16_bf16 | mm_i8_i8 | mm_f16_i8 | mm_f16_i4 | mm_i8_i4 | mm_f16_fp4 | sg_f16_f16 |
+|---|---|---|---|---|---|---|---|---|
+| qwen ffn_up M=512 | 26.1 | 26.1 | 49.7 | 25.5 | 25.6 | 42.8 | 24.1 | 5.9 |
+| qwen ffn_up M=2048 | 26.2 | 26.2 | 48.4 | 24.4 | 24.9 | 41.4 | 22.9 | 5.9 |
+| qwen ffn_down M=2048 | 25.0 | 24.9 | 45.9 | 16.6 | 22.4 | 38.0 | 21.7 | 5.9 |
+| qwen deltanet_in M=2048 | 26.0 | 26.0 | 48.2 | 24.3 | 25.1 | 41.5 | 23.4 | 5.9 |
+| qwen attn_q M=2048 | 25.9 | 25.8 | 48.0 | 24.2 | 24.8 | 41.0 | 22.9 | 5.9 |
+| inkling attn_q M=2048 | 26.2 | 26.1 | 49.4 | 25.0 | 25.4 | 44.8 | 23.9 | 5.9 |
+| inkling expert M=128 | 17.8 | 17.8 | 31.0 | 17.6 | 17.4 | 27.9 | 15.1 | 3.5 |
+| inkling expert M=512 | 24.7 | 24.7 | 47.6 | 24.8 | 24.0 | 40.3 | 21.3 | 5.3 |
+| inkling expert_down M=128 | 21.6 | 21.6 | 39.1 | 19.3 | 18.9 | 30.2 | 17.9 | 4.4 |
+| inkling expert_down M=512 | 25.0 | 25.1 | 48.2 | 25.3 | 25.0 | 42.8 | 23.9 | 5.6 |
+
+最优 tile：
+
+| case | mm_f16_f16 | mm_bf16_bf16 | mm_i8_i8 | mm_f16_i8 | mm_f16_i4 | mm_i8_i4 | mm_f16_fp4 |
+|---|---|---|---|---|---|---|---|
+| qwen ffn_up M=512 | 128x128_sg8 | 128x128_sg8 | 128x64_sg4 | 64x64_sg4 | 64x64_sg4 | 64x64_sg4 | 64x64_sg4 |
+| qwen ffn_up M=2048 | 128x64_sg4 | 128x64_sg4 | 128x128_sg8 | 64x64_sg4 | 64x64_sg4 | 64x64_sg4 | 64x64_sg4 |
+| qwen ffn_down M=2048 | 128x128_sg8 | 128x128_sg8 | 128x128_sg8 | 64x64_sg4 | 128x128_sg8 | 128x128_sg8 | 128x128_sg8 |
+| qwen deltanet_in M=2048 | 128x64_sg4 | 128x64_sg4 | 128x128_sg8 | 64x64_sg4 | 64x64_sg4 | 64x64_sg4 | 64x64_sg4 |
+| qwen attn_q M=2048 | 128x64_sg4 | 128x64_sg4 | 128x128_sg8 | 64x64_sg4 | 64x64_sg4 | 64x64_sg4 | 64x64_sg4 |
+| inkling attn_q M=2048 | 128x64_sg4 | 128x64_sg4 | 128x64_sg4 | 64x64_sg4 | 64x64_sg4 | 64x64_sg4 | 64x64_sg4 |
+| inkling expert M=128 | 64x64_sg4 | 64x64_sg4 | 64x64_sg4 | 64x64_sg4 | 64x64_sg4 | 64x64_sg4 | 64x64_sg4 |
+| inkling expert M=512 | 64x64_sg4 | 64x64_sg4 | 64x64_sg4 | 64x64_sg4 | 64x64_sg4 | 64x64_sg4 | 64x64_sg4 |
+| inkling expert_down M=128 | 64x64_sg4 | 64x64_sg4 | 64x64_sg4 | 64x64_sg4 | 64x64_sg4 | 64x64_sg4 | 64x64_sg4 |
+| inkling expert_down M=512 | 64x64_sg4 | 64x64_sg4 | 64x64_sg4 | 64x64_sg4 | 64x64_sg4 | 64x64_sg4 | 64x64_sg4 |
+
+结论：
+
+- fp16 与 bf16 峰值约 26 TFLOP/s；int8×int8 约 48 到 50 TOPS，为 fp16 的约 1.9 倍；int8×int4 约 41 到 45 TOPS。
+- 右操作数为 int8、int4、fp4 且左操作数为 fp16 时，吞吐与 fp16×fp16 相同或更低，不更快。
+- `simdgroup_matrix` 路径约 5.9 TFLOP/s，`matmul2d` 为其约 4.4 倍。
+- 小 M 达不到峰值：Inkling 专家 M=128 时 gate/up 形状 fp16 约 17.8、int8×int4 约 27.9；down 形状 fp16 约 21.6、int8×int4 约 30.2。
+- tile：fp16 大矩阵用 128×64/sg4 或 128×128/sg8；带格式类型右操作数时多数形状 64×64/sg4 最好，Qwen ffn_down（K=17408）为 128×128/sg8；64×32/sg4 只有约一半吞吐。
+- 只算矩阵乘的预填充上限：Qwen（54 GFLOP/token）fp16 约 480 tok/s，int8×int4 约 760 tok/s；Inkling（10.8 GFLOP/token，专家 M=128，gate/up 与 down 按 2:1 加权）fp16 约 1750 tok/s，int8×int4 约 2650 tok/s。

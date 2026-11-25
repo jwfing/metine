@@ -24,7 +24,7 @@
 - [x] T0.0 工程初始化：.gitignore、agents.md、TASKS.md、远端仓库。
 - [x] T0.1 硬件探测：CPU 带宽工具、GPU 属性工具，结果写入 `bench/hw.md`。
 - [x] T0.2 CMake 工程骨架与 metallib 离线编译；最小 `matmul2d` 内核分别用 fp16、int8、int4、fp4 跑通并与 CPU 结果比对。
-- [ ] T0.3 `matmul2d` 吞吐：各元素类型，Qwen 与 Inkling 的真实形状，对比 `simdgroup_matrix`。结果写入 `bench/gemm.md`，按实测修正 PRD 第 6 节预填充目标。
+- [x] T0.3 `matmul2d` 吞吐：各元素类型，Qwen 与 Inkling 的真实形状，对比 `simdgroup_matrix`。结果写入 `bench/gemm.md`，按实测修正 PRD 第 6 节预填充目标。
 - [ ] T0.4 张量接口问题验证：步长对齐、切片偏移、不规则块、`execution_simdgroups<N>`。结论写入 `bench/gemm.md`。
 - [ ] T0.5 GPU 带宽：只读内核扫线程组大小，得到峰值 GB/s。写入 `bench/hw.md`，回填 PRD 3.1。
 - [ ] T0.6 GPU 与 CPU 同时读内存的总带宽。写入 `bench/hw.md`，在 PRD 5.4 记录 CPU 是否参与起草或 top-k 的决定。
@@ -64,7 +64,7 @@
 
 ## M4 Qwen 预填充
 
-- [ ] T4.1 `matmul2d` GEMM 内核，吞吐 ≥ T0.3 峰值 80%。
+- [ ] T4.1 `matmul2d` GEMM 内核：int8 激活 × 4-bit 权重，分块尺度在 K 方向分段累加后施加；吞吐 ≥ T0.3 同形状 int8×int4 峰值 80%。
 - [ ] T4.2 全注意力预填充（分块在线 softmax）。
 - [ ] T4.3 DeltaNet 分块并行预填充。
 - [ ] T4.4 批大小扫描；pp2048、pp4096 ≥ 520 tok/s。
