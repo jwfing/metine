@@ -70,7 +70,7 @@ double test_gemv_q4(Gpu &gpu, uint32_t rows, uint32_t k, GemvKind kind, uint32_t
             double acc = 0;
             for (uint32_t i = 0; i < k; i++) {
                 uint64_t g = (uint64_t)r * groups + i / 64;
-                uint32_t q = (wq[((uint64_t)r * k + i) / 8] >> (4 * (i % 8))) & 15;
+                uint32_t q = ((wq[((uint64_t)r * k + i) / 8] ^ 0x88888888u) >> (4 * (i % 8))) & 15;
                 acc += ((double)from_bf16(s[2 * g]) * q + from_bf16(s[2 * g + 1])) * xin[i];
             }
             dots[r] = (float)acc;
@@ -220,6 +220,66 @@ double test_mtp_prep(Gpu &gpu, uint32_t h) {
     gpu.dispatch("mtp_prep", 1, 1, 1024, {e.addr, x.addr, xw.addr, en.addr, hn.addr, cat.addr}, &p, sizeof(p));
     gpu.end_and_wait();
     return max_rel_err((const float *)cat.cpu, ref);
+}
+
+double test_gemm_q4(Gpu &gpu, uint32_t M, uint32_t N, uint32_t K, bool norm, bool add, bool exact) {
+    std::mt19937 rng(29);
+    std::normal_distribution<float> nd(0.f, 1.f);
+    std::uniform_int_distribution<uint32_t> u32;
+    const uint32_t G = K / 64;
+    GpuBuf x = gpu.alloc_buffer((uint64_t)M * K * 4), nw = gpu.alloc_buffer((uint64_t)K * 4), a = gpu.alloc_buffer((uint64_t)M * K),
+           as = gpu.alloc_buffer((uint64_t)M * G * 8), w = gpu.alloc_buffer((uint64_t)N * K / 2), sb = gpu.alloc_buffer((uint64_t)N * G * 4),
+           y = gpu.alloc_buffer((uint64_t)M * N * 4);
+    float *xf = (float *)x.cpu, *yf = (float *)y.cpu, *nf = (float *)nw.cpu;
+    for (uint64_t i = 0; i < (uint64_t)M * K; i++) xf[i] = 2.0f * nd(rng);
+    for (uint32_t i = 0; i < K; i++) nf[i] = 1.0f + 0.2f * nd(rng);
+    uint32_t *wq = (uint32_t *)w.cpu;
+    uint16_t *s = (uint16_t *)sb.cpu;
+    for (uint64_t i = 0; i < (uint64_t)N * K / 8; i++) wq[i] = u32(rng);
+    for (uint64_t i = 0; i < (uint64_t)N * G; i++) {
+        s[2 * i] = to_bf16(0.02f * nd(rng));
+        s[2 * i + 1] = to_bf16(0.1f * nd(rng));
+    }
+    for (uint64_t i = 0; i < (uint64_t)M * N; i++) yf[i] = nd(rng);
+    std::vector<float> y0(yf, yf + (uint64_t)M * N);
+    struct {
+        uint32_t m, k;
+        float eps;
+        uint32_t norm;
+    } qp{M, K, 1e-6f, norm};
+    struct {
+        int32_t m, n, k, add;
+    } gp{(int32_t)M, (int32_t)N, (int32_t)K, add};
+    gpu.begin();
+    gpu.dispatch("quant_act", M, 1, 256, {x.addr, nw.addr, a.addr, as.addr}, &qp, sizeof(qp));
+    gpu.barrier();
+    gpu.dispatch("gemm_q4", (N + 63) / 64, (M + 63) / 64, 128, {a.addr, as.addr, w.addr, sb.addr, y.addr}, &gp, sizeof(gp));
+    gpu.end_and_wait();
+    std::vector<float> ref((uint64_t)M * N), xin(K);
+    const int8_t *aq = (const int8_t *)a.cpu;
+    const float *asf = (const float *)as.cpu;
+    for (uint32_t m = 0; m < M; m++) {
+        if (exact) {
+            for (uint32_t k = 0; k < K; k++) xin[k] = (float)aq[(uint64_t)m * K + k] * asf[2 * ((uint64_t)m * G + k / 64)];
+        } else {
+            std::copy(xf + (uint64_t)m * K, xf + (uint64_t)(m + 1) * K, xin.begin());
+            if (norm) rms_norm(xin.data(), nf, (int)K, 1e-6f, xin.data());
+        }
+        for (uint32_t n = 0; n < N; n++) {
+            double acc = 0;
+            for (uint32_t g = 0; g < G; g++) {
+                double sc = from_bf16(s[2 * ((uint64_t)n * G + g)]), bi = from_bf16(s[2 * ((uint64_t)n * G + g) + 1]), sq = 0, sx = 0;
+                for (uint32_t k = g * 64; k < g * 64 + 64; k++) {
+                    uint32_t q = ((wq[((uint64_t)n * K + k) / 8] ^ 0x88888888u) >> (4 * (k % 8))) & 15;
+                    sq += (double)q * xin[k];
+                    sx += xin[k];
+                }
+                acc += sc * sq + bi * (exact ? asf[2 * ((uint64_t)m * G + g) + 1] : sx);
+            }
+            ref[(uint64_t)m * N + n] = (float)acc + (add ? y0[(uint64_t)m * N + n] : 0.0f);
+        }
+    }
+    return max_rel_err(yf, ref);
 }
 
 double test_deltanet(Gpu &gpu, int steps, bool tiled, uint32_t nb = 1) {
@@ -390,6 +450,10 @@ int main(int argc, char **argv) {
         {"gemv_q4_batch6 add 5120x6144", 1e-5, [](Gpu &g) { return test_gemv_q4(g, 5120, 6144, kAdd, 6); }},
         {"gemv_q4_batch7 norm 37x5120", 1e-5, [](Gpu &g) { return test_gemv_q4(g, 37, 5120, kNorm, 7); }},
         {"gemv_q4_batch8 swiglu_norm 34816x5120", 1e-5, [](Gpu &g) { return test_gemv_q4(g, 34816, 5120, kSwigluNorm, 8); }},
+        {"gemm_q4 exact 128x256x512", 1e-5, [](Gpu &g) { return test_gemm_q4(g, 128, 256, 512, false, false, true); }},
+        {"gemm_q4 exact norm add 77x200x1024 (ragged)", 1e-5, [](Gpu &g) { return test_gemm_q4(g, 77, 200, 1024, true, true, true); }},
+        {"gemm_q4 exact 50x130x576 (9 groups, plain act)", 1e-5, [](Gpu &g) { return test_gemm_q4(g, 50, 130, 576, false, false, true); }},
+        {"gemm_q4 vs float act 96x320x5120 norm", 2e-2, [](Gpu &g) { return test_gemm_q4(g, 96, 320, 5120, true, false, false); }},
         {"swiglu 17408 (partial group)", 1e-6, [](Gpu &g) { return test_swiglu(g, 17408 + 77); }},
         {"mtp_prep 5120", 1e-5, [](Gpu &g) { return test_mtp_prep(g, 5120); }},
         {"mtp_prep 3000 (strided tail)", 1e-5, [](Gpu &g) { return test_mtp_prep(g, 3000); }},

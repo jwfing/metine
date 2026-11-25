@@ -11,7 +11,7 @@ kernel void embed_q4(device const uint *w [[buffer(0)]], device const bfloat2 *s
                      constant EmbedParams &p [[buffer(4)]], uint i [[thread_position_in_grid]]) {
     if (i >= p.k / 8) return;
     uint token = tokens[p.slot];
-    uint v = w[(ulong)token * (p.k / 8) + i];
+    uint v = w[(ulong)token * (p.k / 8) + i] ^ 0x88888888u;
     float2 s = float2(sb[(ulong)token * (p.k / 64) + i / 8]);
     for (uint j = 0; j < 8; j++) x[i * 8 + j] = s.x * float((v >> (4 * j)) & 15) + s.y;
 }

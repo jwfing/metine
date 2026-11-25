@@ -50,9 +50,12 @@ QwenGpu::QwenGpu(const std::string &dir, uint32_t max_ctx_)
     : cfg(load_qwen_config(dir)), wf(load_weights(dir)), gpu(M5E_METALLIB), max_ctx(max_ctx_) {
     const QwenConfig &c = cfg;
     if (wf.format != "m5w") M5E_FAIL("qwen gpu: %s is not an m5w directory (run m5e convert)", dir.c_str());
-    std::string v_heads;
-    for (const auto &kv : wf.st_meta)
+    std::string v_heads, q4;
+    for (const auto &kv : wf.st_meta) {
         if (kv.first == "v_heads") v_heads = kv.second;
+        if (kv.first == "q4") q4 = kv.second;
+    }
+    if (q4 != "xor8") M5E_FAIL("qwen gpu: %s stores 4-bit weights in an old layout (reconvert with m5e convert)", dir.c_str());
     if (v_heads != "grouped" && v_heads != "tiled") M5E_FAIL("qwen gpu: %s has no v_heads layout (reconvert with m5e convert)", dir.c_str());
     tiled = v_heads == "tiled";
     if (c.lin_k_dim != 128 || c.lin_v_dim != 128 || c.head_dim != 256 || c.heads != 6 * c.kv_heads ||

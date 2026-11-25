@@ -54,5 +54,43 @@ int main(int argc, char **argv) {
                    ok ? "OK  " : "FAIL", mode ? "verify       " : "forward_batch", nb, worst, scale, arg_ok ? "equal" : "DIFFERS");
         }
     }
+    {
+        const QwenGpu::QMat &w = m.layers[0].proj_in[0];
+        const uint32_t M = 40, K = w.k, N = w.rows, G = K / 64;
+        GpuBuf xs = m.gpu.alloc_buffer((uint64_t)M * K * 4), a = m.gpu.alloc_buffer((uint64_t)M * K), as = m.gpu.alloc_buffer((uint64_t)M * G * 8),
+               yg = m.gpu.alloc_buffer((uint64_t)M * N * 4), yr = m.gpu.alloc_buffer((uint64_t)M * N * 4);
+        for (uint64_t i = 0; i < (uint64_t)M * K; i++) ((float *)xs.cpu)[i] = (float)((i * 2654435761u) % 2001) / 1000.0f - 1.0f;
+        struct {
+            uint32_t m, k;
+            float eps;
+            uint32_t norm;
+        } qp{M, K, m.cfg.eps, 1};
+        struct {
+            int32_t m, n, k, add;
+        } gp{(int32_t)M, (int32_t)N, (int32_t)K, 0};
+        struct {
+            uint32_t rows, k;
+            float eps;
+        } vp{N, K, m.cfg.eps};
+        m.gpu.begin();
+        m.gpu.dispatch("quant_act", M, 1, 256, {xs.addr, m.gpu.addr(*m.layers[0].in_norm), a.addr, as.addr}, &qp, sizeof(qp));
+        m.gpu.barrier();
+        m.gpu.dispatch("gemm_q4", (N + 63) / 64, (M + 63) / 64, 128, {a.addr, as.addr, m.gpu.addr(*w.w), m.gpu.addr(*w.sb), yg.addr}, &gp, sizeof(gp));
+        for (uint32_t r = 0; r < M; r++)
+            m.gpu.dispatch("gemv_q4_norm", (N + 7) / 8, 1, 64,
+                           {m.gpu.addr(*w.w), m.gpu.addr(*w.sb), xs.addr + (uint64_t)r * K * 4, yr.addr + (uint64_t)r * N * 4,
+                            m.gpu.addr(*m.layers[0].in_norm)},
+                           &vp, sizeof(vp));
+        m.gpu.end_and_wait();
+        double err = 0, scale = 0;
+        for (uint64_t i = 0; i < (uint64_t)M * N; i++) {
+            err = std::max(err, (double)std::fabs(((float *)yg.cpu)[i] - ((float *)yr.cpu)[i]));
+            scale = std::max(scale, (double)std::fabs(((float *)yr.cpu)[i]));
+        }
+        bool ok = std::isfinite(err) && err <= 2e-2 * scale;
+        fails += !ok;
+        printf("%s gemm_q4 (int8 activations) vs gemv_q4_norm on layer 0 input projection %ux%u, %u rows: max_abs_diff=%.3g (range %.3g)\n",
+               ok ? "OK  " : "FAIL", N, K, M, err, scale);
+    }
     return fails ? 1 : 0;
 }

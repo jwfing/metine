@@ -108,6 +108,9 @@ names = set(raws) | set(conv) | set(negexp) | {k + s for k in fused for s in (".
 if set(dst) != names:
     print("FAIL tensor names differ:", sorted(set(dst) ^ names)[:5])
     bad += 1
+if meta.get("q4") != "xor8":
+    print("FAIL q4 metadata", meta.get("q4"))
+    bad += 1
 if meta.get("v_heads") != want_layout:
     print("FAIL v_heads metadata", meta.get("v_heads"))
     bad += 1
@@ -126,7 +129,7 @@ for d, s in negexp.items():
         print("FAIL ssm_a", d)
         bad += 1
 for d, parts in fused.items():
-    w = np.concatenate([np.asarray(src[p + ".weight"][2]) for p in parts])
+    w = np.concatenate([np.asarray(src[p + ".weight"][2]) for p in parts]) ^ np.uint8(0x88)
     sc = np.concatenate([np.asarray(src[p + ".scales"][2]).view(np.uint16).reshape(src[p + ".scales"][1]) for p in parts])
     bi = np.concatenate([np.asarray(src[p + ".biases"][2]).view(np.uint16).reshape(src[p + ".biases"][1]) for p in parts])
     sb = np.stack([sc, bi], axis=-1).reshape(sc.shape[0], -1)

@@ -29,7 +29,7 @@ inline float gemv_q4_acc(device const uint4 *w, device const bfloat2 *sb, device
             float2 s = float2(sb[(ulong)rows[r] * groups + c / 2]);
             float dot = 0;
             for (uint j = 0; j < 4; j++) {
-                uint v = q[j];
+                uint v = q[j] ^ 0x88888888u;
                 float4 a = xv[2 * j], b = xv[2 * j + 1];
                 dot += a.x * float(v & 15) + a.y * float((v >> 4) & 15) + a.z * float((v >> 8) & 15) +
                        a.w * float((v >> 12) & 15) + b.x * float((v >> 16) & 15) + b.y * float((v >> 20) & 15) +

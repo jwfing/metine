@@ -39,7 +39,7 @@ inline void gemv_q4_batch(device const uint *w, device const bfloat2 *sb, device
             }
         }
         for (uint r = 0; r < R; r++) {
-            uint v = w[(ulong)rows[r] * words + c];
+            uint v = w[(ulong)rows[r] * words + c] ^ 0x88888888u;
             float2 s = float2(sb[(ulong)rows[r] * groups + c / 8]);
             float4 w0 = s.x * float4(v & 15, (v >> 4) & 15, (v >> 8) & 15, (v >> 12) & 15) + s.y;
             float4 w1 = s.x * float4((v >> 16) & 15, (v >> 20) & 15, (v >> 24) & 15, v >> 28) + s.y;

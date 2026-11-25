@@ -22,6 +22,7 @@ struct OutTensor {
     std::vector<std::pair<const uint8_t *, uint64_t>> pieces;
     uint64_t bytes = 0;
     std::shared_ptr<std::vector<uint8_t>> owned;
+    bool xor8 = false;
 };
 
 struct Writer {
@@ -55,7 +56,7 @@ struct Writer {
     }
 
     void quant(const std::string &dst, const std::vector<std::string> &srcs) {
-        OutTensor w{dst + ".weight", "U32", {0, 0}, {}, 0, nullptr}, sb{dst + ".sb", "BF16", {0, 0}, {}, 0, nullptr};
+        OutTensor w{dst + ".weight", "U32", {0, 0}, {}, 0, nullptr, true}, sb{dst + ".sb", "BF16", {0, 0}, {}, 0, nullptr};
         sb.owned = std::make_shared<std::vector<uint8_t>>();
         for (const std::string &s : srcs) {
             const Tensor &tw = get(s + ".weight"), &ts = get(s + ".scales"), &tb = get(s + ".biases");
@@ -82,7 +83,7 @@ struct Writer {
     }
 
     void write(const std::string &dst, const std::string &v_heads) const {
-        std::string header = "{\"__metadata__\":{\"format\":\"m5w\",\"model\":\"qwen3_5\",\"v_heads\":\"" + v_heads + "\"}";
+        std::string header = "{\"__metadata__\":{\"format\":\"m5w\",\"model\":\"qwen3_5\",\"q4\":\"xor8\",\"v_heads\":\"" + v_heads + "\"}";
         uint64_t off = 0;
         for (const OutTensor &o : out) {
             header += ",\"" + o.name + "\":{\"dtype\":\"" + o.dtype + "\",\"shape\":[";
@@ -99,8 +100,19 @@ struct Writer {
         uint64_t n = header.size();
         bool ok = fwrite(&n, 8, 1, f) == 1 && fwrite(header.data(), 1, n, f) == n;
         static const uint8_t zeros[256] = {};
+        std::vector<uint8_t> chunk(1 << 20);
         for (const OutTensor &o : out) {
-            for (const auto &pc : o.pieces) ok = ok && fwrite(pc.first, 1, pc.second, f) == pc.second;
+            for (const auto &pc : o.pieces) {
+                if (!o.xor8) {
+                    ok = ok && fwrite(pc.first, 1, pc.second, f) == pc.second;
+                    continue;
+                }
+                for (uint64_t off = 0; off < pc.second; off += chunk.size()) {
+                    uint64_t n = std::min<uint64_t>(chunk.size(), pc.second - off);
+                    for (uint64_t i = 0; i < n; i++) chunk[i] = pc.first[off + i] ^ 0x88;
+                    ok = ok && fwrite(chunk.data(), 1, n, f) == n;
+                }
+            }
             uint64_t pad = (256 - o.bytes % 256) % 256;
             ok = ok && fwrite(zeros, 1, pad, f) == pad;
         }
