@@ -145,7 +145,7 @@ size_t complete_utf8(const std::string &s) {
 int cmd_run(int argc, char **argv) {
     Args a = parse(argc, argv, {"--raw", "--no-think"},
                    {"-m", "-p", "-n", "--effort", "--temp", "--top-k", "--top-p", "--min-p", "--presence", "--repeat",
-                    "--seed", "--ctx", "--spec"});
+                    "--seed", "--ctx", "--spec", "--prefill-chunk"});
     std::string dir = a.get("-m", "");
     if (dir.empty() || !a.kv.count("-p")) M5E_FAIL("run needs -m <model_dir> and -p <prompt>");
     check_qwen(dir);
@@ -184,7 +184,11 @@ int cmd_run(int argc, char **argv) {
     double t0 = now();
     std::vector<float> logits(model.cfg.vocab);
     std::vector<Candidate> top;
-    for (size_t i = 0; i + 1 < prompt.size(); i++) model.forward(prompt[i], nullptr, spec_k ? prompt[i + 1] : -1);
+    model.prefill_chunk = (uint32_t)integer(a, "--prefill-chunk", "512", 0, 1024);
+    if (model.prefill_chunk)
+        model.prefill(prompt.data(), (uint32_t)prompt.size() - 1, spec_k ? prompt.data() + 1 : nullptr);
+    else
+        for (size_t i = 0; i + 1 < prompt.size(); i++) model.forward(prompt[i], nullptr, spec_k ? prompt[i + 1] : -1);
     auto step = [&](int32_t t) {
         if (gpu_top) {
             top = model.forward_top(t, (uint32_t)sp.top_k, sp.presence_penalty, sp.repetition_penalty);
@@ -261,7 +265,7 @@ int cmd_run(int argc, char **argv) {
 }
 
 int cmd_bench(int argc, char **argv) {
-    Args a = parse(argc, argv, {}, {"-m", "-p", "-n"});
+    Args a = parse(argc, argv, {}, {"-m", "-p", "-n", "--prefill-chunk"});
     std::string dir = a.get("-m", "");
     if (dir.empty()) M5E_FAIL("bench needs -m <model_dir>");
     check_qwen(dir);
@@ -271,7 +275,12 @@ int cmd_bench(int argc, char **argv) {
     for (const Tensor &t : model.wf.tensors)
         if (t.name.rfind("embed.", 0) != 0) bytes += t.bytes;
     double t0 = now();
-    for (int i = 0; i + 1 < np; i++) model.forward(1000 + i % 1000);
+    model.prefill_chunk = (uint32_t)integer(a, "--prefill-chunk", "512", 0, 1024);
+    std::vector<int32_t> ptoks;
+    for (int i = 0; i + 1 < np; i++) ptoks.push_back(1000 + i % 1000);
+    if (model.prefill_chunk) model.prefill(ptoks.data(), (uint32_t)ptoks.size(), nullptr);
+    else
+        for (int32_t t : ptoks) model.forward(t);
     double t1 = now(), g1 = model.gpu.gpu_seconds;
     int32_t last = 1000 + (np - 1) % 1000;
     for (int done = 0; done < ng;) {
@@ -294,8 +303,8 @@ void usage() {
     fprintf(stderr, "usage:\n"
                     "  m5e info <model.gguf | model.safetensors | model_dir>\n"
                     "  m5e run -m <m5w_dir> -p <prompt> [--raw] [--no-think] [--effort xhigh|medium|low] [-n N] [--ctx N]\n"
-                    "          [--temp T] [--top-k K] [--top-p P] [--min-p P] [--presence X] [--repeat X] [--seed S] [--spec K]\n"
-                    "  m5e bench -m <m5w_dir> [-p N] [-n N]\n"
+                    "          [--temp T] [--top-k K] [--top-p P] [--min-p P] [--presence X] [--repeat X] [--seed S] [--spec K] [--prefill-chunk N]\n"
+                    "  m5e bench -m <m5w_dir> [-p N] [-n N] [--prefill-chunk N]\n"
                     "  m5e convert <mlx_model_dir> <out_dir> [mlx_mtp_dir]\n"
                     "  m5e convert <model.gguf> <out_dir> <hf_config_dir>\n");
     exit(1);

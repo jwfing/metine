@@ -245,8 +245,8 @@ double test_gemm_q4(Gpu &gpu, uint32_t M, uint32_t N, uint32_t K, bool norm, boo
     struct {
         uint32_t m, k;
         float eps;
-        uint32_t norm;
-    } qp{M, K, 1e-6f, norm};
+        uint32_t norm, stride, swiglu;
+    } qp{M, K, 1e-6f, norm, K, 0};
     struct {
         int32_t m, n, k, add;
     } gp{(int32_t)M, (int32_t)N, (int32_t)K, add};

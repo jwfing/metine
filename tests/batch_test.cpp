@@ -54,6 +54,22 @@ int main(int argc, char **argv) {
                    ok ? "OK  " : "FAIL", mode ? "verify       " : "forward_batch", nb, worst, scale, arg_ok ? "equal" : "DIFFERS");
         }
     }
+    for (uint32_t chunk : {16u, 512u}) {
+        m.reset();
+        m.prefill_chunk = chunk;
+        m.prefill(seq.data(), 39, nullptr);
+        const float *l = m.forward(seq[39]);
+        double err = 0, scale = 0;
+        for (size_t j = 0; j < V; j++) {
+            err = std::max(err, (double)std::fabs(l[j] - ref[39][j]));
+            scale = std::max(scale, (double)std::fabs(ref[39][j]));
+        }
+        bool ok = argmax(l, V) == argmax(ref[39].data(), V) && err <= 0.05 * scale;
+        fails += !ok;
+        printf("%s prefill (int8 GEMM path, chunk %u) of 39 tokens then 1 step vs token-by-token: max_abs_diff=%.3g (range %.3g), argmax %s\n",
+               ok ? "OK  " : "FAIL", chunk, err, scale, argmax(l, V) == argmax(ref[39].data(), V) ? "equal" : "DIFFERS");
+    }
+    m.prefill_chunk = 512;
     {
         const QwenGpu::QMat &w = m.layers[0].proj_in[0];
         const uint32_t M = 40, K = w.k, N = w.rows, G = K / 64;
@@ -63,8 +79,8 @@ int main(int argc, char **argv) {
         struct {
             uint32_t m, k;
             float eps;
-            uint32_t norm;
-        } qp{M, K, m.cfg.eps, 1};
+            uint32_t norm, stride, swiglu;
+        } qp{M, K, m.cfg.eps, 1, K, 0};
         struct {
             int32_t m, n, k, add;
         } gp{(int32_t)M, (int32_t)N, (int32_t)K, 0};

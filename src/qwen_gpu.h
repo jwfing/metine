@@ -37,6 +37,8 @@ struct QwenGpu {
     QMat mtp_fc;
     const Tensor *mtp_enorm = nullptr, *mtp_hnorm = nullptr, *mtp_norm = nullptr;
     GpuBuf e, cat, mtp_x, mtp_logits, scratch_seen;
+    GpuBuf pf_x, pf_a, pf_as, pf_proj, pf_y, pf_q, pf_ffn;
+    uint32_t prefill_chunk = 512;
 
     QwenGpu(const std::string &m5w_dir, uint32_t max_ctx);
     const float *forward(int32_t token, std::vector<float> *layer_out = nullptr, int32_t next = -1);
@@ -52,6 +54,7 @@ struct QwenGpu {
     const SpecResult &spec_commit(const std::vector<int32_t> &emitted, uint32_t k);
     void mark_seen(int32_t token);
     void reset();
+    void prefill(const int32_t *toks, uint32_t n, const int32_t *next);
 
 private:
     std::vector<Candidate> top_out;
@@ -60,6 +63,8 @@ private:
     void encode_embed(uint32_t slot, uint64_t out);
     void encode_layer(Layer &L, uint64_t xa, uint32_t p, uint32_t nb);
     void encode_batch(const int32_t *toks, uint32_t nb);
+    void encode_prefill_layer(Layer &L, uint64_t xa, uint32_t p, uint32_t rows);
+    void gemm(const QMat &m, uint64_t in, uint32_t in_stride, const Tensor *norm, bool swiglu, uint64_t out, bool add, uint32_t rows);
     void gemv_batch(const char *mode, const QMat &m, uint64_t in, uint64_t out, const Tensor *norm, uint32_t nb);
     void encode_step(uint32_t slot, std::vector<float> *layer_out);
     void encode_mtp(uint32_t slot, uint32_t p, uint32_t nb, uint64_t src, const Tensor *src_norm, bool draft);

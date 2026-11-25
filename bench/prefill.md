@@ -81,3 +81,34 @@ Gated DeltaNet 的分块形式（块长 C、UT 变换）：每块每头 5 个 C 
 
 - 按 T0.3 的 `simdgroup_matrix`（fp16 输入）5.9 TFLOP/s 估算约 0.076 ms/token，比现有 0.20 ms/token 少约 0.12 ms（DeltaNet 时间的约 60%，预填充每 token 时间的约 4%）；块内乘积（KKᵀ、QKᵀ、注意力 × V′、T·(βK)、T·(βV)）不碰跨块状态，可走 `matmul2d` fp16 进一步加速。跨块状态按常见实现保留 fp32，只把 W·S、Q·S 的操作数取半精度；该做法的误差本条未测。fp32 `simdgroup_matrix` 的吞吐本项目未测。
 - 本条未实现分块形式，预填充暂用核内顺序递归；预填充前向（T4.4）按段调用 `deltanet_fused`（nb = 段长）。
+
+## 预填充前向与批大小扫描（T4.4）
+
+`QwenGpu::prefill(toks, n, next)`：提示按段（`--prefill-chunk`，默认 512，上限 1024）一次前向。每段每层：
+
+- `quant_act`（RMSNorm × 权重后按 64 一组量化成 int8）→ `gemm_q4` 输入投影；
+- DeltaNet 层：`deltanet_fused`（nb = 段长，核内顺序递归，T4.3）→ 量化 → `gemm_q4` 输出投影加到残差；
+- 注意力层：`attn_prep`（整段写 KV）→ `attn_prefill` → 量化 → 输出投影加到残差；
+- FFN：`gemm_q4` gate_up → `quant_act` 的 SwiGLU 模式（读 gate、up 两半）→ `gemm_q4` down 加到残差。
+- 带 MTP 时同一段里接着追平 MTP：嵌入 next[i]、`mtp_prep`（按行）、fc 与 MTP 层走同样的 GEMM 路径。
+- 只支持 MLX 4-bit 融合矩阵；其他模型（IQ3_S）退回逐 token 前向。`--prefill-chunk 0` 也走逐 token 前向。
+
+## 正确性
+
+- `batch_test`：40 个 token，前 39 个用 prefill（段长 16 与 512）、第 40 个逐 token，与全程逐 token 的 logits 相比最大绝对差 0.113（范围 12.2），argmax 一致。
+- `tests/check_spec_run.py 64`：推测与非推测输出逐字节相同（两边都走 prefill，MTP 由 prefill 追平）。
+- `m5e run --spec 2`，C++ LRU 提示：`--prefill-chunk 0` 与 512 都是 94 次验证、28.4/28.6 tok/s。
+- int8 激活改变数值：贪心 256 个 token，`--prefill-chunk 512` 与 0（逐 token fp32 提示）相比，代码提示完全相同，冰箱提示从第 167 字节起不同，中文提示从第 741 字节起不同（A17）。
+
+## 批大小扫描
+
+`m5e bench -m models/qwen3.8-27b-m5w -p 2049|4097 -n 1 --prefill-chunk N`：
+
+| 段长 | pp2048 tok/s | pp4096 tok/s |
+|---|---|---|
+| 128 | 328.65 | – |
+| 256 | 344.47 | – |
+| 512 | 354.46 | 318.10 |
+| 1024 | 357.42 | 318.41 |
+
+结论：pp2048 357 tok/s、pp4096 318 tok/s，未达到 520；高于 llama.cpp（307），低于 MLX（411）。每 token 约 2.8 ms，其中 GEMM 约 2.27 ms（T4.1 约 24 TOPS，峰值的 57%），所以目标取决于 GEMM 吞吐。

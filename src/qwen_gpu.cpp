@@ -13,6 +13,17 @@ const uint32_t kTopGroups = 128;
 const uint32_t kTopMax = 32;
 const uint32_t kMaxSteps = 256;
 const uint32_t kMaxBatch = 8;
+const uint32_t kPrefillMax = 1024;
+
+struct QuantParams {
+    uint32_t m, k;
+    float eps;
+    uint32_t norm, stride, swiglu;
+};
+
+struct GemmParams {
+    int32_t m, n, k, add;
+};
 
 struct GemvParams {
     uint32_t rows, k;
@@ -166,14 +177,22 @@ QwenGpu::QwenGpu(const std::string &dir, uint32_t max_ctx_)
     part = gpu.alloc_buffer(B * c.heads * (max_ctx / kChunk) * (c.head_dim + 2) * 4);
     att = gpu.alloc_buffer(B * c.heads * c.head_dim * 4);
     logits = gpu.alloc_buffer(B * c.vocab * 4);
-    tokens = gpu.alloc_buffer((kMaxSteps + 1) * 4);
+    tokens = gpu.alloc_buffer((2 * kPrefillMax + 1) * 4);
+    const uint64_t S = kPrefillMax, kmax = std::max<uint64_t>(2 * H, (uint64_t)c.ffn);
+    pf_x = gpu.alloc_buffer(S * H * 4);
+    pf_a = gpu.alloc_buffer(S * kmax);
+    pf_as = gpu.alloc_buffer(S * (kmax / 64) * 8);
+    pf_proj = gpu.alloc_buffer(S * max_proj * 4);
+    pf_y = gpu.alloc_buffer(S * std::max<uint64_t>((uint64_t)c.lin_v_heads * c.lin_v_dim, (uint64_t)c.heads * c.head_dim) * 4);
+    pf_q = gpu.alloc_buffer(S * c.heads * c.head_dim * 4);
+    pf_ffn = gpu.alloc_buffer(S * 2 * c.ffn * 4);
     seen = gpu.alloc_buffer((uint64_t)c.vocab);
     memset(seen.cpu, 0, seen.bytes);
     scratch_seen = gpu.alloc_buffer((uint64_t)c.vocab);
     top = gpu.alloc_buffer(B * kTopGroups * kTopMax * 8);
     if (has_mtp) {
-        e = gpu.alloc_buffer(B * H * 4);
-        cat = gpu.alloc_buffer(B * 2 * H * 4);
+        e = gpu.alloc_buffer(std::max<uint64_t>(B, S) * H * 4);
+        cat = gpu.alloc_buffer(std::max<uint64_t>(B, S) * 2 * H * 4);
         mtp_x = gpu.alloc_buffer(B * H * 4);
         mtp_logits = gpu.alloc_buffer((uint64_t)c.vocab * 4);
         mtp.kcache = gpu.alloc_buffer((uint64_t)c.kv_heads * max_ctx * c.head_dim * 2);
@@ -517,4 +536,90 @@ const QwenGpu::SpecResult &QwenGpu::spec_commit(const std::vector<int32_t> &emit
     spec.emitted = emitted;
     spec.drafts.assign(t + a + 1, t + a + 1 + k);
     return spec;
+}
+
+void QwenGpu::gemm(const QMat &m, uint64_t in, uint32_t in_stride, const Tensor *norm, bool swiglu, uint64_t out, bool add,
+                   uint32_t rows) {
+    if (!m.sb) M5E_FAIL("qwen gpu: prefill gemm needs MLX 4-bit weights (%s is %s)", m.w->name.c_str(), m.type.c_str());
+    const uint32_t k = m.k;
+    QuantParams qp{rows, k, cfg.eps, norm != nullptr, in_stride, swiglu};
+    gpu.dispatch("quant_act", rows, 1, 256, {in, norm ? gpu.addr(*norm) : in, pf_a.addr, pf_as.addr}, &qp, sizeof(qp));
+    gpu.barrier();
+    GemmParams gp{(int32_t)rows, (int32_t)m.rows, (int32_t)k, add};
+    gpu.dispatch("gemm_q4", (m.rows + 63) / 64, (rows + 63) / 64, 128, {pf_a.addr, pf_as.addr, gpu.addr(*m.w), gpu.addr(*m.sb), out}, &gp,
+                 sizeof(gp));
+    gpu.barrier();
+}
+
+void QwenGpu::encode_prefill_layer(Layer &L, uint64_t xa, uint32_t p, uint32_t rows) {
+    const QwenConfig &c = cfg;
+    const uint32_t H = (uint32_t)c.hidden, stride = L.proj_in[0].rows;
+    gemm(L.proj_in[0], xa, H, L.in_norm, false, pf_proj.addr, false, rows);
+    if (L.linear) {
+        const uint32_t lin_c = (uint32_t)(2 * c.lin_k_heads * c.lin_k_dim + c.lin_v_heads * c.lin_v_dim);
+        DeltaNetParams dp{lin_c, (uint32_t)c.lin_k_heads, (uint32_t)c.lin_v_heads, lin_c,
+                          lin_c + (uint32_t)(c.lin_v_heads * c.lin_v_dim),
+                          lin_c + (uint32_t)(c.lin_v_heads * c.lin_v_dim + c.lin_v_heads), tiled, c.eps, rows, stride, 1};
+        L.cur ^= 1;
+        const uint32_t in = 1 - L.cur, out = L.cur;
+        gpu.dispatch("deltanet_fused", c.lin_v_heads, 1, 4 * c.lin_v_dim,
+                     {pf_proj.addr, gpu.addr(*L.conv), L.conv_state[in].addr, L.conv_state[out].addr, gpu.addr(*L.ssm_a),
+                      gpu.addr(*L.dt_bias), gpu.addr(*L.gnorm), L.ssm[in].addr, pf_y.addr, L.ssm[out].addr},
+                     &dp, sizeof(dp));
+        gpu.barrier();
+        gemm(L.proj_out, pf_y.addr, (uint32_t)(c.lin_v_heads * c.lin_v_dim), nullptr, false, xa, true, rows);
+    } else {
+        AttnParams ap{(uint32_t)c.heads, (uint32_t)c.kv_heads, (uint32_t)c.rope_dims, p, max_ctx, max_ctx / kChunk, c.eps,
+                      c.rope_theta, 1.0f / std::sqrt((float)c.head_dim), stride, rows};
+        gpu.dispatch("attn_prep", c.heads + c.kv_heads, rows, c.head_dim,
+                     {pf_proj.addr, gpu.addr(*L.q_norm), gpu.addr(*L.k_norm), pf_q.addr, L.kcache.addr, L.vcache.addr}, &ap, sizeof(ap));
+        gpu.barrier();
+        gpu.dispatch("attn_prefill", c.heads, (rows + 15) / 16, 128, {pf_q.addr, L.kcache.addr, L.vcache.addr, pf_proj.addr, pf_y.addr}, &ap,
+                     sizeof(ap));
+        gpu.barrier();
+        gemm(L.proj_out, pf_y.addr, (uint32_t)(c.heads * c.head_dim), nullptr, false, xa, true, rows);
+    }
+    gemm(L.ffn_in[0], xa, H, L.post_norm, false, pf_ffn.addr, false, rows);
+    gemm(L.down, pf_ffn.addr, 2 * (uint32_t)c.ffn, nullptr, true, xa, true, rows);
+}
+
+void QwenGpu::prefill(const int32_t *toks, uint32_t n, const int32_t *next) {
+    if (next && !has_mtp) M5E_FAIL("qwen gpu: next tokens given but the model has no mtp weights");
+    if (pos + n > max_ctx) M5E_FAIL("qwen gpu: context full (%u tokens)", max_ctx);
+    if (prefill_chunk == 0 || prefill_chunk > kPrefillMax) M5E_FAIL("qwen gpu: prefill chunk %u outside 1..%u", prefill_chunk, kPrefillMax);
+    if (!embed.sb || layers[0].proj_in.size() != 1 || layers[0].ffn_in.size() != 1) {
+        for (uint32_t i = 0; i < n; i++) forward(toks[i], nullptr, next ? next[i] : -1);
+        return;
+    }
+    const uint64_t H = (uint64_t)cfg.hidden;
+    for (uint32_t s0 = 0; s0 < n; s0 += prefill_chunk) {
+        const uint32_t rows = std::min(prefill_chunk, n - s0), P = pos;
+        uint32_t *t = (uint32_t *)tokens.cpu;
+        for (uint32_t i = 0; i < rows; i++) {
+            if (toks[s0 + i] < 0 || toks[s0 + i] >= cfg.vocab) M5E_FAIL("qwen gpu: token %d out of range", toks[s0 + i]);
+            if (next && (next[s0 + i] < 0 || next[s0 + i] >= cfg.vocab)) M5E_FAIL("qwen gpu: token %d out of range", next[s0 + i]);
+            t[i] = (uint32_t)toks[s0 + i];
+            t[kPrefillMax + i] = next ? (uint32_t)next[s0 + i] : 0;
+        }
+        EmbedParams ep{(uint32_t)H, 0};
+        gpu.begin();
+        gpu.dispatch("embed_q4", ((uint32_t)H / 8 + 255) / 256, rows, 256, {gpu.addr(*embed.w), gpu.addr(*embed.sb), pf_x.addr, tokens.addr},
+                     &ep, sizeof(ep));
+        gpu.barrier();
+        for (Layer &L : layers) encode_prefill_layer(L, pf_x.addr, P, rows);
+        if (next) {
+            EmbedParams en{(uint32_t)H, kPrefillMax};
+            gpu.dispatch("embed_q4", ((uint32_t)H / 8 + 255) / 256, rows, 256, {gpu.addr(*embed.w), gpu.addr(*embed.sb), e.addr, tokens.addr},
+                         &en, sizeof(en));
+            gpu.barrier();
+            MtpPrepParams mp{(uint32_t)H, cfg.eps};
+            gpu.dispatch("mtp_prep", rows, 1, 1024,
+                         {e.addr, pf_x.addr, gpu.addr(*final_norm), gpu.addr(*mtp_enorm), gpu.addr(*mtp_hnorm), cat.addr}, &mp, sizeof(mp));
+            gpu.barrier();
+            gemm(mtp_fc, cat.addr, 2 * (uint32_t)H, nullptr, false, pf_x.addr, false, rows);
+            encode_prefill_layer(mtp, pf_x.addr, P, rows);
+        }
+        gpu.end_and_wait();
+        pos = P + rows;
+    }
 }

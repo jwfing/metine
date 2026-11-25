@@ -20,7 +20,10 @@ kernel void mtp_prep(device const float *e [[buffer(0)]], device const float *x 
                      device const float *xw [[buffer(2)]], device const float *enorm [[buffer(3)]],
                      device const float *hnorm [[buffer(4)]], device float *cat [[buffer(5)]],
                      constant MtpPrepParams &p [[buffer(6)]], uint t [[thread_index_in_threadgroup]],
-                     uint n [[threads_per_threadgroup]]) {
+                     uint n [[threads_per_threadgroup]], uint row [[threadgroup_position_in_grid]]) {
+    e += (ulong)row * p.h;
+    x += (ulong)row * p.h;
+    cat += (ulong)row * 2 * p.h;
     threadgroup float scratch[32];
     float se = 0, sx = 0;
     for (uint i = t; i < p.h; i += n) {

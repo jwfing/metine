@@ -12,7 +12,7 @@ struct GemmParams {
 struct QuantParams {
     uint m, k;
     float eps;
-    uint norm;
+    uint norm, stride, swiglu;
 };
 
 template <int TM, int TN, int SG>
@@ -89,7 +89,7 @@ kernel void quant_act(device const float *x [[buffer(0)]], device const float *n
                       uint nt [[threads_per_threadgroup]], uint lane [[thread_index_in_simdgroup]],
                       uint sg [[simdgroup_index_in_threadgroup]]) {
     threadgroup float red[32];
-    device const float *xr = x + (ulong)row * p.k;
+    device const float *xr = x + (ulong)row * p.stride;
     float scale = 1.0f;
     if (p.norm) {
         float ss = 0;
@@ -105,6 +105,10 @@ kernel void quant_act(device const float *x [[buffer(0)]], device const float *n
     for (uint g = sg; g < groups; g += nt / 32) {
         uint i0 = g * 64 + lane * 2;
         float v0 = xr[i0] * scale, v1 = xr[i0 + 1] * scale;
+        if (p.swiglu) {
+            v0 = v0 / (1.0f + exp(-v0)) * xr[p.k + i0];
+            v1 = v1 / (1.0f + exp(-v1)) * xr[p.k + i0 + 1];
+        }
         if (p.norm) {
             v0 *= nw[i0];
             v1 *= nw[i0 + 1];

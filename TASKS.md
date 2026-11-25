@@ -26,6 +26,7 @@
 - A14 MTP 草稿长度：默认 k = 2。T3.1 按“每多验证一个 token 约 3 ms”的估计取 4；T3.2 实测标量批量 GEMV 下 nb = 3 每多一个 token 11.5 ms、nb ≥ 4 约为 17–26 ms，按实测重算后 k = 2 最快（见 bench/mtp.md）。T4.1 的矩阵单元 GEMM 落地后复核。MTP 的 RoPE 位置取 q（输入 token x_{q+1} 配主模型 h_q，与 vLLM 一致）。
 - A15 DFlash：T3.5 在 llama.cpp（同一 Q4_K_M 主模型、同一提示）上扫描草稿长度，DFlash2 长块（8 个草稿）49.9 tok/s，MTP 最好（6 个）42.6 tok/s。按 m5e 现有批量验证成本（nb = 8 为 236 ms）估算，DFlash2 约 24 tok/s，低于 MTP k = 2 的约 32 tok/s，所以本条保留 MTP；T4.6 在矩阵单元验证落地后重新评估 DFlash。
 - A16 DeltaNet 预填充：T4.3 未实现分块并行形式，预填充暂用核内顺序递归（实测 0.20 ms/token，48 层）。
+- A17 预填充精度：预填充走 int8 激活 GEMM（T4.4），logits 与逐 token fp32 路径相差约 1%，贪心输出在部分提示上于 256 个 token 内分叉。`m5e run` 默认 `--prefill-chunk 512` 取速度；“贪心输出与参考一致（前 256 个 token）”的验收用 `--prefill-chunk 0`（逐 token 提示）核对。
 
 ## M0 硬件探测与基线
 
@@ -79,7 +80,8 @@
 - [x] T4.2 全注意力预填充（分块在线 softmax）。
 - [!] T4.3 DeltaNet 分块并行预填充。
   - 未解决：未实现分块并行形式（UT 变换）。核内顺序递归 0.20 ms/token；按 fp16 simdgroup 矩阵 5.9 TFLOP/s 估算分块形式约 0.076 ms/token，可省约 0.12 ms/token（预填充时间约 4%）；跨块状态半精度操作数的误差与 fp32 simdgroup 矩阵吞吐未测（见 bench/prefill.md）。
-- [ ] T4.4 批大小扫描；pp2048、pp4096 ≥ 520 tok/s。
+- [!] T4.4 批大小扫描；pp2048、pp4096 ≥ 520 tok/s。
+  - 未解决：pp2048 357 tok/s、pp4096 318 tok/s（段长 1024/512），低于 520；每 token 约 2.8 ms，其中 int8 GEMM 约 2.27 ms（T4.1 只到峰值 57%）。见 bench/prefill.md。
 - [ ] T4.5 Qwen 提示缓存与状态快照，命中时首 token ≤ 200 ms。
 - [ ] T4.6 矩阵单元批量验证落地后复核推测解码：MTP 草稿长度（A14）与 DFlash 长块（A15），保留更快者。
 
