@@ -36,7 +36,7 @@ ref_turn, _, _ = run(TURN, False)
 cases = [("miss, saves state", BASE, ref_base, False, 0), ("exact hit", BASE, ref_base, True, 200),
          ("prefix hit, 4 remaining tokens (fused start, cache file kept)", LONGER, ref_long, True, 200),
          ("same prefix hit again", LONGER, ref_long, True, 200),
-         ("prefix hit, more than 8 remaining tokens (no latency bound)", TURN, ref_turn, True, 0)]
+         ("prefix hit, 31 remaining tokens", TURN, ref_turn, True, 400)]
 if MODEL == "inkling":
     cases = [("miss, saves state", BASE, ref_base, False, 0), ("exact hit", BASE, ref_base, True, 200),
              ("prefix hit, 4 remaining tokens, saves the longer prefix", LONGER, ref_long, True, 200),

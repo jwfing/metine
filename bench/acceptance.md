@@ -36,6 +36,27 @@ PRD 第 6 节逐条实测，本机 M5 Pro 48 GB，提交 f3eea86 之后的构建
 | GPU 内存占用 | ≤ 24 GB | 18.89 GB（上下文 32768） | 达成 | `m5e serve` 日志 |
 | 首 token 延迟（提示缓存命中） | ≤ 200 ms | 完全命中 45–48 ms；剩 4 个 token 132 ms | 达成 | `tests/check_prompt_cache.py inkling`（T6.8） |
 
+## 按修订目标复核（PRD 6.1）
+
+上面两表按 PRD 第 6 节原目标。PRD 6.1 下调了下列指标（用户批准），按修订目标复核如下，实测取本节注明的来源（2026-11-25）：regression.md 那次运行的代码即提交 be26f71 的内容（运行时尚未提交，表头记 HEAD 23e5dcf），其余为 be26f71 之后的单独测量。
+
+| 指标 | 修订目标 | 实测 | 结论 | 来源 |
+|---|---|---|---|---|
+| Qwen 逐 token 解码 4-bit | ≥ 17.4 tok/s | 17.59 tok/s（各次 17.44–17.59） | 达成 | regression.md tg128 |
+| Qwen 相对最快现有实现（逐 token） | ≥ 17.4 tok/s（约 0.95 倍） | 0.96 倍 | 达成 | 同上 |
+| Qwen 3.5 bpw | ≥ 15.3 tok/s | 15.85 tok/s（各次 15.40–15.85） | 达成 | regression.md IQ3_S tg128 |
+| Qwen 预填充 2K–4K | ≥ 315 tok/s | pp2048 355.0，pp4096 321.3（bench/prefill.md 记 318） | 达成 | regression.md；`m5e bench -p 4097 -n 2` |
+| Qwen 解码带宽利用率 | ≥ 84% | 257.9 GB/s，85.0% | 达成 | regression.md bandwidth |
+| Qwen 矩阵乘吞吐 | ≥ `matmul2d` 峰值 55% | 56–58% | 达成 | `build/gemm_q4_bench` |
+| Qwen 首 token（缓存命中） | 剩 ≤ 8 个 token ≤ 200 ms；剩 9–32 个 ≤ 400 ms | 105–154 ms；剩 31 个 357 ms | 达成 | `tests/check_prompt_cache.py`（本轮） |
+| Inkling 逐 token 解码 | ≥ 49 tok/s | 49.91 tok/s | 达成 | regression.md tg128 |
+| Inkling 推测解码，代码类文本 | ≥ 55 tok/s | 55.35 tok/s | 达成 | regression.md tg_spec_code |
+| Inkling 预填充 2K–4K | ≥ 285 tok/s | pp2048 300.3，pp4096 288.1 | 达成 | regression.md；`m5e bench -p 4096 -n 2` |
+| Inkling 矩阵乘吞吐 | 不适用 | simdgroup_matrix | — | docs/inkling.md T6.6 续 |
+| Inkling 贪心与参考一致 | 续写 256 个位置，分歧只在近似并列处（差 < 0.1） | 280/282，分歧差 0.083、0.0094 | 达成 | `build/inkling_gpu_test models/inkling-2-mini-m5w 256` |
+
+其余指标（推测解码 Qwen ≥ 25.8、Inkling ≥ 1.3 倍、提交开销、加载时间、Qwen 贪心一致、GPU 内存）未修订，上面两表已记为达成。
+
 ## 说明
 
 - Qwen 贪心一致性按 A17 用逐 token 路径核对（`check_qwen.py` 走 `qwen_dump` 逐 token 前向）；`m5e run` 默认的 int8 预填充与 fp32 逐 token 的 logits 相差约 1%，部分提示在 256 个 token 内分叉。

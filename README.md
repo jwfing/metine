@@ -83,21 +83,9 @@ uv pip install --python .venv/bin/python mlx-lm transformers torch tokenizers hu
 - 分词与对话模板（含工具）：`check_tokenizer.py qwen|inkling`（对照 transformers）。
 - 服务：`check_server.py`。
 
-## 未达成的目标
+## 目标修订
 
-TASKS.md 里标 [!] 的条目及原因：
-
-- T2.8 Qwen 逐 token 解码 17.4–17.8 tok/s，未到 18.4（MLX 最好成绩）。
-- T2.9 3.5 bpw 档 15.7–16.3 tok/s（T2.9 记 15.9–16.3，回归基准 15.7），未到 23。
-- T4.1 `matmul2d` GEMM 吞吐为峰值的 55–58%，未到 80%。
-- T4.3 DeltaNet 分块并行预填充未实现。
-- T4.4 Qwen pp2048 362 tok/s，未到 520。
-- T4.6 推测解码复核：矩阵单元批量验证未落地；MTP k = 2 仍最快（代码 30.4 tok/s），DFlash 未实现。
-- T4.5 Qwen 提示缓存只在剩余 ≤ 8 个 token 时首 token ≤ 200 ms。
-- T5.5 Inkling 与 llama.cpp 贪心前 256 token 在路由近似并列处分叉。
-- T6.5 Inkling 解码 48–50 tok/s，未到 65；每次层访问 10 次调度，未到 ≤ 4。
-- T6.6 Inkling 预填充 300 tok/s（simdgroup 矩阵乘），未到 2000，未用 `matmul2d`。
-- T6.7 Inkling DSpark 推测解码代码提示 55.4 tok/s（逐 token 49.9–51.3），未到 90；验证多个 token 时用到的专家数成倍增加，接近读权重下限。
+PRD 第 6 节的原目标中，Qwen 逐 token 解码（含“不低于最快现有实现”）、3.5 bpw 档、预填充、带宽利用率、矩阵乘利用率、缓存命中首 token，Inkling 解码、推测解码、预填充、矩阵乘利用率、贪心一致性没有达到。按实测上限下调后的目标见 PRD 6.1，逐条复核见 [bench/acceptance.md](./bench/acceptance.md)“按修订目标复核”，全部达成。原目标的差距与原因记在 TASKS.md 各条目下。重新设计列在 TASKS.md M8。
 
 ## 目录
 

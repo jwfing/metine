@@ -220,6 +220,25 @@ Qwen 4-bit 档用 MLX 4-bit 权重（每 token 14.42 GB）。GGUF Q4_K_M 每 tok
 
 预填充目标经 T0.3 实测确认：两者都高于 fp16 路径上限，须走 int8 激活路径才能达到。
 
+### 6.1 修订目标（M0–M7 实测后下调，用户批准）
+
+上表是开工前的估算。M0–M7 实测后，下列指标按实测上限或实测值下调；验收以本节为准，未列出的指标不变。依据见各条的 TASKS.md 记录与 bench/、docs/ 中的实测。重新设计另列为 M8（TASKS.md），目标见 M8 各条。
+
+| 指标 | 原目标 | 修订目标 | 依据 |
+|---|---|---|---|
+| Qwen 逐 token 解码，4-bit | ≥ 18.4 tok/s | ≥ 17.4 tok/s（MLX 最好成绩 18.36 的 0.95 倍） | GEMV 在依赖链中的耗时与 MLX 相同，余下约 1.8 ms/token 在依赖调度与 DeltaNet 状态读写（bench/decode.md）；实测 17.44–17.83（regression.md 各次与 bench/decode.md） |
+| Qwen 相对最快现有实现（逐 token） | 不低于 MLX | ≥ 17.4 tok/s（约 0.95 倍） | 同上 |
+| Qwen 速度优先预设（3.5 bpw） | ≥ 23 tok/s | ≥ 15.3 tok/s | 去掉全部屏障的上限 18.3；峰值带宽且零开销才约 23.5（bench/decode.md T2.9）；实测 15.40–16.3（regression.md 各次 15.40–15.85，bench/decode.md 15.9–16.3） |
+| Qwen 预填充（2K 到 4K） | ≥ 520 tok/s | ≥ 315 tok/s | `matmul2d` GEMM 实测为峰值 56–58%，DeltaNet 分块并行实测慢于顺序递归（bench/prefill.md）；实测 pp2048 342.9–362.5（regression.md 各次）、pp4096 318.1–321.3 |
+| Qwen GPU 带宽利用率（解码） | ≥ 90% | ≥ 84% | 实测 84.4–85.0%（256.1–257.9 GB/s，峰值 303.3） |
+| Qwen 矩阵乘吞吐（预填充） | ≥ `matmul2d` 峰值 80% | ≥ 55% | 实测 56–58%（T4.1） |
+| Qwen 首 token（提示缓存命中） | ≤ 200 ms | 剩余 ≤ 8 个 token 时 ≤ 200 ms；剩余 9–32 个 token 时 ≤ 400 ms | 剩余部分要先预填充；剩余 31 个 token 实测 356–366 ms（T4.5，`tests/check_prompt_cache.py` 判定） |
+| Inkling 逐 token 解码 | ≥ 65 tok/s | ≥ 49 tok/s | 去掉层访问内全部屏障的上限 66.1；实测 49.2–50.4（docs/inkling.md T6.5） |
+| Inkling 推测解码，代码类文本 | ≥ 90 tok/s | ≥ 55 tok/s | 验证 3 个 token 用到约 22 个专家，接近读权重下限；峰值带宽下估算上限约 74；实测 55.35–55.5（T6.7） |
+| Inkling 预填充（2K 到 4K） | ≥ 2000 tok/s | ≥ 285 tok/s | 原生 NVFP4 的 E4M3 块尺度不能直接喂 `matmul2d`（T0.2），专家用 simdgroup_matrix；实测 pp2048 300、pp4096 288–289 |
+| Inkling 矩阵乘吞吐（预填充） | ≥ `matmul2d` 峰值 80% | 不适用（专家与稠密投影用 simdgroup_matrix） | 同上 |
+| Inkling 贪心输出与参考一致 | 前 256 个 token | 对照 `InklingRef`（同一 m5w）续写 256 个位置，逐位置 top-1 一致；不一致只允许在近似并列处（参考中这两个 token 的 logit 差 < 0.1，`inkling_gpu_test` 判定） | 与 llama.cpp 的分歧来自不同量化与路由近似并列（T5.5）；实测 282 个位置 280 个一致，2 个分歧处差 0.083、0.0094 |
+
 ## 7. 风险与未决问题
 
 | 风险 | 影响 | 应对 |

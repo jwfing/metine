@@ -27,5 +27,5 @@ MLX 列取 T0.9 两次会话所有试验的最大值（bench/baseline.md），�
 Qwen 的 `m5e bench` 预填充 N − 1 个 token、最后一个走解码，脚本传 N + 1，所以 pp512 / pp2048 正好是 512 / 2048 个 token。
 tg_spec_code：qwen 行为 `m5e run --temp 0 --no-think -n 256 --spec 2`，代码类提示，MTP 推测解码（k = 2，日志须显示 mtp speculative）；inkling 行为 `m5e run --temp 0 -n 256 --dspark <DSPARK Q8_0 gguf> --spec 2`（默认思考强度，日志须显示 dspark speculative）。都相对逐 token 解码的最快现有实现。
 qwen IQ3_S 的 pp 是逐 token 处理提示：批量预填充只为 MLX 4-bit 权重实现（T4.1–T4.4），GGUF 路径只有解码内核（T2.9）。
-inkling 的 pp 是 T6.6 的批量预填充（[!]：专家与稠密投影用 simdgroup 矩阵乘，未用 `matmul2d`）。
+inkling 的 pp 是 T6.6 的批量预填充（专家与稠密投影用 simdgroup 矩阵乘，未用 `matmul2d`；目标按 PRD 6.1 修订）。
 回归判据：吞吐比上次低 5% 以上，或提交开销高 1 个百分点以上。

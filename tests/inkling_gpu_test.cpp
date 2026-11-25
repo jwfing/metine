@@ -34,7 +34,7 @@ int main(int argc, char **argv) {
     InklingGpu g(argv[1], 4096);
     std::vector<int32_t> seq = prompt;
     double worst = 0;
-    int agree = 0, total = 0;
+    int agree = 0, total = 0, far = 0;
     for (size_t k = batched ? prompt.size() - 1 : 0; k < seq.size() && (int)k < (int)prompt.size() + n_gen - 1; k++) {
         int32_t gpu_next;
         std::vector<float> lr;
@@ -55,11 +55,14 @@ int main(int argc, char **argv) {
         agree += gpu_next == ref_next;
         total++;
         printf("pos %zu: gpu %d ref %d logits max rel err %.3g", k, gpu_next, ref_next, num / den);
-        if (gpu_next != ref_next) printf("  (reference logit gap between the two tokens %.4g)", lr[ref_next] - lr[gpu_next]);
+        if (gpu_next != ref_next) {
+            printf("  (reference logit gap between the two tokens %.4g)", lr[ref_next] - lr[gpu_next]);
+            far += lr[ref_next] - lr[gpu_next] >= 0.1f;
+        }
         printf("\n");
         if (k + 1 == seq.size()) seq.push_back(ref_next);
     }
-    const bool ok = agree * 10 >= total * 9;
-    printf("top-1 agreement %d/%d, logits max rel err %.3g\n%s\n", agree, total, worst, ok ? "OK" : "FAIL");
+    const bool ok = far == 0;
+    printf("top-1 agreement %d/%d, %d disagreements with a reference gap >= 0.1, logits max rel err %.3g\n%s\n", agree, total, far, worst, ok ? "OK" : "FAIL");
     return ok ? 0 : 1;
 }
