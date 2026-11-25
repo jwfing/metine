@@ -1,6 +1,7 @@
 #include "convert.h"
 
 #include "dequant.h"
+#include "inkling_ref.h"
 #include "json.h"
 #include "log.h"
 #include "qwen_ref.h"
@@ -10,6 +11,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <dispatch/dispatch.h>
 #include <filesystem>
 #include <memory>
 #include <unordered_map>
@@ -55,6 +57,39 @@ struct Writer {
         out.push_back(OutTensor{dst, "F32", t.shape, {{buf->data(), buf->size()}}, buf->size(), buf});
     }
 
+    void vec(const std::string &dst, const std::vector<float> &v) {
+        auto buf = std::make_shared<std::vector<uint8_t>>(v.size() * 4);
+        memcpy(buf->data(), v.data(), buf->size());
+        out.push_back(OutTensor{dst, "F32", {(int64_t)v.size()}, {{buf->data(), buf->size()}}, buf->size(), buf});
+    }
+
+    void q8(const std::string &dst, const std::vector<const InklingRef::Mat *> &parts) {
+        const int64_t cols = parts[0]->cols, row_bytes = cols / 32 * 34;
+        if (cols % 32) M5E_FAIL("convert: %s has %lld columns, not a multiple of 32", dst.c_str(), (long long)cols);
+        std::vector<std::pair<const InklingRef::Mat *, int64_t>> rows;
+        for (const InklingRef::Mat *m : parts) {
+            if (m->cols != cols) M5E_FAIL("convert: %s parts differ in columns", dst.c_str());
+            for (int64_t r = 0; r < m->rows; r++) rows.push_back({m, r});
+        }
+        auto buf = std::make_shared<std::vector<uint8_t>>(rows.size() * row_bytes);
+        uint8_t *base = buf->data();
+        dispatch_apply(rows.size(), DISPATCH_APPLY_AUTO, ^(size_t i) {
+          std::vector<float> x((size_t)cols);
+          rows[i].first->row(rows[i].second, x.data());
+          for (int64_t b = 0; b < cols / 32; b++) {
+              const float *v = x.data() + b * 32;
+              float amax = 0;
+              for (int j = 0; j < 32; j++) amax = std::max(amax, std::fabs(v[j]));
+              const __fp16 d = (__fp16)(amax / 127.0f);
+              const float id = amax ? 127.0f / amax : 0.0f;
+              uint8_t *o = base + i * row_bytes + b * 34;
+              memcpy(o, &d, 2);
+              for (int j = 0; j < 32; j++) o[2 + j] = (uint8_t)(int8_t)std::lround(v[j] * id);
+          }
+        });
+        out.push_back(OutTensor{dst, "Q8_0", {(int64_t)rows.size(), cols}, {{buf->data(), buf->size()}}, buf->size(), buf});
+    }
+
     void quant(const std::string &dst, const std::vector<std::string> &srcs) {
         OutTensor w{dst + ".weight", "U32", {0, 0}, {}, 0, nullptr, true}, sb{dst + ".sb", "BF16", {0, 0}, {}, 0, nullptr};
         sb.owned = std::make_shared<std::vector<uint8_t>>();
@@ -82,8 +117,8 @@ struct Writer {
         out.push_back(sb);
     }
 
-    void write(const std::string &dst, const std::string &v_heads) const {
-        std::string header = "{\"__metadata__\":{\"format\":\"m5w\",\"model\":\"qwen3_5\",\"q4\":\"xor8\",\"v_heads\":\"" + v_heads + "\"}";
+    void write(const std::string &dst, const std::string &meta) const {
+        std::string header = "{\"__metadata__\":{\"format\":\"m5w\"," + meta + "}";
         uint64_t off = 0;
         for (const OutTensor &o : out) {
             header += ",\"" + o.name + "\":{\"dtype\":\"" + o.dtype + "\",\"shape\":[";
@@ -179,7 +214,7 @@ void convert_mlx(const std::string &src, const std::string &dst, const std::stri
             w.f32(q + "k_norm", a + "k_norm.weight");
         }
     }
-    w.write(dst, "grouped");
+    w.write(dst, "\"model\":\"qwen3_5\",\"q4\":\"xor8\",\"v_heads\":\"grouped\"");
     copy_files(src, dst);
 }
 
@@ -265,16 +300,71 @@ void convert_gguf(const std::string &src, const std::string &hf, const std::stri
             w.f32(q + "k_norm", p + "attn_k_norm.weight");
         }
     }
-    w.write(dst, "tiled");
+    w.write(dst, "\"model\":\"qwen3_5\",\"q4\":\"xor8\",\"v_heads\":\"tiled\"");
     copy_files(hf, dst);
 }
 
+void convert_inkling(const std::string &src, const std::string &dst) {
+    InklingRef m(src);
+    if (m.wf.format != "safetensors") M5E_FAIL("convert: inkling source must be the native safetensors directory");
+    const InklingConfig &c = m.cfg;
+    Writer w(m.wf);
+    w.q8("embed", {&m.embed});
+    w.q8("unembed", {&m.unembed});
+    w.vec("embed_norm", m.embed_norm);
+    w.vec("final_norm", m.final_norm);
+    w.vec("out_query", m.out_query);
+    for (int li = 0; li < c.layers; li++) {
+        const InklingRef::Layer &L = m.layers[li];
+        const std::string q = "l" + std::to_string(li) + ".";
+        if (L.full) {
+            w.q8(q + "attn_in", {&L.wq, &L.gate, &L.wr, &L.sink});
+            w.q8(q + "k_in", {&L.wk, &L.k_dyn});
+            w.q8(q + "v_in", {&L.wv, &L.v_dyn});
+            w.vec(q + "norm1", L.norm[1]);
+            w.vec(q + "norm2", L.norm[2]);
+        } else {
+            w.q8(q + "attn_in", {&L.wq, &L.wk, &L.wv, &L.gate, &L.wr, &L.sink});
+        }
+        w.q8(q + "attn_out", {&L.wo});
+        w.vec(q + "norm0", L.norm[0]);
+        w.vec(q + "ffn_norm", L.ffn_norm);
+        w.vec(q + "q_scale", L.q_scale);
+        w.vec(q + "rel_scale", L.rel_scale);
+        w.vec(q + "rel_proj", L.rel_proj);
+        w.vec(q + "k_conv", L.k_conv);
+        w.vec(q + "v_conv", L.v_conv);
+        w.vec(q + "attn_conv", L.attn_conv);
+        w.vec(q + "ffn_conv", L.ffn_conv);
+        if (li > 0) w.vec(q + "attn_query", L.attn_query);
+        w.vec(q + "ffn_query", L.ffn_query);
+        w.vec(q + "router", L.router);
+        w.vec(q + "router_bias", L.router_bias);
+        for (const auto &e : {std::make_pair("w13", &L.w13), std::make_pair("w2", &L.w2)}) {
+            w.raw(q + e.first + ".weight", e.second->w->name);
+            w.raw(q + e.first + ".scale", e.second->scale->name);
+            if (!e.second->factor.empty()) w.vec(q + e.first + ".factor", e.second->factor);
+        }
+        if (li >= c.loop_start && li < c.loop_end) {
+            w.vec(q + "msg_query", L.msg_query);
+            for (int k = 0; k < 4; k++)
+                for (int j = 0; j < 3; j++) w.vec(q + "ctrl" + std::to_string(k) + std::to_string(j), L.ctrl[k][j]);
+        }
+    }
+    w.write(dst, "\"model\":\"inkling2_loop\"");
+    copy_files(src, dst);
 }
 
-void convert_qwen(const std::string &src, const std::string &dst, const std::string &extra) {
+}
+
+void convert_model(const std::string &src, const std::string &dst, const std::string &extra) {
     bool gguf = src.size() > 5 && src.compare(src.size() - 5, 5, ".gguf") == 0;
     if (gguf && extra.empty()) M5E_FAIL("convert: a gguf source needs the HF config directory as third argument");
     std::string cfg_dir = gguf ? extra : src;
+    if (!gguf && json_parse_file(src + "/config.json").at("model_type").as_string() == "inkling2_loop") {
+        if (!extra.empty()) M5E_FAIL("convert: an inkling source takes no third argument");
+        return convert_inkling(src, dst);
+    }
     if (json_parse_file(cfg_dir + "/config.json").at("model_type").as_string() != "qwen3_5")
         M5E_FAIL("convert: %s is not a qwen3_5 model", cfg_dir.c_str());
     if (gguf) convert_gguf(src, extra, dst);

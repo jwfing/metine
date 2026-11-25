@@ -52,7 +52,7 @@ target_compile_definitions(dispatch_bench PRIVATE DISPATCH_METALLIB="${CMAKE_BIN
 target_link_libraries(dispatch_bench "-framework Metal" "-framework Foundation")
 
 add_executable(m5e src/main.cpp src/json.cpp src/weights.cpp src/dequant.cpp src/tokenizer.mm src/chat.cpp src/qwen_ref.cpp
-  src/qwen_gpu.cpp src/gpu.mm src/sampler.cpp src/convert.cpp)
+  src/qwen_gpu.cpp src/gpu.mm src/sampler.cpp src/convert.cpp src/inkling_ref.cpp)
 set_source_files_properties(src/tokenizer.mm PROPERTIES COMPILE_OPTIONS -fobjc-arc)
 add_dependencies(m5e m5e_metallib)
 target_compile_definitions(m5e PRIVATE M5E_METALLIB="${CMAKE_BINARY_DIR}/m5e.metallib")

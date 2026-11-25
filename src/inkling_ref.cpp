@@ -142,8 +142,8 @@ float softcap(float x, float c) { return std::tanh(x / c) * c; }
 }
 
 void InklingRef::Mat::row(int64_t r, float *out) const {
-    if (scale) dequant_expert_row(*w, *scale, factor.empty() ? nullptr : factor.data(), r, out);
-    else dequant_row(*w, r, out);
+    if (scale) dequant_expert_row(*w, *scale, factor.empty() ? nullptr : factor.data(), r + off, out);
+    else dequant_row(*w, r + off, out);
 }
 
 static void matvec(const InklingRef::Mat &m, int64_t r0, int64_t n, const float *x, float *y) {
@@ -158,8 +158,10 @@ static void matvec(const InklingRef::Mat &m, int64_t r0, int64_t n, const float 
 }
 
 InklingRef::InklingRef(const std::string &path) : wf(load_weights(path)) {
-    const bool gguf = wf.format == "gguf";
+    const bool gguf = wf.format == "gguf", m5w = wf.format == "m5w";
     cfg = gguf ? config_from_gguf(wf) : config_from_json(path);
+    if (m5w && std::find(wf.st_meta.begin(), wf.st_meta.end(), std::make_pair(std::string("model"), std::string("inkling2_loop"))) == wf.st_meta.end())
+        M5E_FAIL("inkling: %s is not an inkling m5w (run m5e convert)", path.c_str());
     const InklingConfig &c = cfg;
     std::unordered_map<std::string, const Tensor *> by;
     for (const Tensor &t : wf.tensors) by[t.name] = &t;
@@ -179,11 +181,12 @@ InklingRef::InklingRef(const std::string &path) : wf(load_weights(path)) {
     auto expert = [&](const std::string &p, int64_t cols) {
         if (gguf) return mat(p, cols);
         Mat m;
-        m.w = get(p + "_weight");
-        m.scale = get(p + "_weight_scale");
+        m.w = get(p + (m5w ? ".weight" : "_weight"));
+        m.scale = get(p + (m5w ? ".scale" : "_weight_scale"));
         m.rows = tensor_rows(*m.w);
         m.cols = cols;
-        if (by.count(p + "_weight_amax")) {
+        if (m5w && by.count(p + ".factor")) m.factor = to_f32(get(p + ".factor"));
+        else if (!m5w && by.count(p + "_weight_amax")) {
             std::vector<float> amax = to_f32(get(p + "_weight_amax")), den = to_f32(get(p + "_weight_outer_scale_denominator"));
             for (float a : amax) m.factor.push_back(a / den[0]);
         }
@@ -204,7 +207,7 @@ InklingRef::InklingRef(const std::string &path) : wf(load_weights(path)) {
     const int64_t H = c.hidden, Q = (int64_t)c.heads * c.head_dim, KV = (int64_t)c.kv_heads * c.head_dim;
     const std::string g = "model.llm.";
     std::vector<float> msg_q, msg_kv;
-    if (!gguf) {
+    if (!gguf && !m5w) {
         msg_q = to_f32(get(g + "middle_cycle_cross_pass_queries"));
         msg_kv = to_f32(get(g + "middle_cycle_cross_pass_kv_queries"));
     }
@@ -212,8 +215,53 @@ InklingRef::InklingRef(const std::string &path) : wf(load_weights(path)) {
     for (int li = 0; li < c.layers; li++) {
         Layer &L = layers[li];
         L.full = (li + 1) % c.block == 0;
-        const std::string p = gguf ? "blk." + std::to_string(li) + "." : g + "layers." + std::to_string(li) + ".";
-        if (gguf) {
+        const std::string p = gguf ? "blk." + std::to_string(li) + "." : m5w ? "l" + std::to_string(li) + "." : g + "layers." + std::to_string(li) + ".";
+        if (m5w) {
+            auto vec = [&](const std::string &n) { return to_f32(get(p + n)); };
+            auto fused = [&](const std::string &n, int64_t cols, std::initializer_list<std::pair<Mat *, int64_t>> parts) {
+                int64_t off = 0;
+                for (const auto &pr : parts) {
+                    *pr.first = mat(p + n, cols);
+                    pr.first->off = off;
+                    pr.first->rows = pr.second;
+                    off += pr.second;
+                }
+                if (off != tensor_rows(*get(p + n)))
+                    M5E_FAIL("inkling: %s%s has %lld rows, parts sum to %lld", p.c_str(), n.c_str(), (long long)tensor_rows(*get(p + n)), (long long)off);
+            };
+            const int64_t R = (int64_t)c.heads * c.d_rel, S = c.heads, DY = (int64_t)c.kv_heads * c.conv;
+            if (L.full) {
+                fused("attn_in", H, {{&L.wq, Q}, {&L.gate, Q}, {&L.wr, R}, {&L.sink, S}});
+                fused("k_in", H, {{&L.wk, KV}, {&L.k_dyn, DY}});
+                fused("v_in", H, {{&L.wv, KV}, {&L.v_dyn, DY}});
+                L.norm[1] = vec("norm1");
+                L.norm[2] = vec("norm2");
+            } else {
+                fused("attn_in", H, {{&L.wq, Q}, {&L.wk, KV}, {&L.wv, KV}, {&L.gate, Q}, {&L.wr, R}, {&L.sink, S}});
+            }
+            fused("attn_out", Q, {{&L.wo, H}});
+            L.norm[0] = vec("norm0");
+            L.ffn_norm = vec("ffn_norm");
+            L.q_scale = vec("q_scale");
+            L.rel_scale = vec("rel_scale");
+            L.rel_proj = vec("rel_proj");
+            L.k_conv = vec("k_conv");
+            L.v_conv = vec("v_conv");
+            L.attn_conv = vec("attn_conv");
+            L.ffn_conv = vec("ffn_conv");
+            if (li > 0) L.attn_query = vec("attn_query");
+            L.ffn_query = vec("ffn_query");
+            L.router = vec("router");
+            L.router_bias = vec("router_bias");
+            L.w13 = expert(p + "w13", H);
+            L.w2 = expert(p + "w2", c.ffn);
+            L.interleaved = true;
+            if (li >= c.loop_start && li < c.loop_end) {
+                L.msg_query = vec("msg_query");
+                for (int k = 0; k < 4; k++)
+                    for (int j = 0; j < 3; j++) L.ctrl[k][j] = vec("ctrl" + std::to_string(k) + std::to_string(j));
+            }
+        } else if (gguf) {
             L.wq = mat(p + "attn_q.weight", H);
             L.wk = mat(p + "attn_k.weight", H);
             L.wv = mat(p + "attn_v.weight", H);
@@ -307,11 +355,11 @@ InklingRef::InklingRef(const std::string &path) : wf(load_weights(path)) {
             L.rel_scale.size() != (size_t)(c.heads * c.d_rel))
             M5E_FAIL("inkling: layer %d shapes do not match the config", li);
     }
-    embed = mat(gguf ? "token_embd.weight" : g + "embed.weight", H);
-    unembed = mat(gguf ? "output.weight" : g + "unembed.weight", H);
-    embed_norm = to_f32(get(gguf ? "token_embd_norm.weight" : g + "embed_norm.weight"));
-    final_norm = to_f32(get(gguf ? "output_norm.weight" : g + "norm.weight"));
-    out_query = to_f32(get(gguf ? "output_res_query.weight" : g + "attn_res.output_query"));
+    embed = mat(gguf ? "token_embd.weight" : m5w ? "embed" : g + "embed.weight", H);
+    unembed = mat(gguf ? "output.weight" : m5w ? "unembed" : g + "unembed.weight", H);
+    embed_norm = to_f32(get(gguf ? "token_embd_norm.weight" : m5w ? "embed_norm" : g + "embed_norm.weight"));
+    final_norm = to_f32(get(gguf ? "output_norm.weight" : m5w ? "final_norm" : g + "norm.weight"));
+    out_query = to_f32(get(gguf ? "output_res_query.weight" : m5w ? "out_query" : g + "attn_res.output_query"));
     if (unembed.rows != c.vocab || embed.rows != c.vocab || c.vocab_unpadded > c.vocab)
         M5E_FAIL("inkling: embedding %lld and unembedding %lld rows, vocab %d (%d used)", (long long)embed.rows, (long long)unembed.rows, c.vocab,
                  c.vocab_unpadded);
@@ -322,7 +370,7 @@ InklingRef::InklingRef(const std::string &path) : wf(load_weights(path)) {
         v.hist[2].assign((size_t)((c.conv - 1) * H), 0.0f);
         v.hist[3].assign((size_t)((c.conv - 1) * H), 0.0f);
     }
-    M5E_LOG("inkling ref: %s weights, %d layers, %d visits", gguf ? "gguf" : "native", c.layers, c.visits());
+    M5E_LOG("inkling ref: %s weights, %d layers, %d visits", wf.format.c_str(), c.layers, c.visits());
 }
 
 static void conv_step(const std::vector<float> &w, std::vector<float> &hist, const float *dyn, int heads, int kc, float *x, int n) {

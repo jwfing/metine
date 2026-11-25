@@ -17,7 +17,7 @@ struct InklingRef {
     struct Mat {
         const Tensor *w = nullptr, *scale = nullptr;
         std::vector<float> factor;
-        int64_t rows = 0, cols = 0;
+        int64_t rows = 0, cols = 0, off = 0;
         void row(int64_t r, float *out) const;
     };
     struct Layer {

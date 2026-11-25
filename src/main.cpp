@@ -328,7 +328,8 @@ void usage() {
                     "          [--prompt-cache FILE]\n"
                     "  m5e bench -m <m5w_dir> [-p N] [-n N] [--prefill-chunk N]\n"
                     "  m5e convert <mlx_model_dir> <out_dir> [mlx_mtp_dir]\n"
-                    "  m5e convert <model.gguf> <out_dir> <hf_config_dir>\n");
+                    "  m5e convert <model.gguf> <out_dir> <hf_config_dir>\n"
+                    "  m5e convert <inkling_dir> <out_dir>\n");
     exit(1);
 }
 
@@ -340,7 +341,7 @@ int main(int argc, char **argv) {
     if (cmd == "info" && argc == 3) return cmd_info(argv[2]);
     if (cmd == "run") return cmd_run(argc, argv);
     if (cmd == "convert" && (argc == 4 || argc == 5)) {
-        convert_qwen(argv[2], argv[3], argc == 5 ? argv[4] : "");
+        convert_model(argv[2], argv[3], argc == 5 ? argv[4] : "");
         return 0;
     }
     if (cmd == "bench") return cmd_bench(argc, argv);

@@ -184,3 +184,18 @@
 |---|---|---|---|
 | NVFP4 | 121.0 | 67.7 | 189.9 GB/s |
 | MXFP8 | 208.0 | 92.5 | 218.6 GB/s |
+
+## m5w 格式（T6.2）
+
+`m5e convert <inkling_dir> <out_dir>` 先用 `InklingRef` 读原生权重（卷积顺序、相对偏置布局、消息查询顺序都已在参考里换好），再原样写出：
+
+- 稠密矩阵按输入分组拼接并量化成 Q8_0（每 32 个一组，fp16 尺度 amax/127，四舍五入）：滑动层 `attn_in` = q、k、v、门、r、sink（同一输入）；全注意力层 `attn_in` = q、门、r、sink，`k_in` = k、动态 k 卷积，`v_in` = v、动态 v 卷积；`attn_out`；`embed`、`unembed`。
+- 专家：`w13` / `w2` 的 `.weight`、`.scale` 按原生字节复制，`.factor` 为 F32 的 amax/分母（只 NVFP4 层有）。每个专家的行连续（gate/up 交错在 `w13` 的一块里，down 在 `w2` 的一块里），按专家号直接寻址。
+- 其余（归一化、卷积、相对偏置、残差混合查询、路由、消息查询与消息门）为 F32。
+- 元数据 `model: inkling2_loop`；Qwen 路径读到它报 `model_type inkling2_loop not supported`。
+
+文件 17.49 GB，转换 19 s。`InklingRef` 可直接读 m5w（按行偏移取拼接矩阵的各部分）。
+
+验证：
+- `tests/check_inkling_m5w.py`：Q8_0 尺度与原生 bf16 按同一规则重算逐位一致，量化值按四舍五入（远离零）逐位一致，每个矩阵最大相对误差 ≤ 3.9e-3；48 个专家张量逐字节一致，因子一致。
+- `tests/check_inkling_formats.py m5w 64`：在 m5w 贪心生成的 64 个 token 上强制对照，m5w 与原生 top-1 一致 64/64。
