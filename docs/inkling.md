@@ -305,3 +305,22 @@ KV 缓存：滑动层是 1024 行的环形缓冲（位置 t 存在 t mod 1024，
 试过不采用的：专家按 K 方向 128 一段把 8 个 token 的输入放进线程组内存、256 线程线程组（18.1 ms/层，更慢）；simdgroup_matrix（fp16，64 行 × 16 个 token 一块，每 32 个 K 反量化一次）gate_up 只快约 2 ms/层，且激活变 fp16 后误差 3.9e-4。
 
 未达成：pp2048 ≥ 2000 tok/s；矩阵乘吞吐 ≥ T0.3 峰值 80%（本条没有用 `matmul2d`）。原生 NVFP4 的 E4M3 块尺度不能直接喂 `matmul2d`（T0.2），要先在转换时把专家重排成矩阵单元能读的格式（例如 int8 或 fp16 分块），这是下一步。
+
+## 推测解码（T6.7，未实现）
+
+DSpark 草稿模型的结构（`config.json` 的 `mtp_config`，DSPARK Q8_0 GGUF 的元数据，llama.cpp `src/models/dflash.cpp` 与 `src/models/dspark.cpp`）：
+
+- 3 层，hidden 2304，24/8 头，head_dim 128，FFN 9216，RoPE（θ = 1e6），层 0、2 为滑动窗口 1024。
+- DFlash 式块草稿（`dflash.cpp` 的 `graph_base`、`build_layers`）：块长 8（锚点 + 7 个 mask 位置），主干一次前向算整块；块内查询看草稿 KV 环与整块。
+- 目标特征注入（`dflash.cpp` 的 `build_inject_inp`、`store_inject_kv`、`build_inject`，`target_layer_ids` = [5, 23, 41, 48]）：前三个是目标模型第 5、23、41 次层访问（从 0 计）的输入，48 是最终残差混合与 `output_norm` 之后的输出（llama.cpp `src/models/inkling2-loop.cpp`、`inkling2.cpp`）；每层另有 `ctx_mix`。
+- 草稿头（`dspark.cpp` 的 `graph_dspark`，只有这部分在该文件里适用于 Inkling；文件后半是 DSV4 / Mistral 的图）：Inkling2 的 RNN 式 Markov 头（秩 256，`markov_head_type: rnn_hidden`），门控状态随块内位置逐个传递，并读入上一个已确认 token 的目标特征混合（`markov_ctx_mix`、`markov_ctx_norm`）；每个位置的抽样（[均匀数 | 1/温度]）按位置顺序进行，所以头部在块内是顺序的。没有置信度头（GGUF `dflash.has_confidence_head = False`）。
+- 草稿 GGUF 没有 `token_embd` 与 `output.weight`，与目标模型共用嵌入和 lm_head。
+
+要做的：
+1. 草稿模型 CPU 参考，对照 llama.cpp（A8）。
+2. GPU 内核：主干、特征注入、Markov/RNN 头。
+3. 目标侧取特征：第 5、23、41 次访问的输入与最终归一输出（解码与验证都要）。
+4. 目标侧批量验证：`encode_chunk` 已支持任意 ≤ 128 的块长、KV 按位置写，但预填充最后只对第 T−1 行做最终混合、unembed、argmax；验证要对块内每一行都出 logits / argmax。
+5. 拒绝后的状态：KV 按位置覆盖、读取只覆盖 [lo, pos]，不需回滚；短卷积历史（48 次访问 × 4 份，每份 3 行 fp32，合计约 3.8 MB）在块内逐 token 更新，只做验证前快照只能回到块前，要到“接受 k 个之后”还须按位置保存历史或重放已接受的 token。
+
+本轮未做，T6.7 标为 [!]。
