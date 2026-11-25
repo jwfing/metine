@@ -110,3 +110,9 @@
   1. 专家反量化：用 transformers 的 `Inkling2LoopDequantizeExperts`（需 PyTorch，单个专家几 MB）与 m5e 的 NVFP4 / MXFP8 解码逐元素比较。
   2. 层级：用 transformers 的层类，每次只载一层权重（约 2 GB），逐层喂同一隐状态，与 m5e CPU 参考逐层比较。
   3. 端到端：m5e 跑同一份 GGUF（IQ4_NL）与 llama.cpp 比 logits 与贪心 256 token（T5.6）；原生 NVFP4 路径与 GGUF 路径比 top-1 一致率。
+
+## 专家解码（T5.2）
+
+`src/dequant.cpp`：`fp8_e4m3`（E4M3FN：偏置 7，指数 0 为非规格数 m · 2⁻⁹，0x7F/0xFF 为 NaN）、E2M1 表、`dequant_expert_row(w, scale, factor, row, out)`。row 为展平后的行号（专家 × 行数 + 行）；factor 非空时按 NVFP4 解码（每专家 amax / outer_scale_denominator），为空时按 MXFP8 解码。`dequant_row` 也支持 F8_E4M3 张量。
+
+`tests/check_inkling_dequant.py`：用 transformers 的 `Inkling2LoopDequantizeExperts`（输出取 fp32）对照，层 0、19（NVFP4）与层 20、23（MXFP8）的 w13、w2，专家 0、77、127，每个专家首、中、末三行，共 72 行逐位一致。比对在交错重排之前（检查点行序：w13 偶数行 gate、奇数行 up）。

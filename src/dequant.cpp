@@ -3,6 +3,7 @@
 #include "log.h"
 #include "quant_tables.h"
 
+#include <cmath>
 #include <cstring>
 
 namespace {
@@ -22,6 +23,14 @@ float bf16(const uint8_t *p) {
     memcpy(&f, &u, 4);
     return f;
 }
+
+float fp8_e4m3(uint8_t v) {
+    const int e = (v >> 3) & 15, m = v & 7;
+    const float mag = e == 0 ? (float)m * 0x1p-9f : (e == 15 && m == 7) ? NAN : ldexpf(1.0f + (float)m / 8.0f, e - 7);
+    return v & 0x80 ? -mag : mag;
+}
+
+const float kE2M1[16] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f, -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f};
 
 uint16_t u16(const uint8_t *p) { return (uint16_t)(p[0] | p[1] << 8); }
 
@@ -240,6 +249,7 @@ void dequant_row(const Tensor &t, int64_t row, float *out) {
     case DType::F32: memcpy(out, p, cols * 4); return;
     case DType::F16: for (int64_t i = 0; i < cols; i++) out[i] = f16(p + 2 * i); return;
     case DType::BF16: for (int64_t i = 0; i < cols; i++) out[i] = bf16(p + 2 * i); return;
+    case DType::F8_E4M3: for (int64_t i = 0; i < cols; i++) out[i] = fp8_e4m3(p[i]); return;
     default: break;
     }
     void (*fn)(const uint8_t *, float *) = nullptr;
@@ -280,5 +290,22 @@ void dequant_mlx_row(const Tensor &w, const Tensor &scales, const Tensor &biases
             uint32_t word = u32(q + 4 * (i / 8));
             out[i] = sc * (float)((word >> (4 * (i % 8))) & 0xF) + bs;
         }
+    }
+}
+
+void dequant_expert_row(const Tensor &w, const Tensor &scale, const float *factor, int64_t row, float *out) {
+    const int64_t rows = tensor_rows(w), per_expert = w.shape.size() == 3 ? w.shape[1] : rows;
+    if (tensor_rows(scale) != rows) M5E_FAIL("expert %s: scale has %lld rows, weight %lld", w.name.c_str(), (long long)tensor_rows(scale), (long long)rows);
+    if (row < 0 || row >= rows) M5E_FAIL("expert %s: row %lld out of range", w.name.c_str(), (long long)row);
+    const uint8_t *p = w.data + (uint64_t)row * (w.bytes / (uint64_t)rows), *s = scale.data + (uint64_t)row * (scale.bytes / (uint64_t)rows);
+    if (factor) {
+        if (w.dtype != DType::U8 || scale.dtype != DType::F8_E4M3 || tensor_cols(scale) * 8 != tensor_cols(w))
+            M5E_FAIL("expert %s: not NVFP4 (U8 codes, one F8_E4M3 scale per 16)", w.name.c_str());
+        const float f = factor[row / per_expert];
+        for (int64_t i = 0; i < tensor_cols(w) * 2; i++) out[i] = kE2M1[(p[i / 2] >> (4 * (i % 2))) & 15] * fp8_e4m3(s[i / 16]) * f;
+    } else {
+        if (w.dtype != DType::F8_E4M3 || scale.dtype != DType::U8 || tensor_cols(scale) * 32 != tensor_cols(w))
+            M5E_FAIL("expert %s: not MXFP8 (F8_E4M3 values, one U8 exponent per 32)", w.name.c_str());
+        for (int64_t i = 0; i < tensor_cols(w); i++) out[i] = fp8_e4m3(p[i]) * ldexpf(1.0f, (int)s[i / 32] - 127);
     }
 }
