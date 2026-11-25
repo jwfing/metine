@@ -25,6 +25,8 @@ struct Sampler {
 
     explicit Sampler(const SamplerParams &p);
     std::vector<Candidate> distribution(std::vector<float> logits) const;
+    std::vector<Candidate> finish(std::vector<Candidate> top) const;
     int32_t pick(const std::vector<Candidate> &dist, double u) const;
     int32_t sample(const std::vector<float> &logits);
+    int32_t sample_top(const std::vector<Candidate> &top);
 };

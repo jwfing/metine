@@ -39,9 +39,30 @@ template <typename Model, typename Fwd> static int run(Model &m, Fwd fwd, int ar
     return 0;
 }
 
+static int run_greedy(QwenGpu &m, int n_gen) {
+    std::vector<int32_t> prompt;
+    int32_t id;
+    while (std::cin >> id) prompt.push_back(id);
+    if (prompt.empty() || n_gen < 1) M5E_FAIL("empty prompt or n_gen < 1");
+    for (size_t k = 0; k + 1 < prompt.size(); k++) m.forward(prompt[k]);
+    int32_t last = prompt.back();
+    for (int done = 0; done < n_gen;) {
+        uint32_t n = (uint32_t)std::min(16, n_gen - done);
+        for (int32_t t : m.greedy(last, n, 0.0f, 1.0f)) printf("%d\n", t);
+        fflush(stdout);
+        done += (int)n;
+        last = (int32_t)((const uint32_t *)m.tokens.cpu)[n];
+    }
+    return 0;
+}
+
 int main(int argc, char **argv) {
+    if (argc == 5 && strcmp(argv[1], "gpu-greedy") == 0) {
+        auto m = std::make_unique<QwenGpu>(argv[2], 4096);
+        return run_greedy(*m, atoi(argv[4]));
+    }
     if (argc != 5 && argc != 6)
-        M5E_FAIL("usage: qwen_dump <ref|gpu> <model_dir> <logits_out> <n_gen> [layers_out]  (stdin: prompt ids)");
+        M5E_FAIL("usage: qwen_dump <ref|gpu|gpu-greedy> <model_dir> <logits_out> <n_gen> [layers_out]  (stdin: prompt ids)");
     if (strcmp(argv[1], "ref") == 0) {
         QwenRef m(argv[2]);
         return run(m, [](QwenRef &mm, int32_t t, std::vector<float> *l) { return mm.forward(t, l); }, argc, argv);

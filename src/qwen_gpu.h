@@ -1,6 +1,7 @@
 #pragma once
 #include "gpu.h"
 #include "qwen_ref.h"
+#include "sampler.h"
 
 #include <string>
 #include <vector>
@@ -25,9 +26,16 @@ struct QwenGpu {
     std::vector<Layer> layers;
     QMat embed, lm_head;
     const Tensor *final_norm = nullptr;
-    GpuBuf x, proj, lin_y, ffn, q, part, att, logits;
+    GpuBuf x, proj, lin_y, ffn, q, part, att, logits, tokens, seen, top;
     uint32_t pos = 0;
 
     QwenGpu(const std::string &m5w_dir, uint32_t max_ctx);
     const float *forward(int32_t token, std::vector<float> *layer_out = nullptr);
+    std::vector<Candidate> forward_top(int32_t token, uint32_t k, float presence, float repetition);
+    std::vector<int32_t> greedy(int32_t token, uint32_t n, float presence, float repetition);
+    void mark_seen(int32_t token);
+
+private:
+    void encode_step(uint32_t slot, std::vector<float> *layer_out);
+    void encode_top(uint32_t k, float presence, float repetition);
 };

@@ -2,6 +2,7 @@
 #include "../src/gpu.h"
 #include "../src/log.h"
 
+#include <algorithm>
 #include <cstring>
 #include <functional>
 #include <random>
@@ -169,6 +170,56 @@ double test_attention(Gpu &gpu, int steps) {
     return worst;
 }
 
+double test_topk(Gpu &gpu, uint32_t k, float presence, float repetition) {
+    const uint32_t V = 248320, G = 128;
+    struct {
+        uint32_t vocab, k, groups, slot;
+        float presence, repetition;
+    } p{V, k, G, 3, presence, repetition};
+    std::mt19937 rng(9);
+    std::normal_distribution<float> nd(0.f, 3.f);
+    std::uniform_int_distribution<uint32_t> pick(0, V - 1);
+    GpuBuf logits = gpu.alloc_buffer(V * 4), seen = gpu.alloc_buffer(V), top = gpu.alloc_buffer(G * 32 * 8),
+           tokens = gpu.alloc_buffer(16), seen2 = gpu.alloc_buffer(V);
+    float *lf = (float *)logits.cpu;
+    std::vector<float> ref(V);
+    for (uint32_t i = 0; i < V; i++) ref[i] = lf[i] = std::round(nd(rng) * 8.0f) / 8.0f;
+    memset(seen.cpu, 0, V);
+    memset(seen2.cpu, 0, V);
+    std::vector<uint32_t> top_ids(64);
+    for (uint32_t i = 0; i < 64; i++) top_ids[i] = (uint32_t)(std::max_element(ref.begin(), ref.end()) - ref.begin()), ref[top_ids[i]] = -1e30f;
+    for (uint32_t i = 0; i < V; i++) ref[i] = lf[i];
+    for (uint32_t i = 0; i < 40; i++) seen.cpu[i % 2 ? top_ids[i] : pick(rng)] = 1;
+    for (uint32_t i = 0; i < V; i++)
+        if (seen.cpu[i]) {
+            if (repetition != 1.0f) ref[i] = ref[i] > 0 ? ref[i] / repetition : ref[i] * repetition;
+            ref[i] -= presence;
+        }
+    std::vector<uint32_t> order(V);
+    for (uint32_t i = 0; i < V; i++) order[i] = i;
+    std::partial_sort(order.begin(), order.begin() + k, order.end(),
+                      [&](uint32_t a, uint32_t b) { return ref[a] > ref[b] || (ref[a] == ref[b] && a < b); });
+    gpu.begin();
+    gpu.dispatch("logits_penalty", (V + 255) / 256, 1, 256, {logits.addr, seen.addr}, &p, sizeof(p));
+    gpu.barrier();
+    gpu.dispatch("topk_partial", G, 1, 128, {logits.addr, top.addr}, &p, sizeof(p));
+    gpu.barrier();
+    if (k == 1) gpu.dispatch("argmax_final", 1, 1, 32, {top.addr, tokens.addr, seen2.addr}, &p, sizeof(p));
+    gpu.end_and_wait();
+    std::vector<std::pair<float, uint32_t>> got;
+    const float *t = (const float *)top.cpu;
+    for (uint32_t i = 0; i < G * k; i++) {
+        uint32_t id;
+        memcpy(&id, &t[2 * i + 1], 4);
+        if (id != 0xFFFFFFFFu) got.push_back({t[2 * i], id});
+    }
+    std::sort(got.begin(), got.end(), [](auto &a, auto &b) { return a.first > b.first || (a.first == b.first && a.second < b.second); });
+    double bad = got.size() < k ? 1 : 0;
+    for (uint32_t i = 0; i < k && !bad; i++) bad += got[i].second != order[i] || got[i].first != ref[order[i]];
+    if (k == 1) bad += ((uint32_t *)tokens.cpu)[3] != order[0] || seen2.cpu[order[0]] != 1;
+    return bad;
+}
+
 struct Case {
     const char *name;
     double tol;
@@ -193,6 +244,9 @@ int main(int argc, char **argv) {
         {"gemv_q4_swiglu_norm 106x5184", 1e-5, [](Gpu &g) { return test_gemv_q4(g, 106, 5184, kSwigluNorm); }},
         {"deltanet_fused x6 (double-buffered conv state)", 1e-5, [](Gpu &g) { return test_deltanet(g, 6); }},
         {"attention prep+partial+combine x300", 2e-3, [](Gpu &g) { return test_attention(g, 300); }},
+        {"penalty+topk k=20 (ties, seen)", 0, [](Gpu &g) { return test_topk(g, 20, 1.5f, 1.1f); }},
+        {"penalty+topk k=32 no penalty", 0, [](Gpu &g) { return test_topk(g, 32, 0.0f, 1.0f); }},
+        {"penalty+topk+argmax k=1", 0, [](Gpu &g) { return test_topk(g, 1, 1.5f, 1.0f); }},
     };
     int fails = 0, ran = 0;
     for (const Case &c : cases) {

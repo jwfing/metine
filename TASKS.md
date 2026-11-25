@@ -53,7 +53,7 @@
 - [x] T2.4 DeltaNet 解码内核。
 - [x] T2.5 全注意力解码内核与 KV 缓存。
 - [x] T2.6 GPU 解码前向（QwenGpu）：小算子并入相邻内核（RMSNorm 并入 GEMV 输入、残差并入 GEMV 输出、DeltaNet 卷积与递归合并）；逐层激活与 CPU 参考一致；调度数满足 A11。
-- [ ] T2.7 LM head 与 GPU argmax / top-k，贪心模式多步不回读。
+- [x] T2.7 LM head 与 GPU argmax / top-k，贪心模式多步不回读。
 - [ ] T2.8 解码循环零分配、命令预编码；tg128 ≥ 18.4 tok/s，提交开销 < 3%。
 - [ ] T2.9 3.5 bpw 速度优先档，≥ 23 tok/s。
 

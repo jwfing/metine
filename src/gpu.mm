@@ -19,7 +19,7 @@
 namespace {
 
 const uint32_t kMaxBindings = 16;
-const uint64_t kConstsBytes = 4 << 20;
+const uint64_t kConstsBytes = 32 << 20;
 
 void *keep(id o) { return (__bridge_retained void *)o; }
 

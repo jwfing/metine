@@ -174,26 +174,49 @@ int cmd_run(int argc, char **argv) {
     QwenGpu model(dir, (uint32_t)integer(a, "--ctx", "32768", 256, 262144));
     if (prompt.size() + (size_t)n_max > model.max_ctx) M5E_FAIL("prompt plus -n exceeds --ctx %u", model.max_ctx);
     Sampler sampler(sp);
+    const bool greedy = sp.temperature == 0, gpu_top = !greedy && sp.top_k >= 1 && sp.top_k <= 32;
+    M5E_LOG("sampling path: %s", greedy ? "gpu greedy" : gpu_top ? "gpu top-k" : "cpu full logits");
     double t0 = now();
     std::vector<float> logits(model.cfg.vocab);
+    std::vector<Candidate> top;
+    for (size_t i = 0; i + 1 < prompt.size(); i++) model.forward(prompt[i]);
     auto step = [&](int32_t t) {
-        const float *l = model.forward(t);
-        std::copy(l, l + model.cfg.vocab, logits.begin());
+        if (gpu_top) {
+            top = model.forward_top(t, (uint32_t)sp.top_k, sp.presence_penalty, sp.repetition_penalty);
+        } else {
+            const float *l = model.forward(t);
+            std::copy(l, l + model.cfg.vocab, logits.begin());
+        }
     };
-    for (int32_t t : prompt) step(t);
-    double t1 = now();
-    std::vector<int32_t> out;
+    std::vector<int32_t> out, pending;
     size_t printed = 0, forwards = 0;
+    int32_t last = prompt.back();
+    if (!greedy) step(last);
+    double t1 = now();
     while ((int)out.size() < n_max) {
-        int32_t id = sampler.sample(logits);
+        int32_t id;
+        if (greedy) {
+            if (pending.empty()) {
+                uint32_t n = (uint32_t)std::min(16, n_max - (int)out.size());
+                pending = model.greedy(last, n, sp.presence_penalty, sp.repetition_penalty);
+                forwards += n;
+                std::reverse(pending.begin(), pending.end());
+            }
+            id = pending.back();
+            pending.pop_back();
+        } else {
+            id = gpu_top ? sampler.sample_top(top) : sampler.sample(logits);
+            if (gpu_top) model.mark_seen(id);
+        }
         if (eos.count(id)) break;
         out.push_back(id);
+        last = id;
         std::string s = tok.decode(out);
         size_t done = complete_utf8(s);
         fwrite(s.data() + printed, 1, done - printed, stdout);
         fflush(stdout);
         printed = done;
-        if ((int)out.size() < n_max) {
+        if (!greedy && (int)out.size() < n_max) {
             step(id);
             forwards++;
         }
@@ -202,7 +225,9 @@ int cmd_run(int argc, char **argv) {
     std::string s = tok.decode(out);
     fwrite(s.data() + printed, 1, s.size() - printed, stdout);
     printf("\n");
-    M5E_LOG("prompt %zu tokens %.2f tok/s, generated %zu tokens", prompt.size(), prompt.size() / (t1 - t0), out.size());
+    size_t prefilled = greedy ? prompt.size() - 1 : prompt.size();
+    if (prefilled) M5E_LOG("prompt %zu tokens prefilled %.2f tok/s", prefilled, prefilled / (t1 - t0));
+    M5E_LOG("generated %zu tokens", out.size());
     if (forwards) M5E_LOG("decode %zu forwards %.2f tok/s", forwards, forwards / (t2 - t1));
     return 0;
 }
@@ -212,20 +237,23 @@ int cmd_bench(int argc, char **argv) {
     std::string dir = a.get("-m", "");
     if (dir.empty()) M5E_FAIL("bench needs -m <model_dir>");
     check_qwen(dir);
-    int np = (int)integer(a, "-p", "512", 1, 1 << 20), ng = (int)integer(a, "-n", "128", 1, 1 << 20);
+    int np = (int)integer(a, "-p", "512", 2, 1 << 20), ng = (int)integer(a, "-n", "128", 1, 1 << 20);
     QwenGpu model(dir, (uint32_t)((np + ng + 255) / 256 * 256));
     uint64_t bytes = 0;
     for (const Tensor &t : model.wf.tensors)
         if (t.name.rfind("embed.", 0) != 0) bytes += t.bytes;
     double t0 = now();
-    const float *logits = nullptr;
-    for (int i = 0; i < np; i++) logits = model.forward(1000 + i % 1000);
+    for (int i = 0; i + 1 < np; i++) model.forward(1000 + i % 1000);
     double t1 = now();
-    for (int i = 0; i < ng; i++)
-        logits = model.forward((int32_t)(std::max_element(logits, logits + model.cfg.vocab) - logits));
+    int32_t last = 1000 + (np - 1) % 1000;
+    for (int done = 0; done < ng;) {
+        uint32_t n = (uint32_t)std::min(ng - done, 256);
+        last = model.greedy(last, n, 0.0f, 1.0f).back();
+        done += (int)n;
+    }
     double t2 = now();
     double tg = ng / (t2 - t1), gbs = (double)bytes * tg / 1e9;
-    printf("pp%d\t%.2f tok/s\n", np, np / (t1 - t0));
+    printf("pp%d\t%.2f tok/s\n", np - 1, (np - 1) / (t1 - t0));
     printf("tg%d\t%.2f tok/s\n", ng, tg);
     printf("weights_per_token\t%.3f GB\n", bytes / 1e9);
     printf("bandwidth\t%.1f GB/s\t%.1f%% of %.1f GB/s\n", gbs, 100.0 * gbs / kPeakGBs, kPeakGBs);

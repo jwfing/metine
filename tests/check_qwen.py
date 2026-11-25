@@ -37,6 +37,12 @@ LOGITS.parent.mkdir(exist_ok=True)
 proc = subprocess.run([str(DUMP), BACKEND, str(WEIGHTS), str(LOGITS), str(N_GEN)], input=" ".join(map(str, prompt)).encode(),
                       capture_output=True, check=True)
 got_ids = [int(x) for x in proc.stdout.decode().split()]
+if BACKEND == "gpu-greedy":
+    match = next((i for i, (a, b) in enumerate(zip(got_ids, ref_ids)) if a != b), len(ref_ids))
+    ok = len(got_ids) == N_GEN and match == N_GEN
+    print(f"greedy tokens identical (on-GPU argmax, 16-step chunks): {match}/{N_GEN}")
+    print("OK" if ok else "FAIL")
+    sys.exit(0 if ok else 1)
 got_first = np.fromfile(LOGITS, dtype=np.float32)
 LOGITS.unlink()
 

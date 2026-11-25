@@ -29,6 +29,11 @@ std::vector<Candidate> Sampler::distribution(std::vector<float> logits) const {
     size_t k = params.top_k > 0 ? std::min<size_t>((size_t)params.top_k, c.size()) : c.size();
     std::partial_sort(c.begin(), c.begin() + (long)k, c.end(), by_logit);
     c.resize(k);
+    return finish(c);
+}
+
+std::vector<Candidate> Sampler::finish(std::vector<Candidate> c) const {
+    size_t k = c.size();
     double t = params.temperature, mx = (double)c[0].p / t, sum = 0;
     std::vector<double> pr(k);
     for (size_t i = 0; i < k; i++) sum += pr[i] = std::exp((double)c[i].p / t - mx);
@@ -59,6 +64,13 @@ int32_t Sampler::pick(const std::vector<Candidate> &dist, double u) const {
         if (u < cum) return c.id;
     }
     return dist.back().id;
+}
+
+int32_t Sampler::sample_top(const std::vector<Candidate> &top) {
+    std::vector<Candidate> d = finish(top);
+    int32_t id = pick(d, std::uniform_real_distribution<double>(0.0, 1.0)(rng));
+    seen.push_back(id);
+    return id;
 }
 
 int32_t Sampler::sample(const std::vector<float> &logits) {
