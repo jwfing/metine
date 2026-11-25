@@ -9,12 +9,13 @@ struct MixParams {
 };
 
 kernel void ink_mix(device const float *slots [[buffer(0)]], device const float *queries [[buffer(1)]], device float *out [[buffer(2)]],
-                    constant MixParams &p [[buffer(3)]], uint2 tg [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]],
-                    uint2 ntg [[threads_per_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+                    constant MixParams &p [[buffer(3)]], uint2 tg [[threadgroup_position_in_grid]], uint2 ngrid [[threadgroups_per_grid]],
+                    uint t [[thread_index_in_threadgroup]], uint2 ntg [[threads_per_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+                    uint lane [[thread_index_in_simdgroup]]) {
     threadgroup float red[32][16];
-    const uint nt = ntg.x;
+    const uint nt = ntg.x, ns = ngrid.x / p.nq, qn = tg.x / ns, slice = (p.h + ns - 1) / ns;
     const uint tok = tg.y / p.layers, l = tg.y % p.layers;
-    const ulong qi = (ulong)(l * p.nq + tg.x) * p.h, oi = (ulong)((tok * p.layers + l) * p.nq + tg.x) * p.h;
+    const ulong qi = (ulong)(l * p.nq + qn) * p.h, oi = (ulong)((tok * p.layers + l) * p.nq + qn) * p.h;
     device const float *q = queries + qi;
     float ss[8], dq[8];
     for (uint s = 0; s < 8; s++) ss[s] = 0, dq[s] = 0;
@@ -40,7 +41,7 @@ kernel void ink_mix(device const float *slots [[buffer(0)]], device const float 
         mx = max(mx, w[s]);
     }
     for (uint s = 0; s < p.n; s++) sum += w[s] = exp(w[s] - mx);
-    for (uint i = t; i < p.h; i += nt) {
+    for (uint i = tg.x % ns * slice + t; i < min(p.h, (tg.x % ns + 1) * slice); i += nt) {
         float o = 0;
         for (uint s = 0; s < p.n; s++) o += w[s] / sum * inv[s] * slots[((ulong)p.idx[s] * p.tmax + tok) * p.h + i];
         out[oi + i] = o;
