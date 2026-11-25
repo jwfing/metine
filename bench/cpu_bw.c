@@ -1,4 +1,4 @@
-#include <arm_neon.h>
+#include "cpu_read.h"
 #include <pthread.h>
 #include <pthread/qos.h>
 #include <stdio.h>
@@ -27,16 +27,11 @@ static void *read_worker(void *p) {
         exit(1);
     }
     const unsigned char *b = g_buf + (size_t)w->id * g_per;
-    uint8x16_t s0 = vdupq_n_u8(0), s1 = s0, s2 = s0, s3 = s0;
+    w->sum = 0;
     for (int r = 0; r < PASSES; r++) {
-        for (size_t i = 0; i + 64 <= g_per; i += 64) {
-            s0 = veorq_u8(s0, vld1q_u8(b + i));
-            s1 = veorq_u8(s1, vld1q_u8(b + i + 16));
-            s2 = veorq_u8(s2, vld1q_u8(b + i + 32));
-            s3 = veorq_u8(s3, vld1q_u8(b + i + 48));
-        }
+        w->sum ^= cpu_read_range(b, g_per);
+        __asm__ volatile("" ::: "memory");
     }
-    w->sum = vgetq_lane_u64(vreinterpretq_u64_u8(veorq_u8(veorq_u8(s0, s1), veorq_u8(s2, s3))), 0);
     return NULL;
 }
 

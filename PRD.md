@@ -180,7 +180,7 @@ CLI / HTTP 服务（OpenAI 兼容）
 ### 5.4 CPU 的角色
 
 - 主路径上：分词、采样、命令编码（加载时预编码，运行时只改参数）。
-- 待实验：GPU 验证时，CPU 能否并行做下一轮起草或 LM head 的 top-k。两边共用同一条内存总线，可能互相拖慢，M0 实测后决定。
+- 决定（T0.6 实测，[bench/hw.md](./bench/hw.md)）：CPU 不参与起草，也不做 LM head 或 top-k。GPU 与 CPU 同时读内存时总带宽封顶约 290 GB/s，CPU 每读 1 GB/s，GPU 就少约 1 GB/s；起草与 LM head 都要读权重，放到 CPU 上只会拖慢 GPU。CPU 只做不读权重的工作（分词、采样、命令编码）。
 
 ### 5.5 正确性
 
