@@ -62,5 +62,28 @@ int main() {
         }
         printf("| from position 0 | %u | %.2f | %.3f |\n", M, best * 1e3, best * 16e3 / M);
     }
+    printf("\n| deltanet prefill | tokens | ms per layer | ms per token (48 layers) |\n|---|---|---|---|\n");
+    for (uint32_t M : {512u, 2048u}) {
+        const uint32_t C = 10240, P = 16480, HV = 48;
+        GpuBuf proj = gpu.alloc_buffer((uint64_t)M * P * 4), cw = gpu.alloc_buffer(C * 4 * 4), cs0 = gpu.alloc_buffer(3 * C * 4),
+               cs1 = gpu.alloc_buffer(3 * C * 4), sa = gpu.alloc_buffer(HV * 4), dt = gpu.alloc_buffer(HV * 4), gw = gpu.alloc_buffer(128 * 4),
+               st0 = gpu.alloc_buffer((uint64_t)HV * 128 * 128 * 4), st1 = gpu.alloc_buffer((uint64_t)HV * 128 * 128 * 4),
+               y = gpu.alloc_buffer((uint64_t)M * HV * 128 * 4);
+        for (uint64_t i = 0; i < proj.bytes / 4; i++) ((float *)proj.cpu)[i] = (float)(rng() % 2001) / 1000.0f - 1.0f;
+        for (uint64_t i = 0; i < cw.bytes / 4; i++) ((float *)cw.cpu)[i] = 0.1f;
+        for (uint32_t i = 0; i < HV; i++) ((float *)sa.cpu)[i] = -0.05f;
+        struct {
+            uint32_t channels, hk, hv, z_off, b_off, a_off, tiled;
+            float eps;
+            uint32_t nb, stride, write_y;
+        } p{C, 16, HV, C, 16384, 16432, 0, 1e-6f, M, P, 1};
+        double best = 1e30;
+        for (int r = 0; r < 3; r++) {
+            gpu.begin();
+            gpu.dispatch("deltanet_fused", HV, 1, 512, {proj.addr, cw.addr, cs0.addr, cs1.addr, sa.addr, dt.addr, gw.addr, st0.addr, y.addr, st1.addr}, &p, sizeof(p));
+            best = std::min(best, gpu.end_and_wait());
+        }
+        printf("| sequential in-kernel | %u | %.2f | %.3f |\n", M, best * 1e3, best * 48e3 / M);
+    }
     return 0;
 }

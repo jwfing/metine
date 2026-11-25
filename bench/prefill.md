@@ -61,3 +61,23 @@
 | 2048 | 44.94 | 0.351 |
 
 pp2048 目标 520 tok/s 对应每 token 1.92 ms，注意力占 0.35 ms。
+
+## DeltaNet 预填充（T4.3）
+
+### 实测：核内顺序递归
+
+`deltanet_fused` 在核内按 token 顺序递归，递归状态整段留在寄存器里，每段只读写一次（T3.2 起已支持任意 nb）。`build/gemm_q4_bench` 尾部，每层 48 个 value 头，每头一个 512 线程的线程组：
+
+| token 数 | 每层 ms | 每 token ms（48 层） |
+|---|---|---|
+| 512 | 2.09 | 0.196 |
+| 2048 | 8.58 | 0.201 |
+
+正确性：`kernel_test` 的 “deltanet_fused 300 tokens/call x2”，与 CPU 参考逐 token 递归相比最大相对误差 5.9e-7。
+
+### 分块并行形式（PRD 4.4 第 4 条）：未实现
+
+Gated DeltaNet 的分块形式（块长 C、UT 变换）：每块每头 5 个 C × C × 128 与 3 个 C × 128 × 128 的矩阵乘，C = 64 时每 token 每头约 9 万次乘加，48 头 × 48 层约 0.45 GFLOP/token，与顺序递归运算量同一量级；收益来自矩阵单元。
+
+- 按 T0.3 的 `simdgroup_matrix`（fp16 输入）5.9 TFLOP/s 估算约 0.076 ms/token，比现有 0.20 ms/token 少约 0.12 ms（DeltaNet 时间的约 60%，预填充每 token 时间的约 4%）；块内乘积（KKᵀ、QKᵀ、注意力 × V′、T·(βK)、T·(βV)）不碰跨块状态，可走 `matmul2d` fp16 进一步加速。跨块状态按常见实现保留 fp32，只把 W·S、Q·S 的操作数取半精度；该做法的误差本条未测。fp32 `simdgroup_matrix` 的吞吐本项目未测。
+- 本条未实现分块形式，预填充暂用核内顺序递归；预填充前向（T4.4）按段调用 `deltanet_fused`（nb = 段长）。

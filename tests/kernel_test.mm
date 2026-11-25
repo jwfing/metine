@@ -501,6 +501,7 @@ int main(int argc, char **argv) {
         {"mtp_prep 3000 (strided tail)", 1e-5, [](Gpu &g) { return test_mtp_prep(g, 3000); }},
         {"deltanet_fused 3 tokens/call x4", 1e-5, [](Gpu &g) { return test_deltanet(g, 4, false, 3); }},
         {"deltanet_fused 8 tokens/call x2 tiled", 1e-5, [](Gpu &g) { return test_deltanet(g, 2, true, 8); }},
+        {"deltanet_fused 300 tokens/call x2 (prefill chunk)", 1e-5, [](Gpu &g) { return test_deltanet(g, 2, false, 300); }},
         {"deltanet_fused x6 tiled heads", 1e-5, [](Gpu &g) { return test_deltanet(g, 6, true); }},
         {"attention prep+partial+combine x300", 2e-3, [](Gpu &g) { return test_attention(g, 300); }},
         {"attn_prefill 37 rows from position 0", 2e-3, [](Gpu &g) { return test_attn_prefill(g, 0, 37); }},
