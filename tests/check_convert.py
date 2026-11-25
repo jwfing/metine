@@ -10,6 +10,7 @@ sys.path.insert(0, str(ROOT / "third_party/llama.cpp/gguf-py"))
 from gguf import GGUFReader
 
 MLX = ROOT / "models/mlx-community__Qwen3.8-27B-4bit"
+MTP = ROOT / "models/mlx-community__Qwen3.8-27B-MTP-4bit"
 GGUF = ROOT / "models/ISTA-DASLab__Qwen3.8-27B-GSQ-RCO-GGUF/Qwen3.8-27B-GSQ-RCO-IQ3_S.gguf"
 MODE = sys.argv[1] if len(sys.argv) > 1 else "mlx"
 DST = ROOT / ("models/qwen3.8-27b-m5w" if MODE == "mlx" else "models/qwen3.8-27b-iq3s-m5w")
@@ -46,6 +47,8 @@ bad = 0
 raws, conv, negexp, fused = {}, {}, {}, {}
 if MODE == "mlx":
     src, _, _ = tensors(sorted(MLX.glob("model-*.safetensors")))
+    mtp, _, _ = tensors([MTP / "model.safetensors"])
+    src.update({"mtp." + k: v for k, v in mtp.items()})
     m = "language_model.model."
     fused = {"embed": [m + "embed_tokens"], "lm_head": ["language_model.lm_head"]}
     conv["final_norm"] = m + "norm.weight"
@@ -66,6 +69,14 @@ if MODE == "mlx":
             fused[q + "attn_in"] = [a + "q_proj", a + "k_proj", a + "v_proj"]
             fused[q + "attn_out"] = [a + "o_proj"]
             conv.update({q + "q_norm": a + "q_norm.weight", q + "k_norm": a + "k_norm.weight"})
+    a = "mtp.layers.0."
+    fused.update({"mtp.fc": ["mtp.fc"], "mtp.gate_up": [a + "mlp.gate_proj", a + "mlp.up_proj"], "mtp.down": [a + "mlp.down_proj"],
+                  "mtp.attn_in": [a + "self_attn.q_proj", a + "self_attn.k_proj", a + "self_attn.v_proj"],
+                  "mtp.attn_out": [a + "self_attn.o_proj"]})
+    conv.update({"mtp.enorm": "mtp.pre_fc_norm_embedding.weight", "mtp.hnorm": "mtp.pre_fc_norm_hidden.weight",
+                 "mtp.norm": "mtp.norm.weight", "mtp.in_norm": a + "input_layernorm.weight",
+                 "mtp.post_norm": a + "post_attention_layernorm.weight", "mtp.q_norm": a + "self_attn.q_norm.weight",
+                 "mtp.k_norm": a + "self_attn.k_norm.weight"})
     want_layout = "grouped"
 else:
     reader = GGUFReader(str(GGUF))

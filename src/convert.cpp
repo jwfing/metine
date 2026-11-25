@@ -117,10 +117,30 @@ void copy_files(const std::string &src, const std::string &dst) {
     }
 }
 
-void convert_mlx(const std::string &src, const std::string &dst) {
+void convert_mlx(const std::string &src, const std::string &dst, const std::string &mtp_dir) {
     QwenConfig c = load_qwen_config(src);
     WeightFile wf = load_weights(src);
     Writer w(wf);
+    std::unique_ptr<WeightFile> mtp;
+    if (!mtp_dir.empty()) {
+        if (json_parse_file(mtp_dir + "/config.json").at("model_type").as_string() != "qwen3_5_mtp")
+            M5E_FAIL("convert: %s is not a qwen3_5_mtp model", mtp_dir.c_str());
+        mtp = std::make_unique<WeightFile>(load_weights(mtp_dir));
+        for (const Tensor &x : mtp->tensors) w.by["mtp." + x.name] = &x;
+        w.quant("mtp.fc", {"mtp.fc"});
+        w.f32("mtp.enorm", "mtp.pre_fc_norm_embedding.weight");
+        w.f32("mtp.hnorm", "mtp.pre_fc_norm_hidden.weight");
+        w.f32("mtp.norm", "mtp.norm.weight");
+        const std::string p = "mtp.layers.0.", a = p + "self_attn.";
+        w.f32("mtp.in_norm", p + "input_layernorm.weight");
+        w.f32("mtp.post_norm", p + "post_attention_layernorm.weight");
+        w.quant("mtp.gate_up", {p + "mlp.gate_proj", p + "mlp.up_proj"});
+        w.quant("mtp.down", {p + "mlp.down_proj"});
+        w.quant("mtp.attn_in", {a + "q_proj", a + "k_proj", a + "v_proj"});
+        w.quant("mtp.attn_out", {a + "o_proj"});
+        w.f32("mtp.q_norm", a + "q_norm.weight");
+        w.f32("mtp.k_norm", a + "k_norm.weight");
+    }
     const std::string m = "language_model.model.";
     w.quant("embed", {m + "embed_tokens"});
     w.quant("lm_head", {"language_model.lm_head"});
@@ -239,10 +259,12 @@ void convert_gguf(const std::string &src, const std::string &hf, const std::stri
 
 }
 
-void convert_qwen(const std::string &src, const std::string &dst, const std::string &hf_dir) {
-    std::string cfg_dir = hf_dir.empty() ? src : hf_dir;
+void convert_qwen(const std::string &src, const std::string &dst, const std::string &extra) {
+    bool gguf = src.size() > 5 && src.compare(src.size() - 5, 5, ".gguf") == 0;
+    if (gguf && extra.empty()) M5E_FAIL("convert: a gguf source needs the HF config directory as third argument");
+    std::string cfg_dir = gguf ? extra : src;
     if (json_parse_file(cfg_dir + "/config.json").at("model_type").as_string() != "qwen3_5")
         M5E_FAIL("convert: %s is not a qwen3_5 model", cfg_dir.c_str());
-    if (hf_dir.empty()) convert_mlx(src, dst);
-    else convert_gguf(src, hf_dir, dst);
+    if (gguf) convert_gguf(src, extra, dst);
+    else convert_mlx(src, dst, extra);
 }

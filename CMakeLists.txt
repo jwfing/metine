@@ -97,3 +97,10 @@ if(EXISTS ${LLAMA_DIR}/build/bin/libllama.dylib)
     ${LLAMA_DIR}/build/bin/libggml-base.dylib)
   set_target_properties(llama_dump PROPERTIES BUILD_RPATH ${LLAMA_DIR}/build/bin)
 endif()
+
+add_executable(mtp_accept bench/mtp_accept.cpp src/json.cpp src/weights.cpp src/dequant.cpp src/qwen_ref.cpp src/qwen_gpu.cpp
+  src/gpu.mm src/tokenizer.mm src/chat.cpp)
+add_dependencies(mtp_accept m5e_metallib)
+target_compile_options(mtp_accept PRIVATE $<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>)
+target_compile_definitions(mtp_accept PRIVATE M5E_METALLIB="${CMAKE_BINARY_DIR}/m5e.metallib")
+target_link_libraries(mtp_accept "-framework Accelerate" "-framework Metal" "-framework Foundation")

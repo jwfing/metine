@@ -271,7 +271,7 @@ void usage() {
                     "  m5e run -m <m5w_dir> -p <prompt> [--raw] [--no-think] [--effort xhigh|medium|low] [-n N] [--ctx N]\n"
                     "          [--temp T] [--top-k K] [--top-p P] [--min-p P] [--presence X] [--repeat X] [--seed S]\n"
                     "  m5e bench -m <m5w_dir> [-p N] [-n N]\n"
-                    "  m5e convert <mlx_model_dir> <out_dir>\n"
+                    "  m5e convert <mlx_model_dir> <out_dir> [mlx_mtp_dir]\n"
                     "  m5e convert <model.gguf> <out_dir> <hf_config_dir>\n");
     exit(1);
 }

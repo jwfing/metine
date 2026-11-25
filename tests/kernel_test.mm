@@ -188,6 +188,32 @@ double test_swiglu(Gpu &gpu, uint32_t n) {
     return max_rel_err(xf, ref);
 }
 
+double test_mtp_prep(Gpu &gpu, uint32_t h) {
+    std::mt19937 rng(19);
+    std::normal_distribution<float> nd(0.f, 1.f);
+    GpuBuf e = gpu.alloc_buffer(h * 4), x = gpu.alloc_buffer(h * 4), xw = gpu.alloc_buffer(h * 4), en = gpu.alloc_buffer(h * 4),
+           hn = gpu.alloc_buffer(h * 4), cat = gpu.alloc_buffer(2 * h * 4);
+    std::vector<float> ef(h), xf(h), xwf(h), enf(h), hnf(h), ref(2 * h), tmp(h);
+    for (uint32_t i = 0; i < h; i++) {
+        ef[i] = ((float *)e.cpu)[i] = 0.05f * nd(rng);
+        xf[i] = ((float *)x.cpu)[i] = 3.0f * nd(rng);
+        xwf[i] = ((float *)xw.cpu)[i] = 1.0f + 0.2f * nd(rng);
+        enf[i] = ((float *)en.cpu)[i] = 1.0f + 0.2f * nd(rng);
+        hnf[i] = ((float *)hn.cpu)[i] = 1.0f + 0.2f * nd(rng);
+    }
+    rms_norm(ef.data(), enf.data(), (int)h, 1e-6f, ref.data());
+    rms_norm(xf.data(), xwf.data(), (int)h, 1e-6f, tmp.data());
+    rms_norm(tmp.data(), hnf.data(), (int)h, 1e-6f, ref.data() + h);
+    struct {
+        uint32_t h;
+        float eps;
+    } p{h, 1e-6f};
+    gpu.begin();
+    gpu.dispatch("mtp_prep", 1, 1, 1024, {e.addr, x.addr, xw.addr, en.addr, hn.addr, cat.addr}, &p, sizeof(p));
+    gpu.end_and_wait();
+    return max_rel_err((const float *)cat.cpu, ref);
+}
+
 double test_deltanet(Gpu &gpu, int steps, bool tiled) {
     const int C = 10240, K = 4, Hk = 16, Hv = 48, Dk = 128, Dv = 128, P = 16480;
     struct {
@@ -345,6 +371,8 @@ int main(int argc, char **argv) {
         {"gemv_q4_swiglu_norm 106x5184", 1e-5, [](Gpu &g) { return test_gemv_q4(g, 106, 5184, kSwigluNorm); }},
         {"deltanet_fused x6 (double-buffered conv state)", 1e-5, [](Gpu &g) { return test_deltanet(g, 6, false); }},
         {"swiglu 17408 (partial group)", 1e-6, [](Gpu &g) { return test_swiglu(g, 17408 + 77); }},
+        {"mtp_prep 5120", 1e-5, [](Gpu &g) { return test_mtp_prep(g, 5120); }},
+        {"mtp_prep 3000 (strided tail)", 1e-5, [](Gpu &g) { return test_mtp_prep(g, 3000); }},
         {"deltanet_fused x6 tiled heads", 1e-5, [](Gpu &g) { return test_deltanet(g, 6, true); }},
         {"attention prep+partial+combine x300", 2e-3, [](Gpu &g) { return test_attention(g, 300); }},
         {"penalty+topk k=20 (ties, seen)", 0, [](Gpu &g) { return test_topk(g, 20, 1.5f, 1.1f); }},

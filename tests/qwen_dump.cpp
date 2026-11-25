@@ -56,13 +56,53 @@ static int run_greedy(QwenGpu &m, int n_gen) {
     return 0;
 }
 
+static void write_logits(const char *path, const float *l, size_t n) {
+    FILE *f = fopen(path, "wb");
+    if (!f || fwrite(l, 4, n, f) != n || fclose(f) != 0) M5E_FAIL("cannot write %s", path);
+}
+
+static int run_mtp(bool gpu, int argc, char **argv) {
+    std::vector<int32_t> prompt;
+    int32_t id;
+    while (std::cin >> id) prompt.push_back(id);
+    int k = atoi(argv[4]);
+    if (prompt.size() < 2 || k < 1) M5E_FAIL("mtp dump needs >= 2 prompt tokens and k >= 1");
+    std::vector<int32_t> out;
+    if (gpu) {
+        auto m = std::make_unique<QwenGpu>(argv[2], 4096);
+        for (size_t i = 0; i + 1 < prompt.size(); i++) m->forward(prompt[i], nullptr, prompt[i + 1]);
+        out = m->greedy_draft(prompt.back(), (uint32_t)k);
+        write_logits(argv[3], (const float *)m->mtp_logits.cpu, (size_t)m->cfg.vocab);
+    } else {
+        if (argc != 6) M5E_FAIL("ref-mtp needs the MTP directory as fifth argument");
+        QwenRef m(argv[2], argv[5]);
+        auto argmax = [](const std::vector<float> &l) { return (int32_t)(std::max_element(l.begin(), l.end()) - l.begin()); };
+        for (size_t i = 0; i + 1 < prompt.size(); i++) {
+            m.forward(prompt[i]);
+            m.mtp_forward(prompt[i + 1], (int)i, false);
+        }
+        out.push_back(argmax(m.forward(prompt.back())));
+        int slot = (int)prompt.size() - 1;
+        std::vector<float> l = m.mtp_forward(out.back(), slot, false);
+        for (int j = 1; j <= k; j++) {
+            out.push_back(argmax(l));
+            if (j < k) l = m.mtp_forward(out.back(), slot + j, true);
+        }
+        write_logits(argv[3], l.data(), l.size());
+    }
+    for (int32_t t : out) printf("%d\n", t);
+    return 0;
+}
+
 int main(int argc, char **argv) {
+    if ((argc == 5 || argc == 6) && (strcmp(argv[1], "gpu-mtp") == 0 || strcmp(argv[1], "ref-mtp") == 0))
+        return run_mtp(argv[1][0] == 'g', argc, argv);
     if (argc == 5 && strcmp(argv[1], "gpu-greedy") == 0) {
         auto m = std::make_unique<QwenGpu>(argv[2], 4096);
         return run_greedy(*m, atoi(argv[4]));
     }
     if (argc != 5 && argc != 6)
-        M5E_FAIL("usage: qwen_dump <ref|gpu|gpu-greedy> <model_dir> <logits_out> <n_gen> [layers_out]  (stdin: prompt ids)");
+        M5E_FAIL("usage: qwen_dump <ref|gpu|gpu-greedy|ref-mtp|gpu-mtp> <model_dir> <logits_out> <n_gen|k> [layers_out|mtp_dir]  (stdin: prompt ids)");
     if (strcmp(argv[1], "ref") == 0) {
         QwenRef m(argv[2]);
         return run(m, [](QwenRef &mm, int32_t t, std::vector<float> *l) { return mm.forward(t, l); }, argc, argv);

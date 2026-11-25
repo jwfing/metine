@@ -31,17 +31,26 @@ struct QwenGpu {
     GpuBuf x, proj, lin_y, ffn, q, part, att, logits, tokens, seen, top;
     uint32_t pos = 0;
     bool tiled = false;
+    bool has_mtp = false;
+    Layer mtp;
+    QMat mtp_fc;
+    const Tensor *mtp_enorm = nullptr, *mtp_hnorm = nullptr, *mtp_norm = nullptr;
+    GpuBuf e, cat, mtp_x, mtp_logits, draft_seen;
 
     QwenGpu(const std::string &m5w_dir, uint32_t max_ctx);
-    const float *forward(int32_t token, std::vector<float> *layer_out = nullptr);
+    const float *forward(int32_t token, std::vector<float> *layer_out = nullptr, int32_t next = -1);
     const std::vector<Candidate> &forward_top(int32_t token, uint32_t k, float presence, float repetition);
     const std::vector<int32_t> &greedy(int32_t token, uint32_t n, float presence, float repetition);
+    const std::vector<int32_t> &greedy_draft(int32_t token, uint32_t k);
     void mark_seen(int32_t token);
 
 private:
     std::vector<Candidate> top_out;
     std::vector<int32_t> greedy_out;
+    void encode_embed(uint32_t slot, uint64_t out);
+    void encode_layer(Layer &L, uint64_t xa, uint32_t p);
     void encode_step(uint32_t slot, std::vector<float> *layer_out);
+    void encode_mtp(uint32_t slot, uint32_t p, bool chain, bool draft);
     void gemv(const char *mode, const QMat &m, uint64_t in, uint64_t out, const Tensor *norm);
-    void encode_top(uint32_t k, float presence, float repetition);
+    void encode_top(uint64_t logits_addr, uint32_t k, float presence, float repetition);
 };

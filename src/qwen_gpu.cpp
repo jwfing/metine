@@ -32,6 +32,11 @@ struct EmbedParams {
     uint32_t k, slot;
 };
 
+struct MtpPrepParams {
+    uint32_t h;
+    float eps;
+};
+
 struct SampleParams {
     uint32_t vocab, k, groups, slot;
     float presence, repetition;
@@ -126,6 +131,24 @@ QwenGpu::QwenGpu(const std::string &dir, uint32_t max_ctx_)
             M5E_FAIL("qwen gpu: layer %d ffn shapes do not match config", i);
         max_proj = std::max(max_proj, rows);
     }
+    has_mtp = by.count("mtp.fc.weight") != 0;
+    if (has_mtp) {
+        mtp_fc = mat("mtp.fc");
+        mtp_enorm = get("mtp.enorm");
+        mtp_hnorm = get("mtp.hnorm");
+        mtp_norm = get("mtp.norm");
+        mtp.in_norm = get("mtp.in_norm");
+        mtp.post_norm = get("mtp.post_norm");
+        mtp.ffn_in = stage({"mtp.gate_up"});
+        mtp.down = mat("mtp.down");
+        mtp.proj_in = stage({"mtp.attn_in"});
+        mtp.proj_out = mat("mtp.attn_out");
+        mtp.q_norm = get("mtp.q_norm");
+        mtp.k_norm = get("mtp.k_norm");
+        if (mtp_fc.k != 2 * (uint32_t)c.hidden || mtp_fc.rows != (uint32_t)c.hidden ||
+            mtp.proj_in[0].rows != (uint32_t)((2 * c.heads + 2 * c.kv_heads) * c.head_dim))
+            M5E_FAIL("qwen gpu: mtp shapes do not match config");
+    }
     gpu.map_weights(wf, UINT64_MAX);
     const uint64_t H = (uint64_t)c.hidden;
     x = gpu.alloc_buffer(H * 4);
@@ -140,6 +163,15 @@ QwenGpu::QwenGpu(const std::string &dir, uint32_t max_ctx_)
     seen = gpu.alloc_buffer((uint64_t)c.vocab);
     memset(seen.cpu, 0, seen.bytes);
     top = gpu.alloc_buffer((uint64_t)kTopGroups * kTopMax * 8);
+    if (has_mtp) {
+        e = gpu.alloc_buffer(H * 4);
+        cat = gpu.alloc_buffer(2 * H * 4);
+        mtp_x = gpu.alloc_buffer(H * 4);
+        mtp_logits = gpu.alloc_buffer((uint64_t)c.vocab * 4);
+        draft_seen = gpu.alloc_buffer((uint64_t)c.vocab);
+        mtp.kcache = gpu.alloc_buffer((uint64_t)c.kv_heads * max_ctx * c.head_dim * 2);
+        mtp.vcache = gpu.alloc_buffer((uint64_t)c.kv_heads * max_ctx * c.head_dim * 2);
+    }
     for (Layer &L : layers) {
         if (L.linear) {
             for (GpuBuf &b : L.conv_state) {
@@ -155,7 +187,7 @@ QwenGpu::QwenGpu(const std::string &dir, uint32_t max_ctx_)
     }
     top_out.reserve((size_t)kTopGroups * kTopMax);
     greedy_out.reserve(kMaxSteps);
-    M5E_LOG("qwen gpu: %d layers, max_ctx %u", c.layers, max_ctx);
+    M5E_LOG("qwen gpu: %d layers, max_ctx %u, mtp %s", c.layers, max_ctx, has_mtp ? "yes" : "no");
 }
 
 void QwenGpu::mark_seen(int32_t token) {
@@ -164,7 +196,7 @@ void QwenGpu::mark_seen(int32_t token) {
 }
 
 void QwenGpu::gemv(const char *mode, const QMat &m, uint64_t in, uint64_t out, const Tensor *norm) {
-    std::string kernel = "gemv_" + m.type + "_" + mode;
+    std::string kernel = "gemv_" + m.type + (*mode ? std::string("_") + mode : "");
     bool swiglu_norm = !strcmp(mode, "swiglu_norm");
     GemvParams p{swiglu_norm ? m.rows / 2 : m.rows, m.k, cfg.eps};
     uint32_t groups = (p.rows + 7) / 8;
@@ -178,65 +210,71 @@ void QwenGpu::gemv(const char *mode, const QMat &m, uint64_t in, uint64_t out, c
     }
 }
 
-void QwenGpu::encode_step(uint32_t slot, std::vector<float> *layer_out) {
-    const QwenConfig &c = cfg;
-    if (pos >= max_ctx) M5E_FAIL("qwen gpu: context full (%u tokens)", max_ctx);
-    const uint32_t H = (uint32_t)c.hidden, lin_c = (uint32_t)(2 * c.lin_k_heads * c.lin_k_dim + c.lin_v_heads * c.lin_v_dim);
+void QwenGpu::encode_embed(uint32_t slot, uint64_t out) {
+    const uint32_t H = (uint32_t)cfg.hidden;
     EmbedParams ep{H, slot};
     if (embed.sb)
-        gpu.dispatch("embed_q4", (H / 8 + 255) / 256, 1, 256,
-                     {gpu.addr(*embed.w), gpu.addr(*embed.sb), x.addr, tokens.addr}, &ep, sizeof(ep));
+        gpu.dispatch("embed_q4", (H / 8 + 255) / 256, 1, 256, {gpu.addr(*embed.w), gpu.addr(*embed.sb), out, tokens.addr}, &ep,
+                     sizeof(ep));
     else
-        gpu.dispatch(("embed_" + embed.type).c_str(), (H / 32 + 255) / 256, 1, 256, {gpu.addr(*embed.w), x.addr, tokens.addr},
-                     &ep, sizeof(ep));
+        gpu.dispatch(("embed_" + embed.type).c_str(), (H / 32 + 255) / 256, 1, 256, {gpu.addr(*embed.w), out, tokens.addr}, &ep,
+                     sizeof(ep));
     gpu.barrier();
-    for (int li = 0; li < c.layers; li++) {
-        Layer &L = layers[li];
-        for (const QMat &m : L.proj_in) gemv("norm", m, x.addr, proj.addr, L.in_norm);
+}
+
+void QwenGpu::encode_layer(Layer &L, uint64_t xa, uint32_t p) {
+    const QwenConfig &c = cfg;
+    const uint32_t lin_c = (uint32_t)(2 * c.lin_k_heads * c.lin_k_dim + c.lin_v_heads * c.lin_v_dim);
+    for (const QMat &m : L.proj_in) gemv("norm", m, xa, proj.addr, L.in_norm);
+    gpu.barrier();
+    if (L.linear) {
+        DeltaNetParams dp{lin_c, (uint32_t)c.lin_k_heads, (uint32_t)c.lin_v_heads, lin_c,
+                          lin_c + (uint32_t)(c.lin_v_heads * c.lin_v_dim),
+                          lin_c + (uint32_t)(c.lin_v_heads * c.lin_v_dim + c.lin_v_heads), tiled, c.eps};
+        const GpuBuf &cin = L.conv_state[p % 2], &cout = L.conv_state[(p + 1) % 2];
+        gpu.dispatch("deltanet_fused", c.lin_v_heads, 1, 4 * c.lin_v_dim,
+                     {proj.addr, gpu.addr(*L.conv), cin.addr, cout.addr, gpu.addr(*L.ssm_a), gpu.addr(*L.dt_bias),
+                      gpu.addr(*L.gnorm), L.ssm.addr, lin_y.addr},
+                     &dp, sizeof(dp));
         gpu.barrier();
-        if (L.linear) {
-            DeltaNetParams dp{lin_c, (uint32_t)c.lin_k_heads, (uint32_t)c.lin_v_heads, lin_c,
-                              lin_c + (uint32_t)(c.lin_v_heads * c.lin_v_dim),
-                              lin_c + (uint32_t)(c.lin_v_heads * c.lin_v_dim + c.lin_v_heads), tiled, c.eps};
-            const GpuBuf &cin = L.conv_state[pos % 2], &cout = L.conv_state[(pos + 1) % 2];
-            gpu.dispatch("deltanet_fused", c.lin_v_heads, 1, 4 * c.lin_v_dim,
-                         {proj.addr, gpu.addr(*L.conv), cin.addr, cout.addr, gpu.addr(*L.ssm_a), gpu.addr(*L.dt_bias),
-                          gpu.addr(*L.gnorm), L.ssm.addr, lin_y.addr},
-                         &dp, sizeof(dp));
-            gpu.barrier();
-            gemv("add", L.proj_out, lin_y.addr, x.addr, nullptr);
-            gpu.barrier();
-        } else {
-            AttnParams ap{(uint32_t)c.heads, (uint32_t)c.kv_heads, (uint32_t)c.rope_dims, pos, max_ctx,
-                          max_ctx / kChunk, c.eps, c.rope_theta, 1.0f / std::sqrt((float)c.head_dim)};
-            gpu.dispatch("attn_prep", c.heads + c.kv_heads, 1, c.head_dim,
-                         {proj.addr, gpu.addr(*L.q_norm), gpu.addr(*L.k_norm), q.addr, L.kcache.addr, L.vcache.addr}, &ap,
-                         sizeof(ap));
-            gpu.barrier();
-            gpu.dispatch("attn_partial", c.kv_heads, (pos + kChunk) / kChunk, 128,
-                         {q.addr, L.kcache.addr, L.vcache.addr, part.addr}, &ap, sizeof(ap));
-            gpu.barrier();
-            gpu.dispatch("attn_combine", c.heads, 1, c.head_dim, {part.addr, proj.addr, att.addr}, &ap, sizeof(ap));
-            gpu.barrier();
-            gemv("add", L.proj_out, att.addr, x.addr, nullptr);
-            gpu.barrier();
-        }
-        if (L.ffn_in.size() == 1) {
-            gemv("swiglu_norm", L.ffn_in[0], x.addr, ffn.addr, L.post_norm);
-            gpu.barrier();
-            gemv("add", L.down, ffn.addr, x.addr, nullptr);
-        } else {
-            for (const QMat &m : L.ffn_in) gemv("norm", m, x.addr, ffn.addr, L.post_norm);
-            gpu.barrier();
-            uint32_t n = (uint32_t)c.ffn;
-            gpu.dispatch("swiglu", (n + 255) / 256, 1, 256, {ffn.addr}, &n, sizeof(n));
-            gpu.barrier();
-            gemv("add", L.down, ffn.addr, x.addr, nullptr);
-        }
+        gemv("add", L.proj_out, lin_y.addr, xa, nullptr);
+    } else {
+        AttnParams ap{(uint32_t)c.heads, (uint32_t)c.kv_heads, (uint32_t)c.rope_dims, p, max_ctx,
+                      max_ctx / kChunk, c.eps, c.rope_theta, 1.0f / std::sqrt((float)c.head_dim)};
+        gpu.dispatch("attn_prep", c.heads + c.kv_heads, 1, c.head_dim,
+                     {proj.addr, gpu.addr(*L.q_norm), gpu.addr(*L.k_norm), q.addr, L.kcache.addr, L.vcache.addr}, &ap,
+                     sizeof(ap));
         gpu.barrier();
+        gpu.dispatch("attn_partial", c.kv_heads, (p + kChunk) / kChunk, 128, {q.addr, L.kcache.addr, L.vcache.addr, part.addr},
+                     &ap, sizeof(ap));
+        gpu.barrier();
+        gpu.dispatch("attn_combine", c.heads, 1, c.head_dim, {part.addr, proj.addr, att.addr}, &ap, sizeof(ap));
+        gpu.barrier();
+        gemv("add", L.proj_out, att.addr, xa, nullptr);
+    }
+    gpu.barrier();
+    if (L.ffn_in.size() == 1) {
+        gemv("swiglu_norm", L.ffn_in[0], xa, ffn.addr, L.post_norm);
+        gpu.barrier();
+    } else {
+        for (const QMat &m : L.ffn_in) gemv("norm", m, xa, ffn.addr, L.post_norm);
+        gpu.barrier();
+        uint32_t n = (uint32_t)c.ffn;
+        gpu.dispatch("swiglu", (n + 255) / 256, 1, 256, {ffn.addr}, &n, sizeof(n));
+        gpu.barrier();
+    }
+    gemv("add", L.down, ffn.addr, xa, nullptr);
+    gpu.barrier();
+}
+
+void QwenGpu::encode_step(uint32_t slot, std::vector<float> *layer_out) {
+    if (pos >= max_ctx) M5E_FAIL("qwen gpu: context full (%u tokens)", max_ctx);
+    encode_embed(slot, x.addr);
+    for (Layer &L : layers) {
+        encode_layer(L, x.addr, pos);
         if (layer_out) {
             gpu.end_and_wait();
-            layer_out->insert(layer_out->end(), (const float *)x.cpu, (const float *)x.cpu + H);
+            layer_out->insert(layer_out->end(), (const float *)x.cpu, (const float *)x.cpu + cfg.hidden);
             gpu.begin();
         }
     }
@@ -245,17 +283,44 @@ void QwenGpu::encode_step(uint32_t slot, std::vector<float> *layer_out) {
     pos++;
 }
 
-void QwenGpu::encode_top(uint32_t k, float presence, float repetition) {
-    SampleParams sp{(uint32_t)cfg.vocab, k, kTopGroups, 0, presence, repetition};
-    gpu.dispatch("topk_partial", kTopGroups, 1, 128, {logits.addr, seen.addr, top.addr}, &sp, sizeof(sp));
+void QwenGpu::encode_mtp(uint32_t slot, uint32_t p, bool chain, bool draft) {
+    if (p >= max_ctx) M5E_FAIL("qwen gpu: mtp context full (%u tokens)", max_ctx);
+    const uint32_t H = (uint32_t)cfg.hidden;
+    encode_embed(slot, e.addr);
+    MtpPrepParams mp{H, cfg.eps};
+    gpu.dispatch("mtp_prep", 1, 1, 1024,
+                 {e.addr, chain ? mtp_x.addr : x.addr, gpu.addr(*(chain ? mtp_norm : final_norm)), gpu.addr(*mtp_enorm),
+                  gpu.addr(*mtp_hnorm), cat.addr},
+                 &mp, sizeof(mp));
+    gpu.barrier();
+    gemv("", mtp_fc, cat.addr, mtp_x.addr, nullptr);
+    gpu.barrier();
+    encode_layer(mtp, mtp_x.addr, p);
+    if (!draft) return;
+    gemv("norm", lm_head, mtp_x.addr, mtp_logits.addr, mtp_norm);
+    gpu.barrier();
+    encode_top(mtp_logits.addr, 1, 0.0f, 1.0f);
+    SampleParams sp{(uint32_t)cfg.vocab, 1, kTopGroups, slot + 1, 0.0f, 1.0f};
+    gpu.dispatch("argmax_final", 1, 1, 32, {top.addr, tokens.addr, draft_seen.addr}, &sp, sizeof(sp));
     gpu.barrier();
 }
 
-const float *QwenGpu::forward(int32_t token, std::vector<float> *layer_out) {
-    if (token < 0 || token >= cfg.vocab) M5E_FAIL("qwen gpu: token %d out of range", token);
+void QwenGpu::encode_top(uint64_t logits_addr, uint32_t k, float presence, float repetition) {
+    SampleParams sp{(uint32_t)cfg.vocab, k, kTopGroups, 0, presence, repetition};
+    gpu.dispatch("topk_partial", kTopGroups, 1, 128, {logits_addr, seen.addr, top.addr}, &sp, sizeof(sp));
+    gpu.barrier();
+}
+
+const float *QwenGpu::forward(int32_t token, std::vector<float> *layer_out, int32_t next) {
+    if (token < 0 || token >= cfg.vocab || next >= cfg.vocab) M5E_FAIL("qwen gpu: token %d or %d out of range", token, next);
+    if (next >= 0 && !has_mtp) M5E_FAIL("qwen gpu: next token given but the model has no mtp weights");
     ((uint32_t *)tokens.cpu)[0] = (uint32_t)token;
     gpu.begin();
     encode_step(0, layer_out);
+    if (next >= 0) {
+        ((uint32_t *)tokens.cpu)[1] = (uint32_t)next;
+        encode_mtp(1, pos - 1, false, false);
+    }
     gpu.end_and_wait();
     return (const float *)logits.cpu;
 }
@@ -266,7 +331,7 @@ const std::vector<Candidate> &QwenGpu::forward_top(int32_t token, uint32_t k, fl
     ((uint32_t *)tokens.cpu)[0] = (uint32_t)token;
     gpu.begin();
     encode_step(0, nullptr);
-    encode_top(k, presence, repetition);
+    encode_top(logits.addr, k, presence, repetition);
     gpu.end_and_wait();
     std::vector<Candidate> &c = top_out;
     c.clear();
@@ -288,7 +353,7 @@ const std::vector<int32_t> &QwenGpu::greedy(int32_t token, uint32_t n, float pre
     gpu.begin();
     for (uint32_t s = 0; s < n; s++) {
         encode_step(s, nullptr);
-        encode_top(1, presence, repetition);
+        encode_top(logits.addr, 1, presence, repetition);
         SampleParams sp{(uint32_t)cfg.vocab, 1, kTopGroups, s + 1, presence, repetition};
         gpu.dispatch("argmax_final", 1, 1, 32, {top.addr, tokens.addr, seen.addr}, &sp, sizeof(sp));
         gpu.barrier();
@@ -296,5 +361,23 @@ const std::vector<int32_t> &QwenGpu::greedy(int32_t token, uint32_t n, float pre
     gpu.end_and_wait();
     const uint32_t *t = (const uint32_t *)tokens.cpu;
     greedy_out.assign(t + 1, t + 1 + n);
+    return greedy_out;
+}
+
+const std::vector<int32_t> &QwenGpu::greedy_draft(int32_t token, uint32_t k) {
+    if (!has_mtp) M5E_FAIL("qwen gpu: model has no mtp weights (convert with the MTP directory)");
+    if (token < 0 || token >= cfg.vocab) M5E_FAIL("qwen gpu: token %d out of range", token);
+    if (k == 0 || k + 2 > kMaxSteps) M5E_FAIL("qwen gpu: draft length %u outside 1..%u", k, kMaxSteps - 2);
+    ((uint32_t *)tokens.cpu)[0] = (uint32_t)token;
+    gpu.begin();
+    encode_step(0, nullptr);
+    encode_top(logits.addr, 1, 0.0f, 1.0f);
+    SampleParams sp{(uint32_t)cfg.vocab, 1, kTopGroups, 1, 0.0f, 1.0f};
+    gpu.dispatch("argmax_final", 1, 1, 32, {top.addr, tokens.addr, seen.addr}, &sp, sizeof(sp));
+    gpu.barrier();
+    for (uint32_t j = 0; j < k; j++) encode_mtp(1 + j, pos - 1 + j, j > 0, true);
+    gpu.end_and_wait();
+    const uint32_t *t = (const uint32_t *)tokens.cpu;
+    greedy_out.assign(t + 1, t + 2 + k);
     return greedy_out;
 }

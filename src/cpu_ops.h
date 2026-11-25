@@ -89,8 +89,11 @@ inline void attention_step(const AttnDims &d, const float *in, const float *qn_w
         rms_norm(k.data() + h * d.D, kn_w, d.D, d.eps, k.data() + h * d.D);
         rope(k.data() + h * d.D);
     }
-    kcache.insert(kcache.end(), k.begin(), k.end());
-    vcache.insert(vcache.end(), vin, vin + (size_t)d.Hkv * d.D);
+    const size_t row = (size_t)d.Hkv * d.D;
+    kcache.resize((size_t)(pos + 1) * row);
+    vcache.resize((size_t)(pos + 1) * row);
+    std::copy(k.begin(), k.end(), kcache.begin() + (size_t)pos * row);
+    std::copy(vin, vin + row, vcache.begin() + (size_t)pos * row);
     const int T = pos + 1;
     const float scale = 1.0f / std::sqrt((float)d.D);
     for (int h = 0; h < d.Hq; h++) {
