@@ -323,7 +323,7 @@ T6.6 的专家与稠密内核是 SIMD 点积，受算力限制。续做两处，
 
 试过不采用的：输入改 fp16（21.3 ms/层，误差升到 5e-4）；K 每步 64（24.4 ms/层，线程组内存 24 KB 降低占用）；一个线程组 128 行（21.9 ms/层，无收益）。
 
-小块（第二轮）：块内 token 少时矩阵内核按 32 个 token 一块计算，大部分列是空的。9 个 token 一块时（DSpark 验证的块长）pp9 为 48.6 tok/s（185 ms），按内核跳过测得专家约 152 ms。改为按块长选内核：
+小块（第二轮）：块内 token 少时矩阵内核按 32 个 token 一块计算，大部分列是空的。9 个 token 一块时 pp9 为 48.6 tok/s（185 ms），按内核跳过测得专家约 152 ms。改为按块长选内核：
 - 专家：块长 ≤ 48（`kInkGemv`）时用分组 GEMV `moe_gate_up_g`、`moe_down_g`（T6.6 的内核，从历史恢复）：每个专家的权重读一次，乘该专家的全部 token（每 8 个一组）。
 - 稠密投影：块长 ≤ 16（`kInkDenseGemv`）时用 `ink_q8_gv`：与 `ink_q8_mm` 同参数，读 `ink_norm_b` 归一后的输入，每个 SIMD 组 4 行 × 8 个 token，Q8_0 块解码一次。
 - 解码路径只留给 1 个 token 的块（原为 ≤ 8）。
@@ -342,7 +342,7 @@ T6.6 的专家与稠密内核是 SIMD 点积，受算力限制。续做两处，
 
 正确性：`inkling_moe_test` 增加 16 个 token 的 GEMV 分组专家，逐 token 全部对照 `InklingRef::moe`，最大相对误差 2.0e-6；`inkling_gpu_test --prefill-vs-step` N = 2、3、9、16、27、48、515、520 下一个 token 都相同；`--prefill` 8/8；`check_prompt_cache.py inkling` 五种情形输出一致，剩 4 个 token 的命中首 token 164 → 146 ms（同一热状态交替）。pp512 与解码不变（319.9；tg128 改前改后交替测同为 49.9，与 T6.5 记的 50.4 之差为热状态漂移）。
 
-9 个 token 一块仍需约 82 ms，按每个 token 约 20 ms 的解码，DSpark 需平均接受约 4 个以上 token 才快于逐 token 解码。
+DSpark 最长草稿 7 个，验证块最长 8 个 token（pp8 111.7 tok/s，约 71.6 ms）；按每个 token 约 20 ms 的解码，这时平均接受长度要超过约 3.6 才快于逐 token 解码。
 
 ## 推测解码（T6.7，未实现）
 
@@ -362,6 +362,16 @@ DSpark 草稿模型的结构（`config.json` 的 `mtp_config`，DSPARK Q8_0 GGUF
 5. 拒绝后的状态：KV 按位置覆盖、读取只覆盖 [lo, pos]，不需回滚；短卷积历史（48 次访问 × 4 份，每份 3 行 fp32，合计约 3.8 MB）在块内逐 token 更新，只做验证前快照只能回到块前，要到“接受 k 个之后”还须按位置保存历史或重放已接受的 token。
 
 本轮未做，T6.7 标为 [!]。
+
+接受长度实测（第二轮）：llama.cpp（同一构建）以 IQ4_NL 为目标、DSPARK Q8_0 为草稿，`llama-cli --spec-type draft-dspark -md <dspark gguf> --spec-draft-n-max N -ngld 99 -c 4096 -st -n 256 --temp 0 -ngl 99 --reasoning off`，提示与 Qwen 推测解码相同（“Write a Python function that parses an ISO 8601 date string …”）。不加 `-c` 时按模型最大长度分配 KV，Metal 报内存不足。
+
+| 草稿长度 | 平均接受长度（含目标 token） | 各位置接受率 | llama.cpp 解码 |
+|---|---|---|---|
+| 0（无草稿） | 1 | | 35.4 tok/s |
+| 3 | 2.83 | 0.767、0.611、0.456 | 42.7 tok/s |
+| 7 | 3.64 | 0.714、0.600、0.443、0.343、0.214、0.186、0.143 | 35.0 tok/s |
+
+按 m5e 实测成本估算（解码约 20 ms/token；验证块用上节“小块”路径，3 个 token 37.4 ms、8 个 71.6 ms，4 个约 45 ms；草稿 3 层 Q8_0 约 0.5 GB 加共用 lm_head 一次约 0.46 GB，按约 5 ms 计）：草稿长度 3 约 (45 + 5) / 2.83 ≈ 17.7 ms/token，约 56 tok/s；草稿长度 7 约 (72 + 5) / 3.64 ≈ 21 ms/token，约 47 tok/s。即使 4 个 token 的验证按峰值带宽 303.3 GB/s 读权重（稠密、路由与 unembed 约 1.9 GB 约 6.3 ms；4 个 token 各独立选 8 / 128 个专家时期望用到 128 × (1 − (120/128)^4) ≈ 29 个，约 6.7 GB 约 22 ms），再加现有屏障代价约 5 ms，合计约 33 ms；草稿长度 3 也只有约 (33 + 5) / 2.83 ≈ 13.4 ms/token，约 74 tok/s。90 tok/s 需 11.1 ms/token，按这组接受率达不到；DSpark 在 m5e 上的预期收益约为逐 token 解码的 1.1 倍。
 
 ## 提示缓存与命令行（T6.8）
 
