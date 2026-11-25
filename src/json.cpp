@@ -202,6 +202,11 @@ int64_t Json::as_int() const {
     return i;
 }
 
+double Json::as_double() const {
+    if (kind != Number) M5E_FAIL("json: value is not a number");
+    return d;
+}
+
 const std::string &Json::as_string() const {
     if (kind != String) M5E_FAIL("json: value is not a string");
     return s;

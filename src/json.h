@@ -19,6 +19,7 @@ struct Json {
     const Json *find(std::string_view key) const;
     const Json &at(std::string_view key) const;
     int64_t as_int() const;
+    double as_double() const;
     const std::string &as_string() const;
 };
 
