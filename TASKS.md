@@ -92,7 +92,7 @@
 - [x] T5.1 读 transformers `inkling2_loop` 与 llama.cpp 实现，结构笔记写入 `docs/inkling.md`。
 - [x] T5.2 safetensors 中 NVFP4 / MXFP8 布局确认，专家矩阵解码正确。
 - [x] T5.3 Inkling 分词器与对话模板。
-- [ ] T5.4 Inkling CPU 参考前向（注意力、卷积、MoE、softcap）。
+- [x] T5.4 Inkling CPU 参考前向（注意力、卷积、MoE、softcap）。
 - [ ] T5.5 循环机制（48 次层访问、message、门），贪心前 256 token 与参考一致。
 - [ ] T5.6 GGUF（IQ4_NL）路径跑通。
 

@@ -122,3 +122,15 @@
 - 分词器：与 Qwen 共用 `Tokenizer`（字节级 BPE）。Inkling 的 `tokenizer.json` 无归一化，预分词为 o200k 风格的正则 + ByteLevel，`merges` 以 `[a, b]` 数组存放，`ignore_merges = true`（整段预分词结果在词表里时直接取该 id，不做合并）；两点已支持。60 个特殊 token 均为 special、无 strip 标志，按最长匹配切出。
 - 对话模板：`render_inkling_chat(messages, effort)`，覆盖文本消息：每条消息 `<|message_{user,model,system,tool}|><|content_text|>…<|end_message|>`；助手消息若有思考内容先写 `<|content_thinking|>…<|end_message|>`，正文为空且有思考时不写正文段，助手消息末尾加 `<|content_model_end_sampling|>`；在第一条非 system 消息前插入 `<|message_system|><|content_text|>Thinking effort level: X<|end_message|>`（none 0、minimal 0.1、low 0.2、medium 0.7、high 0.9、xhigh/max 0.99，未指定为 0.9），全是 system 消息时放在末尾。模板没有生成提示段。工具声明与工具调用留到 T7.3。
 - `tests/check_tokenizer.py inkling`：228 段文本（含 Inkling 特殊 token、缩写，以及 2 段含 `kwargs`、`yticks`、`について` 等整词 token 的文本：关掉 ignore_merges 时这 2 段编码不同，脚本先断言这一点）编码、解码往返，14 个对话（各档思考强度、只有 system、思考无正文、空正文）渲染与 HF `apply_chat_template` 逐字一致；`tests/check_tokenizer.py`（Qwen）仍全部通过。
+
+## CPU 参考前向（T5.4）
+
+`src/inkling_ref.cpp`（`InklingRef`）：按 token 逐个前向，fp32 计算，权重按行反量化（原生 safetensors 用 `dequant_expert_row` 与 bf16；GGUF 用 `dequant_row`）。同一类同时读原生目录与 GGUF（名称映射见“权重”节）：GGUF 的 conv 已是卷积顺序、全注意力层静态抽头已翻转，`attn_rel_bias` 为转置存放，gate_up 前半 gate、后半 up；原生的 w13 行交错，全注意力层 `static_w` 按回溯距离存放，消息查询由两张表合成 (q, k, v, mlp)。每次层访问（48 个）有自己的 K/V（所有位置，滑动层只读窗口内）与 4 组卷积状态。`visit(li, vi, h, blocks, msgs)` 公开，供逐层对照。
+
+`tests/inkling_dump.cpp`：`run <模型> <logits> <n_gen> [visits]`（逐 token 处理提示、贪心生成）与 `layer <模型> <输入> <输出>`（单次层访问，输入为每个 token 的 h、块状态、可选消息）。
+
+## 正确性
+
+- `tests/check_inkling_layers.py`：用 transformers 的层类（`Inkling2LoopSlidingDecoderLayer` 等，fp32，eager 注意力，因果掩码与相对距离矩阵），每次只载一层原生权重（专家用 `Inkling2LoopDequantizeExperts` + `Interleave` 反量化，`load_state_dict(strict=True)`），7 个 token、随机隐状态、块状态与消息。8 个用例全部通过，最大相对误差 ≤ 2.2e-6：层 0（滑动、块边界、无 mix）、3（滑动）、5（全注意力、动态卷积）、6（循环核心第一遍、块边界）、11（全注意力 + 消息）、14（滑动 + 消息）、20（MXFP8 专家）、23（全注意力、MXFP8）。
+- 未覆盖：log 缩放 τ 只在位置 ≥ 8192 时不为 1，测试位置 0..6，τ 恒为 1；滑动窗口下界与相对偏置范围外（距离 ≥ 1024）同样未触及。这三处只经代码对读核对。
+- 端到端冒烟：同一对话提示（25 token，effort none），原生与 GGUF 权重贪心 12 个 token 相同：“<|message_model|><|content_thinking|>The user asks for the capital of France, one”。CPU 每 token 约 1–2 s。
