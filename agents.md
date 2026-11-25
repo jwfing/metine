@@ -20,4 +20,6 @@
 - 错误直接暴露：失败时打印原因并退出，不吞错。
 - 模型、第三方源码、venv、临时文件放 `models/`、`third_party/`、`.venv/`、`.tmp/`，不进 commit。
 - 只在项目目录内读写。
+- 源码在 `src/`，基准工具在 `bench/`，测试脚本在 `tests/`（用 `.venv/bin/python` 运行，对照参考实现）。
+- 运行日志写 stderr，前缀 `[m5e]`；致命错误用 `M5E_FAIL` 打印原因并退出。
 - 每条任务：实现 → review → 勾选 TASKS.md → commit → push。

@@ -46,3 +46,5 @@ add_executable(dispatch_bench bench/dispatch_bench.mm)
 add_dependencies(dispatch_bench dispatch_metallib)
 target_compile_definitions(dispatch_bench PRIVATE DISPATCH_METALLIB="${CMAKE_BINARY_DIR}/dispatch.metallib")
 target_link_libraries(dispatch_bench "-framework Metal" "-framework Foundation")
+
+add_executable(m5e src/main.cpp src/json.cpp src/weights.cpp)
