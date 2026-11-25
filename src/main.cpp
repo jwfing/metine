@@ -1,12 +1,22 @@
+#include "chat.h"
+#include "json.h"
 #include "log.h"
+#include "qwen_ref.h"
+#include "sampler.h"
+#include "tokenizer.h"
 #include "weights.h"
 
+#include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <map>
+#include <set>
 #include <string>
 
 namespace {
+
+const double kPeakGBs = 303.3;
 
 const char *kGgufTypeNames[] = {"u8", "i8", "u16", "i16", "u32", "i32", "f32", "bool", "str", "arr", "u64", "i64", "f64"};
 
@@ -73,8 +83,156 @@ int cmd_info(const std::string &path) {
     return 0;
 }
 
+double now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+
+struct Args {
+    std::map<std::string, std::string> kv;
+    std::set<std::string> flags;
+    std::string get(const std::string &k, const std::string &def) const {
+        auto it = kv.find(k);
+        return it == kv.end() ? def : it->second;
+    }
+};
+
+double num(const Args &a, const std::string &k, const std::string &def, double lo, double hi) {
+    std::string s = a.get(k, def);
+    char *end = nullptr;
+    double v = strtod(s.c_str(), &end);
+    if (s.empty() || *end != '\0' || !(v >= lo && v <= hi)) M5E_FAIL("bad value for %s: '%s'", k.c_str(), s.c_str());
+    return v;
+}
+
+int64_t integer(const Args &a, const std::string &k, const std::string &def, int64_t lo, int64_t hi) {
+    double v = num(a, k, def, (double)lo, (double)hi);
+    if (v != (double)(int64_t)v) M5E_FAIL("bad value for %s: not an integer", k.c_str());
+    return (int64_t)v;
+}
+
+Args parse(int argc, char **argv, const std::set<std::string> &flag_names, const std::set<std::string> &value_names) {
+    Args a;
+    for (int i = 2; i < argc; i++) {
+        std::string k = argv[i];
+        if (flag_names.count(k)) a.flags.insert(k);
+        else if (value_names.count(k) && i + 1 < argc) a.kv[k] = argv[++i];
+        else M5E_FAIL("unknown or incomplete argument %s", k.c_str());
+    }
+    return a;
+}
+
+void check_qwen(const std::string &dir) {
+    Json c = json_parse_file(dir + "/config.json");
+    if (c.at("model_type").as_string() != "qwen3_5")
+        M5E_FAIL("%s: model_type %s not supported", dir.c_str(), c.at("model_type").as_string().c_str());
+}
+
+std::set<int32_t> eos_ids(const std::string &dir) {
+    Json g = json_parse_file(dir + "/generation_config.json");
+    std::set<int32_t> ids;
+    for (const Json &e : g.at("eos_token_id").arr) ids.insert((int32_t)e.as_int());
+    return ids;
+}
+
+size_t complete_utf8(const std::string &s) {
+    size_t n = s.size(), i = n;
+    while (i > 0 && n - i < 4 && ((unsigned char)s[i - 1] & 0xC0) == 0x80) i--;
+    if (i == 0) return n;
+    unsigned char c = (unsigned char)s[i - 1];
+    size_t need = c < 0x80 ? 1 : (c >> 5) == 6 ? 2 : (c >> 4) == 14 ? 3 : 4;
+    return n - (i - 1) >= need ? n : i - 1;
+}
+
+int cmd_run(int argc, char **argv) {
+    Args a = parse(argc, argv, {"--raw", "--no-think"},
+                   {"-m", "-p", "-n", "--effort", "--temp", "--top-k", "--top-p", "--min-p", "--presence", "--repeat",
+                    "--seed"});
+    std::string dir = a.get("-m", "");
+    if (dir.empty() || !a.kv.count("-p")) M5E_FAIL("run needs -m <model_dir> and -p <prompt>");
+    check_qwen(dir);
+    bool think = !a.flags.count("--no-think");
+    SamplerParams sp;
+    sp.temperature = (float)num(a, "--temp", think ? "1.0" : "0.7", 0, 100);
+    if (sp.temperature > 0 && sp.temperature < 1e-3f) M5E_FAIL("--temp must be 0 (greedy) or >= 0.001");
+    sp.top_k = (int)integer(a, "--top-k", "20", 0, 1 << 30);
+    sp.top_p = (float)num(a, "--top-p", think ? "0.95" : "0.8", 0, 1);
+    sp.min_p = (float)num(a, "--min-p", "0", 0, 1);
+    sp.presence_penalty = (float)num(a, "--presence", think ? "0" : "1.5", -100, 100);
+    sp.repetition_penalty = (float)num(a, "--repeat", "1", 0, 100);
+    sp.seed = (uint64_t)integer(a, "--seed", "0", 0, (int64_t)1 << 53);
+    int n_max = (int)integer(a, "-n", "512", 1, 1 << 30);
+    Tokenizer tok(dir + "/tokenizer.json");
+    std::string text = a.get("-p", "");
+    if (!a.flags.count("--raw")) {
+        ChatOptions opt;
+        opt.enable_thinking = think;
+        opt.reasoning_effort = a.get("--effort", "xhigh");
+        text = render_qwen_chat({{"user", text, ""}}, opt);
+    }
+    std::vector<int32_t> prompt = tok.encode(text);
+    if (prompt.empty()) M5E_FAIL("empty prompt");
+    std::set<int32_t> eos = eos_ids(dir);
+    QwenRef model(dir);
+    Sampler sampler(sp);
+    double t0 = now();
+    std::vector<float> logits;
+    for (int32_t t : prompt) logits = model.forward(t);
+    double t1 = now();
+    std::vector<int32_t> out;
+    size_t printed = 0, forwards = 0;
+    while ((int)out.size() < n_max) {
+        int32_t id = sampler.sample(logits);
+        if (eos.count(id)) break;
+        out.push_back(id);
+        std::string s = tok.decode(out);
+        size_t done = complete_utf8(s);
+        fwrite(s.data() + printed, 1, done - printed, stdout);
+        fflush(stdout);
+        printed = done;
+        if ((int)out.size() < n_max) {
+            logits = model.forward(id);
+            forwards++;
+        }
+    }
+    double t2 = now();
+    std::string s = tok.decode(out);
+    fwrite(s.data() + printed, 1, s.size() - printed, stdout);
+    printf("\n");
+    M5E_LOG("prompt %zu tokens %.2f tok/s, generated %zu tokens", prompt.size(), prompt.size() / (t1 - t0), out.size());
+    if (forwards) M5E_LOG("decode %zu forwards %.2f tok/s", forwards, forwards / (t2 - t1));
+    return 0;
+}
+
+int cmd_bench(int argc, char **argv) {
+    Args a = parse(argc, argv, {}, {"-m", "-p", "-n"});
+    std::string dir = a.get("-m", "");
+    if (dir.empty()) M5E_FAIL("bench needs -m <model_dir>");
+    check_qwen(dir);
+    int np = (int)integer(a, "-p", "512", 1, 1 << 20), ng = (int)integer(a, "-n", "128", 1, 1 << 20);
+    QwenRef model(dir);
+    uint64_t bytes = 0;
+    for (const Tensor &t : model.wf.tensors)
+        if (t.name.find("embed_tokens") == std::string::npos && t.name.find("vision_tower") == std::string::npos)
+            bytes += t.bytes;
+    double t0 = now();
+    std::vector<float> logits;
+    for (int i = 0; i < np; i++) logits = model.forward(1000 + i % 1000);
+    double t1 = now();
+    for (int i = 0; i < ng; i++)
+        logits = model.forward((int32_t)(std::max_element(logits.begin(), logits.end()) - logits.begin()));
+    double t2 = now();
+    double tg = ng / (t2 - t1), gbs = (double)bytes * tg / 1e9;
+    printf("pp%d\t%.2f tok/s\n", np, np / (t1 - t0));
+    printf("tg%d\t%.2f tok/s\n", ng, tg);
+    printf("weights_per_token\t%.3f GB\n", bytes / 1e9);
+    printf("bandwidth\t%.1f GB/s\t%.1f%% of %.1f GB/s\n", gbs, 100.0 * gbs / kPeakGBs, kPeakGBs);
+    return 0;
+}
+
 void usage() {
-    fprintf(stderr, "usage: m5e info <model.gguf | model.safetensors | model_dir>\n");
+    fprintf(stderr, "usage:\n"
+                    "  m5e info <model.gguf | model.safetensors | model_dir>\n"
+                    "  m5e run -m <model_dir> -p <prompt> [--raw] [--no-think] [--effort xhigh|medium|low] [-n N]\n"
+                    "          [--temp T] [--top-k K] [--top-p P] [--min-p P] [--presence X] [--repeat X] [--seed S]\n"
+                    "  m5e bench -m <model_dir> [-p N] [-n N]\n");
     exit(1);
 }
 
@@ -84,5 +242,7 @@ int main(int argc, char **argv) {
     if (argc < 2) usage();
     std::string cmd = argv[1];
     if (cmd == "info" && argc == 3) return cmd_info(argv[2]);
+    if (cmd == "run") return cmd_run(argc, argv);
+    if (cmd == "bench") return cmd_bench(argc, argv);
     usage();
 }

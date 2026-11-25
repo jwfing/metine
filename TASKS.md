@@ -19,6 +19,7 @@
 - A7 Qwen 3.5 bpw 档：`ISTA-DASLab/Qwen3.8-27B-GSQ-RCO-GGUF` 的 IQ3_S（11.8 GB，带困惑度数据）。
 - A8 草稿模型：Qwen DFlash 用 `ggml-org/Qwen3.8-27B-GGUF` 的 DFLASH Q8_0；Inkling DSpark 用 `unsloth/Inkling-2-Mini-GGUF` 的 DSPARK Q8_0。
 - A9 基线范围：BaseRT CLI 在本机运行被权限系统拒绝，不测；mlx-lm 0.32.2 不支持 `inkling2_loop`，Inkling 只有 llama.cpp 基线。“最快现有实现”只在 llama.cpp 与 MLX 中取。
+- A10 采样惩罚：presence 与 repetition 惩罚只作用于已生成的 token，不含提示词（与 vLLM 的 presence_penalty 一致）。处理顺序取 HF/vLLM 方式：惩罚 → 温度 → top_k → 对重新归一化的分布做 top_p → min_p（相对最大概率）。与 mlx-lm 不同：mlx-lm 在温度 1 下先做 top_p、min_p、top_k，最后才除以温度。默认参数取 Qwen 模型卡：思考模式 temperature 1.0、top_p 0.95、top_k 20；非思考模式 temperature 0.7、top_p 0.8、top_k 20、presence 1.5。
 
 ## M0 硬件探测与基线
 
@@ -41,7 +42,7 @@
 - [x] T1.4 Qwen CPU 浮点参考前向（MLX 4-bit 权重），logits 与 mlx-lm 对齐，贪心前 256 token 一致。
 - [x] T1.5 Metal 运行时：设备、Metal 4 命令提交（MTL4CommandBuffer）、驻留集、metallib 加载、管线表、零拷贝权重缓冲（超过 30 GB 拆分多个缓冲区）、命令编码封装。
 - [x] T1.6 内核对拍框架与逐层激活比对工具。
-- [ ] T1.7 采样器与 CLI：`m5e run`、`m5e bench`。
+- [x] T1.7 采样器与 CLI：`m5e run`、`m5e bench`。
 
 ## M2 Qwen 解码（GPU）
 
