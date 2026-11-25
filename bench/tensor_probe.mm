@@ -43,6 +43,7 @@ int main() {
         id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
         if (!dev) fail("MTLCreateSystemDefaultDevice", nil);
         id<MTLCommandQueue> queue = [dev newCommandQueue];
+        if (!queue) fail("newCommandQueue", nil);
         NSError *err = nil;
         id<MTLLibrary> lib = [dev newLibraryWithURL:[NSURL fileURLWithPath:@TENSOR_PROBE_METALLIB] error:&err];
         if (!lib) fail("newLibraryWithURL", err);
@@ -113,6 +114,7 @@ int main() {
             memset((uint32_t *)bC.contents + M * N, 0xA5, guard * 4);
             int knm[4] = {K, N, M, 0};
             id<MTLCommandBuffer> cb = [queue commandBuffer];
+            if (!cb) fail("commandBuffer", nil);
             id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
             [enc setComputePipelineState:pso];
             [enc setBuffer:bA offset:0 atIndex:0];

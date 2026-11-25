@@ -26,7 +26,7 @@
 - [x] T0.2 CMake 工程骨架与 metallib 离线编译；最小 `matmul2d` 内核分别用 fp16、int8、int4、fp4 跑通并与 CPU 结果比对。
 - [x] T0.3 `matmul2d` 吞吐：各元素类型，Qwen 与 Inkling 的真实形状，对比 `simdgroup_matrix`。结果写入 `bench/gemm.md`，按实测修正 PRD 第 6 节预填充目标。
 - [x] T0.4 张量接口问题验证：步长对齐、切片偏移、不规则块、`execution_simdgroups<N>`。结论写入 `bench/gemm.md`。
-- [ ] T0.5 GPU 带宽：只读内核扫线程组大小，得到峰值 GB/s。写入 `bench/hw.md`，回填 PRD 3.1。
+- [x] T0.5 GPU 带宽：只读内核扫线程组大小，得到峰值 GB/s。写入 `bench/hw.md`，回填 PRD 3.1。
 - [ ] T0.6 GPU 与 CPU 同时读内存的总带宽。写入 `bench/hw.md`，在 PRD 5.4 记录 CPU 是否参与起草或 top-k 的决定。
 - [ ] T0.7 命令提交开销：空调度提交加等待；单命令缓冲 50、200、500 次调度。写入 `bench/hw.md`。
 - [ ] T0.8 下载模型文件到 `models/`：A3、A4、A7、A8 所列文件。

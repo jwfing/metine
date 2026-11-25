@@ -41,6 +41,7 @@ int main(int argc, char **argv) {
         id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
         if (!dev) fail("MTLCreateSystemDefaultDevice", nil);
         id<MTLCommandQueue> queue = [dev newCommandQueue];
+        if (!queue) fail("newCommandQueue", nil);
         NSError *err = nil;
         id<MTLLibrary> lib = [dev newLibraryWithURL:[NSURL fileURLWithPath:@GEMM_BENCH_METALLIB] error:&err];
         if (!lib) fail("newLibraryWithURL", err);
@@ -73,6 +74,7 @@ int main(int argc, char **argv) {
             double best = 1e30;
             for (int t = 0; t < trials; t++) {
                 id<MTLCommandBuffer> cb = [queue commandBuffer];
+                if (!cb) fail("commandBuffer", nil);
                 id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
                 [enc setComputePipelineState:pso];
                 [enc setBuffer:bufA offset:0 atIndex:0];

@@ -52,16 +52,16 @@
 | CPU 侧带宽（实测） | 约 240 GB/s，4 到 6 线程饱和 |
 | CPU 指令集 | NEON、I8MM、SME2（512 位） |
 
-`matmul2d` 峰值吞吐已实测（见下）；GPU 侧实际带宽待 T0.5 实测。
+`matmul2d` 峰值吞吐与 GPU 只读带宽已实测（见下）。
 
 ### 3.1 性能上限估算
 
-解码时每个 token 要把参与计算的权重读一遍，上限 ≈ 带宽 ÷ 读取量。下表按标称 307 GB/s 算，实测值会低一些。
+解码时每个 token 要把参与计算的权重读一遍，上限 ≈ 带宽 ÷ 读取量。GPU 只读带宽实测峰值约 300 GB/s（[bench/hw.md](./bench/hw.md)，标称 307 GB/s），下表按 300 GB/s 算。
 
 | 模型与量化 | 每 token 读取量 | 解码上限 |
 |---|---|---|
-| Qwen3.8-27B，Q4_K_M | 16.6 GB | 约 18.5 tok/s |
-| Qwen3.8-27B，3.5 bpw | 11.8 GB | 约 26 tok/s |
+| Qwen3.8-27B，Q4_K_M | 16.6 GB | 约 18 tok/s |
+| Qwen3.8-27B，3.5 bpw | 11.8 GB | 约 25 tok/s |
 | Inkling 2 Mini，4 bit 专家 | 约 3 GB | 约 100 tok/s |
 
 预填充受算力限制。本机 `matmul2d` 实测（[bench/gemm.md](./bench/gemm.md)）：fp16 约 26 TFLOP/s，int8×int8 约 48 TOPS，int8×int4 约 41 TOPS。Qwen 每 token 约 54 GFLOP，只算矩阵乘的上限：fp16 约 480 tok/s，int8×int4 约 760 tok/s。Inkling 每 token 约 10.8 GFLOP（5.4B 激活），专家矩阵 M=128 时（gate/up 与 down 按 2:1 加权）fp16 约 18.9 TFLOP/s、int8×int4 约 28.6 TOPS，上限约 1750 tok/s 与 2650 tok/s。
@@ -87,7 +87,7 @@ M5 Pro 48 GB，4-bit，GPU。
 
 读这张表得到三个判断：
 
-- **Qwen 的逐 token 解码已经贴近带宽上限**（16.3 到 18.4，上限约 18.5）。换个更好的内核最多再挤出 10%。要明显更快只能靠推测解码或更低的 bpw。
+- **Qwen 的逐 token 解码已经贴近带宽上限**（16.3 到 18.4，上限约 18）。换个更好的内核最多再挤出 10%。要明显更快只能靠推测解码或更低的 bpw。
 - **MoE 的解码差距很大**（同一模型 llama.cpp 63、BaseRT 111）。MoE 每 token 读得少，瓶颈在调度和提交开销，这正是专用引擎能赢的地方。Inkling 每 token 有 48 次层访问，这个问题更突出。
 - **没有找到 Inkling 2 Mini 在 M5 Pro 上的可靠成绩**，基线要自己测。
 
@@ -165,7 +165,7 @@ CLI / HTTP 服务（OpenAI 兼容）
 3. **每 token 一个命令缓冲，或多个 token 一个**。贪心解码时把 argmax 放到 GPU 上，连续多步不回读 CPU；采样模式下只回读 top-k 的 logits。
 4. **MoE 路由不回读 CPU**。路由内核把选中的专家编号写进缓冲区，后续内核直接按编号取权重，一个内核算完 8 个专家并融合 gate/up。
 5. **调度融合**。Inkling 每 token 有 48 次层访问，按现有实现的水平会有几百次调度。把归一化、残差、门控并进相邻的矩阵内核，目标是每次层访问不超过 4 次调度。
-6. **速度优先预设**。Qwen 提供 3.5 bpw 档，上限约 26 tok/s。
+6. **速度优先预设**。Qwen 提供 3.5 bpw 档，上限约 25 tok/s。
 7. **Inkling 原生 NVFP4**。如果 fp4 张量类型在本机可用，直接用官方权重，免去重量化；否则把 FP4 的 16 个取值映射成整数走自己的内核；再不行退回 GGUF。
 
 ### 5.3 预填充
