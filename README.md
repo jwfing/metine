@@ -85,7 +85,7 @@ uv pip install --python .venv/bin/python mlx-lm transformers torch tokenizers hu
 
 ## 目标修订
 
-PRD 第 6 节的原目标中，Qwen 逐 token 解码（含“不低于最快现有实现”）、3.5 bpw 档、预填充、带宽利用率、矩阵乘利用率、缓存命中首 token，Inkling 解码、推测解码、预填充、矩阵乘利用率、贪心一致性没有达到。按实测上限下调后的目标见 PRD 6.1，逐条复核见 [bench/acceptance.md](./bench/acceptance.md)“按修订目标复核”，全部达成。原目标的差距与原因记在 TASKS.md 各条目下。重新设计列在 TASKS.md M8。
+PRD 第 6 节的原目标中，Qwen 逐 token 解码（含“不低于最快现有实现”）、3.5 bpw 档、预填充、带宽利用率、矩阵乘利用率、缓存命中首 token，Inkling 解码、推测解码、预填充、矩阵乘利用率、贪心一致性没有达到。按实测上限下调后的目标见 PRD 6.1，逐条复核见 [bench/acceptance.md](./bench/acceptance.md)“按修订目标复核”，全部达成。原目标的差距与原因记在 TASKS.md 各条目下。重新设计列在 TASKS.md M8：按用户决定作为探索项结束，不计入验收，两条的原定速度目标都未达到，实测与结论记在条目下。
 
 ## 目录
 

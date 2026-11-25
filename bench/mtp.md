@@ -204,4 +204,4 @@ DFlash 重估（每次验证的产出取 T3.5 在 llama.cpp 上测的 DFlash2 7 
 - 现有标量验证（nb = 8 为 235 ms）：约 6.1 / 0.249 s ≈ 24.5 tok/s，低于 MTP k = 2 的 30.4。
 - 若验证改走 GEMM（8 行按不超过 16 行一块的 154 ms 估，不含 8 行的 lm_head 与逐位置状态保存，偏乐观）：约 6.1 / 0.168 s ≈ 36 tok/s，高于 MTP。
 
-结论：DFlash 只有在验证改用矩阵单元后才可能更快，而 DFlash 草稿模型（5 层块扩散，读主模型第 6/20/34/48/62 层输入（GGUF `dflash.target_layers`））与矩阵单元验证（逐行 logits、按位置的 DeltaNet 回滚）都没有实现。保留 MTP k = 2；T4.6 标 [!]。
+结论：DFlash 只有在验证改用矩阵单元后才可能更快，而 DFlash 草稿模型（5 层块扩散，读主模型第 6/20/34/48/62 层输入（GGUF `dflash.target_layers`））与矩阵单元验证（逐行 logits、按位置的 DeltaNet 回滚）都没有实现。保留 MTP k = 2；T4.6 标 [!]（PRD 6.1 修订后按现有验证路径复核为 [x]，DFlash 加矩阵单元验证移到 M8 T8.2）。
