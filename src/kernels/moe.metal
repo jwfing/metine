@@ -197,67 +197,70 @@ kernel void moe_route(device const float *router [[buffer(0)]], device const flo
     if (lane == 0) atomic_store_explicit(counter, 0u, memory_order_relaxed);
 }
 
-kernel void moe_gate_up_g(device const uchar *w [[buffer(0)]], device const uchar *s [[buffer(1)]], device const float *factor [[buffer(2)]],
-                          device const uint *offs [[buffer(3)]], device const uint *list [[buffer(4)]], device const float *xn [[buffer(5)]],
-                          device float *act [[buffer(6)]], constant MoeParams &p [[buffer(7)]], uint2 tg [[threadgroup_position_in_grid]],
-                          uint sg [[simdgroup_index_in_threadgroup]], uint nsg [[simdgroups_per_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
-    const uint e = tg.y, begin = offs[e], end = offs[e + 1], j0 = (tg.x * nsg + sg) * 2, li = lane % 8;
-    if (begin == end || j0 >= p.rows) return;
+template <bool GATE>
+inline void moe_mm(device const uchar *w, device const uchar *s, device const float *factor, device const uint *offs, device const uint *list,
+                   device const float *x, device float *out, constant MoeParams &p, uint2 tg, uint t, uint sg, threadgroup float *ws, threadgroup float *xs,
+                   threadgroup float *cs) {
+    const uint e = tg.y, begin = offs[e], end = offs[e + 1], row0 = tg.x * 64;
+    if (begin == end) return;
     const uint wbytes = p.mx ? p.k : p.k / 2, sbytes = p.mx ? p.k / 32 : p.k / 16;
-    const ulong row = (ulong)e * p.expert_rows + 2 * j0 + lane / 8;
-    device const uchar *wr = w + row * wbytes, *sr = s + row * sbytes;
+    const ulong wrow = (ulong)e * p.expert_rows + row0 + t / 2;
+    device const uchar *wr = w + wrow * wbytes, *sr = s + wrow * sbytes;
     const float f = p.mx ? 1.0f : factor[e];
-    for (uint e0 = begin; e0 < end; e0 += 8) {
-        const uint n = min(8u, end - e0);
-        float acc[8];
-        for (uint j = 0; j < 8; j++) acc[j] = 0;
-        for (uint b = li; b < p.k / 16; b += 8) {
+    const uint xt = t / 4, xp = (t % 4) * 8;
+    for (uint e0 = begin; e0 < end; e0 += 32) {
+        const uint n = min(32u, end - e0);
+        simdgroup_float8x8 acc[2][4];
+        for (uint a = 0; a < 2; a++)
+            for (uint b = 0; b < 4; b++) acc[a][b] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        device const float *xsrc = x + (ulong)(list[e0 + min(xt, n - 1)] / (GATE ? p.top_k : 1)) * p.k;
+        for (uint k0 = 0; k0 < p.k; k0 += 32) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
             float4 v[4];
-            block_vals(wr, sr, b, p.mx, v);
-            for (uint j = 0; j < n; j++) {
-                device const float4 *xb = (device const float4 *)(xn + (ulong)(list[e0 + j] / p.top_k) * p.k + b * 16);
-                acc[j] += dot(v[0], xb[0]) + dot(v[1], xb[1]) + dot(v[2], xb[2]) + dot(v[3], xb[3]);
+            block_vals(wr, sr, k0 / 16 + t % 2, p.mx, v);
+            for (uint i = 0; i < 4; i++) ((threadgroup float4 *)(ws + (t / 2) * 32 + (t % 2) * 16))[i] = v[i];
+            const bool live = xt < n;
+            ((threadgroup float4 *)(xs + xt * 32 + xp))[0] = live ? ((device const float4 *)(xsrc + k0 + xp))[0] : float4(0);
+            ((threadgroup float4 *)(xs + xt * 32 + xp))[1] = live ? ((device const float4 *)(xsrc + k0 + xp))[1] : float4(0);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint kk = 0; kk < 32; kk += 8) {
+                simdgroup_float8x8 am[2], bm[4];
+                for (uint a = 0; a < 2; a++) simdgroup_load(am[a], ws + (sg * 16 + a * 8) * 32 + kk, 32);
+                for (uint b = 0; b < 4; b++) simdgroup_load(bm[b], xs + (b * 8) * 32 + kk, 32, ulong2(0, 0), true);
+                for (uint a = 0; a < 2; a++)
+                    for (uint b = 0; b < 4; b++) simdgroup_multiply_accumulate(acc[a][b], am[a], bm[b], acc[a][b]);
             }
         }
-        for (uint j = 0; j < 8; j++) {
-            float a = acc[j];
-            a += simd_shuffle_xor(a, 4);
-            a += simd_shuffle_xor(a, 2);
-            a += simd_shuffle_xor(a, 1);
-            const float g = a * f, u = simd_shuffle_down(g, 8);
-            if (j < n && lane % 16 == 0) act[(ulong)list[e0 + j] * p.rows + j0 + lane / 16] = softcap(g, p.gate_cap) / (1.0f + exp(-g)) * softcap(u, p.up_cap);
+        for (uint a = 0; a < 2; a++)
+            for (uint b = 0; b < 4; b++) simdgroup_store(acc[a][b], cs + (sg * 16 + a * 8) * 32 + b * 8, 32);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (GATE) {
+            for (uint i = t; i < 32 * n; i += 128) {
+                const uint j = i % 32, tok = i / 32;
+                const float g = cs[(2 * j) * 32 + tok] * f, u = cs[(2 * j + 1) * 32 + tok] * f;
+                out[(ulong)list[e0 + tok] * p.rows + row0 / 2 + j] = softcap(g, p.gate_cap) / (1.0f + exp(-g)) * softcap(u, p.up_cap);
+            }
+        } else {
+            for (uint i = t; i < 64 * n; i += 128) {
+                const uint r = i % 64, tok = i / 64;
+                out[(ulong)list[e0 + tok] * p.rows + row0 + r] = cs[r * 32 + tok] * f;
+            }
         }
     }
 }
 
-kernel void moe_down_g(device const uchar *w [[buffer(0)]], device const uchar *s [[buffer(1)]], device const float *factor [[buffer(2)]],
-                       device const uint *offs [[buffer(3)]], device const uint *list [[buffer(4)]], device const float *act [[buffer(5)]],
-                       device float *part [[buffer(6)]], constant MoeParams &p [[buffer(7)]], uint2 tg [[threadgroup_position_in_grid]],
-                       uint sg [[simdgroup_index_in_threadgroup]], uint nsg [[simdgroups_per_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
-    const uint e = tg.y, begin = offs[e], end = offs[e + 1], r0 = (tg.x * nsg + sg) * 4, li = lane % 8;
-    if (begin == end || r0 >= p.rows) return;
-    const uint wbytes = p.mx ? p.k : p.k / 2, sbytes = p.mx ? p.k / 32 : p.k / 16, r = r0 + lane / 8;
-    const ulong row = (ulong)e * p.expert_rows + r;
-    device const uchar *wr = w + row * wbytes, *sr = s + row * sbytes;
-    const float f = p.mx ? 1.0f : factor[e];
-    for (uint e0 = begin; e0 < end; e0 += 8) {
-        const uint n = min(8u, end - e0);
-        float acc[8];
-        for (uint j = 0; j < 8; j++) acc[j] = 0;
-        for (uint b = li; b < p.k / 16; b += 8) {
-            float4 v[4];
-            block_vals(wr, sr, b, p.mx, v);
-            for (uint j = 0; j < n; j++) {
-                device const float4 *xb = (device const float4 *)(act + (ulong)list[e0 + j] * p.k + b * 16);
-                acc[j] += dot(v[0], xb[0]) + dot(v[1], xb[1]) + dot(v[2], xb[2]) + dot(v[3], xb[3]);
-            }
-        }
-        for (uint j = 0; j < 8; j++) {
-            float a = acc[j];
-            a += simd_shuffle_xor(a, 4);
-            a += simd_shuffle_xor(a, 2);
-            a += simd_shuffle_xor(a, 1);
-            if (j < n && li == 0) part[(ulong)list[e0 + j] * p.rows + r] = a * f;
-        }
-    }
+kernel void moe_gate_up_mm(device const uchar *w [[buffer(0)]], device const uchar *s [[buffer(1)]], device const float *factor [[buffer(2)]],
+                           device const uint *offs [[buffer(3)]], device const uint *list [[buffer(4)]], device const float *xn [[buffer(5)]],
+                           device float *act [[buffer(6)]], constant MoeParams &p [[buffer(7)]], uint2 tg [[threadgroup_position_in_grid]],
+                           uint t [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float ws[64 * 32], xs[32 * 32], cs[64 * 32];
+    moe_mm<true>(w, s, factor, offs, list, xn, act, p, tg, t, sg, ws, xs, cs);
+}
+
+kernel void moe_down_mm(device const uchar *w [[buffer(0)]], device const uchar *s [[buffer(1)]], device const float *factor [[buffer(2)]],
+                        device const uint *offs [[buffer(3)]], device const uint *list [[buffer(4)]], device const float *act [[buffer(5)]],
+                        device float *part [[buffer(6)]], constant MoeParams &p [[buffer(7)]], uint2 tg [[threadgroup_position_in_grid]],
+                        uint t [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float ws[64 * 32], xs[32 * 32], cs[64 * 32];
+    moe_mm<false>(w, s, factor, offs, list, act, part, p, tg, t, sg, ws, xs, cs);
 }

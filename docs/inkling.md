@@ -232,7 +232,7 @@ E2M1 与 E4M3 用 fp16 位构造解码（指数、尾数位直接移入 fp16，�
 2. `ink_attn_partial`：每个 kv 头 × 每 64 个位置一个线程组，3 个 q 头共用一次 K/V 读取；分数 = q·k/√128 + Σ r·rel_proj[:, pos − t]（距离 < 1024 时），在线 softmax。
 3. `ink_attn_combine`：合并各块与 sink logit（sink 只进分母），乘 σ(门)。每块的部分结果为 m、l、两个填充、128 维累加（132 个 float，float4 访问 16 字节对齐）。
 
-KV 缓存：滑动层是 1024 行的环形缓冲（位置 t 存在 t mod 1024，窗口 [pos − 1023, pos] 正好 1024 行不冲突）；全注意力层 cap = 最大上下文。投影向量按偏移取 q、k、v、门、r、sink、动态卷积（门的偏移须是 4 的倍数）。
+KV 缓存：滑动层是环形缓冲（T6.4 时 1024 行；T6.6 起为 1024 + 预填充块长，现为 1536 行），位置 t 存在 t mod 容量，窗口 [pos − 1023, pos] 不冲突；全注意力层 cap = 最大上下文。投影向量按偏移取 q、k、v、门、r、sink、动态卷积（门的偏移须是 4 的倍数）。
 
 测试 `build/inkling_attn_test <model> <positions>`：层 0（滑动）与层 5（全注意力）各跑 N 个位置，投影用随机值（r 放大 3 倍，使截断生效），与 `InklingRef::attend`（从 `visit` 拆出，`visit` 行为不变；m5w 与原生 8/8 一致）逐位置比较。参考在每步后把新写入的 K/V 也舍入到 fp16，余下误差来自当前位置未舍入的一项。
 
@@ -290,7 +290,7 @@ KV 缓存：滑动层是 1024 行的环形缓冲（位置 t 存在 t mod 1024，
 
 - 混合、消息门、路由：网格多一维 token（与解码共用内核，解码时 token 数为 1）。循环第 2、3 遍的消息按每个 token 各算一份。
 - 稠密投影 `ink_q8_b`：每个 SIMD 组 4 行 × 8 个 token，权重块读一次、解码一次，乘 8 个 token；归一权重并入权重，平方和按 token 累加。
-- 注意力 `ink_attn_prep_b`、`ink_attn_b`：q、r 按 token 并行；k、v 的短卷积按通道在块内逐 token 顺序做。滑动层环形缓冲容量改为 1024 + 128，块内后写的 token 不会覆盖前面 token 仍要读的位置；窗口下界按 1024 算。
+- 注意力 `ink_attn_prep_b`、`ink_attn_b`：q、r 按 token 并行；k、v 的短卷积按通道在块内逐 token 顺序做。滑动层环形缓冲容量改为 1024 + 块长（当时 128，T6.6 续改为 512，即 1536 行），块内后写的 token 不会覆盖前面 token 仍要读的位置；窗口下界按 1024 算。
 - 输出投影与 FFN 之后的短卷积、残差：`ink_res_seq` 每通道一个线程，块内逐 token 顺序做。
 - 专家：`moe_group` 按专家把（token，槽位）排成列表；`moe_gate_up_g`、`moe_down_g` 每个专家的权重块只读一次，乘该专家的最多 8 个 token；`ink_res_seq` 按路由权重求和。
 
@@ -306,6 +306,21 @@ KV 缓存：滑动层是 1024 行的环形缓冲（位置 t 存在 t mod 1024，
 
 未达成：pp2048 ≥ 2000 tok/s；矩阵乘吞吐 ≥ T0.3 峰值 80%（本条没有用 `matmul2d`）。原生 NVFP4 的 E4M3 块尺度不能直接喂 `matmul2d`（T0.2），要先在转换时把专家重排成矩阵单元能读的格式（例如 int8 或 fp16 分块），这是下一步。
 
+## 预填充：矩阵乘（T6.6 续）
+
+T6.6 的专家与稠密内核是 SIMD 点积，受算力限制。续做两处，改用 `simdgroup_matrix`（8×8，fp32 累加，fp32 输入）：
+
+- 专家 `moe_gate_up_mm`、`moe_down_mm`（替换 `moe_gate_up_g`、`moe_down_g`）：一个线程组 128 线程，算一个专家的 64 行 × 32 个 token；K 每步 32，每个线程反量化 16 个权重（`block_vals`）进线程组内存，同时取 32 个 token 的输入块，再做 2 × 4 个 8×8 块乘加。块长由 128 提到 512（`kInkPrefill`），每个专家平均约 32 个 token，正好填满一块。
+- 稠密投影 `ink_q8_mm`（替换 `ink_q8_b`）：先由 `ink_norm_b` 把每个输入按各自的归一权重写一份归一后的向量，再按权重段各调一次 Q8_0 矩阵乘（64 行 × 32 个 token，K 每步正好一个 Q8_0 块）；输出投影同样处理（不归一）。全注意力层的拼接矩阵段界不是 64 的倍数，所以按段分别调度。
+- 块长 512 也使滑动层环形缓冲变为 1024 + 512 = 1536 行（`V.cap`），提示缓存快照随之变大（见 T6.8 一节）。
+- 块内只有 ≤ 8 个 token 时（如提示缓存命中后剩下的几个 token），矩阵内核的固定开销大，改走解码路径逐 token 处理（`kInkSmallPrefill`），这些步骤的 argmax 不记入已生成集合。
+
+正确性：`inkling_moe_test` 512 个 token 分组专家抽查 768 个 token 全部一致（最大相对误差 2.0e-6）；`inkling_gpu_test 8 --prefill` 8/8，最后一个提示位置 logits 误差 7.7e-4；`--prefill-vs-step` N = 5、9、520、600、1300 下一个 token 都相同；`check_prompt_cache.py inkling` 五种情形输出与不缓存逐字相同，剩 4 个 token 的命中首 token 175 ms。
+
+实测：分组专家 512 个 token 每层 21.8 ms（SIMD 版 52.2 ms）。`m5e bench`：pp512 319.0、pp2048 300.0、pp4096 288.8 tok/s（T6.6 时 131.8 / 127.9 / 126.0）；解码不变（tg128 49.0）。临时按内核跳过测 1024 个 token：稠密投影改矩阵前约 2.0 s、专家约 2.0 s；改后每块 512 个 token 约 1.7 s，专家约 1.1 s。
+
+试过不采用的：输入改 fp16（21.3 ms/层，误差升到 5e-4）；K 每步 64（24.4 ms/层，线程组内存 24 KB 降低占用）；一个线程组 128 行（21.9 ms/层，无收益）。
+
 ## 推测解码（T6.7，未实现）
 
 DSpark 草稿模型的结构（`config.json` 的 `mtp_config`，DSPARK Q8_0 GGUF 的元数据，llama.cpp `src/models/dflash.cpp` 与 `src/models/dspark.cpp`）：
@@ -320,7 +335,7 @@ DSpark 草稿模型的结构（`config.json` 的 `mtp_config`，DSPARK Q8_0 GGUF
 1. 草稿模型 CPU 参考，对照 llama.cpp（A8）。
 2. GPU 内核：主干、特征注入、Markov/RNN 头。
 3. 目标侧取特征：第 5、23、41 次访问的输入与最终归一输出（解码与验证都要）。
-4. 目标侧批量验证：`encode_chunk` 已支持任意 ≤ 128 的块长、KV 按位置写，但预填充最后只对第 T−1 行做最终混合、unembed、argmax；验证要对块内每一行都出 logits / argmax。
+4. 目标侧批量验证：`encode_chunk` 已支持任意 ≤ 512 的块长（≤ 8 个 token 走解码路径）、KV 按位置写，但预填充最后只对第 T−1 行做最终混合、unembed、argmax；验证要对块内每一行都出 logits / argmax。
 5. 拒绝后的状态：KV 按位置覆盖、读取只覆盖 [lo, pos]，不需回滚；短卷积历史（48 次访问 × 4 份，每份 3 行 fp32，合计约 3.8 MB）在块内逐 token 更新，只做验证前快照只能回到块前，要到“接受 k 个之后”还须按位置保存历史或重放已接受的 token。
 
 本轮未做，T6.7 标为 [!]。
@@ -330,7 +345,7 @@ DSpark 草稿模型的结构（`config.json` 的 `mtp_config`，DSPARK Q8_0 GGUF
 `m5e run -m models/inkling-2-mini-m5w -p ...` 走 `InklingGpu`：Inkling 对话模板（`--effort`，`--no-think` 即 effort none），批量预填充提示（除最后一个 token），最后一个 token 走解码；`--temp 0` 用 GPU argmax（`--presence`、`--repeat` 在 GPU 的 top-k 内核里对已生成的 token 生效，与 Qwen 贪心路径相同），其余从读回的 logits 在 CPU 上抽样。加载后先跑一次预热（1 个 token 预填充 + 1 步解码，再复位），把内核管线编译移出首 token 计时。
 
 `--prompt-cache FILE`：
-- 快照内容：头（魔数、位置、token 数、模型文件大小）、提示 token、每次层访问的 4 份短卷积历史、KV 缓存已用的行（每个 kv 头前 min(位置, 容量) 行，环形缓冲按原位置布局存取）。983 个 token 实测 197.1 MB；约 3990 个 token 时按布局算约 0.32 GB（滑动层 40 × 1152 行 × 4 KB，全注意力层 8 × 3990 行 × 4 KB，加 3.8 MB 历史）。
+- 快照内容：头（魔数、位置、token 数、模型文件大小）、提示 token、每次层访问的 4 份短卷积历史、KV 缓存已用的行（每个 kv 头前 min(位置, 容量) 行，环形缓冲按原位置布局存取）。983 个 token 实测 197.1 MB；约 3990 个 token 时按布局算约 0.39 GB（滑动层 40 × 1536 行 × 4 KB，全注意力层 8 × 3990 行 × 4 KB，加 3.8 MB 历史；T6.8 时环形缓冲 1152 行，约 0.32 GB）。T6.6 续把环形缓冲由 1152 行改为 1536 行后，旧版本保存的、超过 1152 个 token 的快照读取时报 does not match this model's state layout 退出，需要重新生成；≤ 1152 个 token 的快照仍可读。
 - 预填充结束时在内存里拷一份快照，生成结束后再写文件，不占首 token 时间。
 - 读取：文件不存在才算未命中（其它打开错误报错退出）；模型文件大小不同、上下文不够、文件被截断或多出字节都报错；缓存的 token 是提示（去掉最后一个）的前缀才用，否则未命中。命中且有新 token 时，预填充剩下的部分，并把更长的前缀写回缓存。
 

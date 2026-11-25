@@ -5,7 +5,7 @@
 #include <string>
 #include <vector>
 
-const uint32_t kInkPrefill = 128;
+const uint32_t kInkPrefill = 512, kInkSmallPrefill = 8;
 
 struct InklingGpu {
     struct LayerW {
@@ -28,7 +28,7 @@ struct InklingGpu {
     std::vector<VisitBufs> visits;
     const Tensor *embed = nullptr, *unembed = nullptr, *embed_norm = nullptr, *final_norm = nullptr, *out_query = nullptr;
     GpuBuf slots, mixed, src, proj, q, r, part, att, msgs, msgq, z, scores, counter, ids, wts, xn, act, logits, top, seen, scratch_seen, tokens;
-    GpuBuf pslots, pmixed, psrc, pproj, pq, pr, patt, pmsgs, pz, pscores, pcounter, pids, pwts, pxn, offs, list, pact, ppart, py, ptok;
+    GpuBuf pslots, pmixed, psrc, pproj, pq, pr, patt, pmsgs, pz, pscores, pcounter, pids, pwts, pxn, offs, list, pact, ppart, py, pnorm, ptok;
     int pos = 0;
     float presence = 0.0f, repetition = 1.0f;
     std::vector<uint8_t> snap;
@@ -45,7 +45,7 @@ struct InklingGpu {
 
   private:
     template <typename F> void state_segments(uint32_t n_pos, F &&f);
-    void encode_forward();
+    void encode_forward(bool generated);
     void encode_final(bool generated);
     void encode_visit(int li, int vi, int msg_layer);
     void encode_chunk(uint32_t T);

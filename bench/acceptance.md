@@ -26,10 +26,10 @@ PRD 第 6 节逐条实测，本机 M5 Pro 48 GB，提交 f3eea86 之后的构建
 |---|---|---|---|---|
 | 解码，逐 token | ≥ 65 tok/s | 47.97 tok/s | 未达成 | regression.md tg128（T6.5 [!]） |
 | 推测解码，代码类文本 | ≥ 90 tok/s | 未实现 | 未达成 | T6.7 [!] |
-| 预填充（2K 到 4K 提示） | ≥ 2000 tok/s | pp2048 127.9、pp4096 126.0 tok/s | 未达成 | regression.md；`m5e bench -p 4096 -n 2`（T6.6 [!]） |
+| 预填充（2K 到 4K 提示） | ≥ 2000 tok/s | pp2048 300.0 tok/s（验收时 127.9；T6.6 续改为矩阵乘后重测） | 未达成 | regression.md（T6.6 [!]） |
 | 相对最快现有实现：解码 ≥ 1.3 倍 | ≥ 45.9 | 47.97（1.36 倍） | 达成 | regression.md |
 | GPU 带宽利用率 | 不适用 | 180.3 GB/s（参考） | — | regression.md |
-| 矩阵乘吞吐（预填充） | ≥ `matmul2d` 峰值 80% | 预填充未用 `matmul2d`（专家分组 SIMD 内核约 0.94 TFLOPS） | 未达成 | docs/inkling.md T6.6 |
+| 矩阵乘吞吐（预填充） | ≥ `matmul2d` 峰值 80% | 预填充用 simdgroup_matrix，未用 `matmul2d` | 未达成 | docs/inkling.md T6.6 续 |
 | 每 token 提交与同步开销 | < 10% | 1.53% | 达成 | regression.md overhead |
 | 加载到可用（热缓存） | ≤ 3 s | 0.39 s（含预热） | 达成 | `m5e serve` 日志 |
 | 贪心输出与参考一致 | 前 256 个 token | 与 `InklingRef`（同一 m5w 权重）：前 29 个生成 token 相同，第 30 个在近似并列处分叉（参考里两个 token 的 logit 只差 0.083）；按参考的序列逐位置比较，282 个位置 top-1 一致 280 个，另一个分歧也在近似并列处（差 0.0094）。与 llama.cpp（同一 GGUF）：T5.5 为 93–116/256 | 未达成 | `build/inkling_gpu_test models/inkling-2-mini-m5w 256`；T5.5 [!] |

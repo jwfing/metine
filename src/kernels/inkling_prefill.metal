@@ -12,59 +12,72 @@ kernel void ink_embed_b(device const uchar *w [[buffer(0)]], device float *x [[b
     for (uint j = 0; j < 32; j++) x[(ulong)t * k + i * 32 + j] = d * float(as_type<char>(q[2 + j]));
 }
 
-struct Q8BParams {
-    uint k, rows, nseg, T;
-    uint seg_end[4], seg_w[4], seg_row0[4], seg_in[4], seg_norm[4];
-    uint in_tok, out_tok;
+struct NormBParams {
+    uint k, nin, in_tok;
     float eps;
 };
 
-kernel void ink_q8_b(device const uchar *w0 [[buffer(0)]], device const uchar *w1 [[buffer(1)]], device const uchar *w2 [[buffer(2)]],
-                     device const float *in [[buffer(3)]], device const float *n0 [[buffer(4)]], device const float *n1 [[buffer(5)]],
-                     device const float *n2 [[buffer(6)]], device float *out [[buffer(7)]], constant Q8BParams &p [[buffer(8)]],
-                     uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint nsg [[simdgroups_per_threadgroup]],
-                     uint lane [[thread_index_in_simdgroup]]) {
-    const uint row0 = (tg.x * nsg + sg) * 4, t0 = tg.y * 8, nt = min(8u, p.T - t0);
-    if (row0 >= p.rows) return;
-    const uint row = min(row0 + lane / 8, p.rows - 1), li = lane % 8;
-    uint seg = 0;
-    while (seg + 1 < p.nseg && row >= p.seg_end[seg]) seg++;
-    const uint wi = p.seg_w[seg], ni = p.seg_norm[seg];
-    device const uchar *w = (wi == 0 ? w0 : wi == 1 ? w1 : w2) + (ulong)(row - (seg ? p.seg_end[seg - 1] : 0) + p.seg_row0[seg]) * (p.k / 32 * 34);
-    device const float *x = in + (ulong)t0 * p.in_tok + (ulong)p.seg_in[seg] * p.k, *nw = ni == 0 ? n0 : ni == 1 ? n1 : n2;
-    float acc[8], sq[8];
-    for (uint j = 0; j < 8; j++) acc[j] = 0, sq[j] = 0;
-    for (uint b = li; b < p.k / 32; b += 8) {
-        device const uchar *q = w + b * 34;
+kernel void ink_norm_b(device const float *x [[buffer(0)]], device const float *n0 [[buffer(1)]], device const float *n1 [[buffer(2)]],
+                       device const float *n2 [[buffer(3)]], device float *out [[buffer(4)]], constant NormBParams &p [[buffer(5)]],
+                       uint2 tg [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+                       uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float red[8];
+    const uint j = tg.x, tok = tg.y;
+    device const float *xv = x + (ulong)tok * p.in_tok + (ulong)j * p.k, *nw = j == 0 ? n0 : j == 1 ? n1 : n2;
+    float ss = 0;
+    for (uint i = t; i < p.k; i += 256) ss += xv[i] * xv[i];
+    ss = simd_sum(ss);
+    if (lane == 0) red[sg] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float tot = 0;
+    for (uint g = 0; g < 8; g++) tot += red[g];
+    const float inv = rsqrt(tot / p.k + p.eps);
+    device float *o = out + ((ulong)tok * p.nin + j) * p.k;
+    for (uint i = t; i < p.k; i += 256) o[i] = xv[i] * inv * nw[i];
+}
+
+struct Q8MParams {
+    uint k, rows, T, in_tok, out_tok, row_out0;
+};
+
+kernel void ink_q8_mm(device const uchar *w [[buffer(0)]], device const float *x [[buffer(1)]], device float *out [[buffer(2)]],
+                      constant Q8MParams &p [[buffer(3)]], uint2 tg [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]],
+                      uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float ws[64 * 32], xs[32 * 32], cs[64 * 32];
+    const uint row0 = tg.x * 64, t0 = tg.y * 32, n = min(32u, p.T - t0), wr_row = min(row0 + t / 2, p.rows - 1), xt = t / 4, xp = (t % 4) * 8;
+    device const uchar *wr = w + (ulong)wr_row * (p.k / 32 * 34);
+    device const float *xsrc = x + (ulong)(t0 + min(xt, n - 1)) * p.in_tok;
+    simdgroup_float8x8 acc[2][4];
+    for (uint a = 0; a < 2; a++)
+        for (uint b = 0; b < 4; b++) acc[a][b] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    for (uint k0 = 0; k0 < p.k; k0 += 32) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        device const uchar *q = wr + (k0 / 32) * 34;
         const float d = float(*(device const half *)q);
-        device const ushort *qs = (device const ushort *)(q + 2);
-        float4 wv[8];
-        for (uint i = 0; i < 8; i++) {
+        device const ushort *qs = (device const ushort *)(q + 2 + (t % 2) * 16);
+        for (uint i = 0; i < 4; i++) {
             const char2 a = as_type<char2>(qs[2 * i]), c = as_type<char2>(qs[2 * i + 1]);
-            wv[i] = float4(a.x, a.y, c.x, c.y) * d;
-            if (ni < 3) wv[i] *= ((device const float4 *)(nw + b * 32))[i];
+            ((threadgroup float4 *)(ws + (t / 2) * 32 + (t % 2) * 16))[i] = float4(a.x, a.y, c.x, c.y) * d;
         }
-        for (uint j = 0; j < nt; j++) {
-            device const float4 *xv = (device const float4 *)(x + (ulong)j * p.in_tok + b * 32);
-            float s = 0, ss = 0;
-            for (uint i = 0; i < 8; i++) {
-                const float4 xi = xv[i];
-                s += dot(wv[i], xi);
-                ss += dot(xi, xi);
-            }
-            acc[j] += s;
-            sq[j] += ss;
+        const bool live = xt < n;
+        ((threadgroup float4 *)(xs + xt * 32 + xp))[0] = live ? ((device const float4 *)(xsrc + k0 + xp))[0] : float4(0);
+        ((threadgroup float4 *)(xs + xt * 32 + xp))[1] = live ? ((device const float4 *)(xsrc + k0 + xp))[1] : float4(0);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint kk = 0; kk < 32; kk += 8) {
+            simdgroup_float8x8 am[2], bm[4];
+            for (uint a = 0; a < 2; a++) simdgroup_load(am[a], ws + (sg * 16 + a * 8) * 32 + kk, 32);
+            for (uint b = 0; b < 4; b++) simdgroup_load(bm[b], xs + (b * 8) * 32 + kk, 32, ulong2(0, 0), true);
+            for (uint a = 0; a < 2; a++)
+                for (uint b = 0; b < 4; b++) simdgroup_multiply_accumulate(acc[a][b], am[a], bm[b], acc[a][b]);
         }
     }
-    for (uint j = 0; j < 8; j++) {
-        float2 v = float2(acc[j], sq[j]);
-        v += simd_shuffle_xor(v, 4);
-        v += simd_shuffle_xor(v, 2);
-        v += simd_shuffle_xor(v, 1);
-        acc[j] = ni < 3 ? v.x * rsqrt(v.y / p.k + p.eps) : v.x;
+    for (uint a = 0; a < 2; a++)
+        for (uint b = 0; b < 4; b++) simdgroup_store(acc[a][b], cs + (sg * 16 + a * 8) * 32 + b * 8, 32);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = t; i < 64 * n; i += 128) {
+        const uint r = i % 64, tok = i / 64;
+        if (row0 + r < p.rows) out[(ulong)(t0 + tok) * p.out_tok + p.row_out0 + row0 + r] = cs[r * 32 + tok];
     }
-    if (li != 0 || row0 + lane / 8 >= p.rows) return;
-    for (uint j = 0; j < nt; j++) out[(ulong)(t0 + j) * p.out_tok + row] = acc[j];
 }
 
 struct InkAttnBParams {

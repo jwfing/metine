@@ -109,7 +109,7 @@ int main(int argc, char **argv) {
         M5E_LOG("moe decode, %d visits per token: %.3f ms per token (%s, GPU time over %d tokens)", c.visits(), t * 1e3 / N,
                 route_only ? "route only" : "route + gate_up + down", N);
     }
-    const uint32_t TB = 128;
+    const uint32_t TB = 512;
     GpuBuf bx = gpu.alloc_buffer((uint64_t)TB * H * 4), bxn = gpu.alloc_buffer((uint64_t)TB * H * 4), bsc = gpu.alloc_buffer((uint64_t)TB * E * 4),
            bcnt = gpu.alloc_buffer(TB * 4), bids = gpu.alloc_buffer(TB * K * 4), bw = gpu.alloc_buffer(TB * K * 4), offs = gpu.alloc_buffer((E + 1) * 4),
            lst = gpu.alloc_buffer(TB * K * 4), bact = gpu.alloc_buffer((uint64_t)TB * K * F * 4), bpart = gpu.alloc_buffer((uint64_t)TB * K * H * 4);
@@ -133,11 +133,11 @@ int main(int argc, char **argv) {
         gpu.barrier();
         gpu.dispatch("moe_group", 1, 1, 1024, {bids.addr, offs.addr, lst.addr}, gp2, sizeof(gp2));
         gpu.barrier();
-        gpu.dispatch("moe_gate_up_g", (F + 3) / 4, E, 64, {gpu.addr(*w13), gpu.addr(*s13), f13, offs.addr, lst.addr, bxn.addr, bact.addr}, &pg, sizeof(pg));
+        gpu.dispatch("moe_gate_up_mm", 2 * F / 64, E, 128, {gpu.addr(*w13), gpu.addr(*s13), f13, offs.addr, lst.addr, bxn.addr, bact.addr}, &pg, sizeof(pg));
         gpu.barrier();
-        gpu.dispatch("moe_down_g", (H + 7) / 8, E, 64, {gpu.addr(*w2), gpu.addr(*s2), f2, offs.addr, lst.addr, bact.addr, bpart.addr}, &pd, sizeof(pd));
+        gpu.dispatch("moe_down_mm", H / 64, E, 128, {gpu.addr(*w2), gpu.addr(*s2), f2, offs.addr, lst.addr, bact.addr, bpart.addr}, &pd, sizeof(pd));
         tb += gpu.end_and_wait();
-        for (uint32_t t = 0; t < TB; t += 16) {
+        for (uint32_t t = 0; t < TB; t += 64) {
             const float *raw = (const float *)bx.cpu + (size_t)t * H;
             double ss = 0;
             for (uint32_t i = 0; i < H; i++) ss += (double)raw[i] * raw[i];

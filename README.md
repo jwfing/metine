@@ -54,8 +54,8 @@ m5e info <gguf | safetensors | 目录>
 | Qwen 4-bit 推测解码，代码提示（MTP k = 2） | 30.4 tok/s | | | 1.66 |
 | Qwen 4-bit 预填充 pp512 / pp2048 | 402 / 363 tok/s | 309 / 307 | 392 / 411 | 1.03 / 0.88 |
 | Qwen IQ3_S 解码 tg128 | 15.7 tok/s | 18.2 | | 0.87 |
-| Inkling 解码 tg128 | 48.0 tok/s（提交开销 1.5%） | 35.3（IQ4_NL） | 不支持 | 1.36 |
-| Inkling 预填充 pp2048 | 128 tok/s | 373 | 不支持 | 0.34 |
+| Inkling 解码 tg128 | 49.0 tok/s（提交开销 1.6%） | 35.3（IQ4_NL） | 不支持 | 1.39 |
+| Inkling 预填充 pp512 / pp2048 | 319 / 300 tok/s | 435 / 373 | 不支持 | 0.73 / 0.81 |
 
 `python bench/regression.py [--llama]` 重跑 m5e 的全部基准（llama.cpp 只在加 `--llama` 时重跑，否则取 T0.9 的数；MLX 不重跑），写入 `bench/regression.md` 与 `.json`，与上次结果比较：吞吐下降超过 5% 或提交开销升高超过 1 个百分点时退出码为 1。
 
@@ -92,7 +92,7 @@ TASKS.md 里标 [!] 的条目及原因：
 - T4.5 Qwen 提示缓存只在剩余 ≤ 8 个 token 时首 token ≤ 200 ms。
 - T5.5 Inkling 与 llama.cpp 贪心前 256 token 在路由近似并列处分叉。
 - T6.5 Inkling 解码 48–50 tok/s，未到 65；每次层访问 10 次调度，未到 ≤ 4。
-- T6.6 Inkling 预填充 128 tok/s，未到 2000，未用矩阵单元。
+- T6.6 Inkling 预填充 300 tok/s（simdgroup 矩阵乘），未到 2000，未用 `matmul2d`。
 - T6.7 Inkling DSpark 推测解码未实现。
 
 ## 目录
