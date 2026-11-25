@@ -177,7 +177,7 @@ int main(int argc, char **argv) {
         ok_b &= pm == 0 && pw < tol;
         M5E_LOG("grouped moe (%s), %u tokens per layer: %d checked tokens off (rel err > %.0e or not finite), %u checked per layer, max rel err %.3g (limit %.0e); "
                 "experts %.2f ms per layer (GPU time, mean of 10)",
-                gemv ? "gemv, fp32" : "matmul2d, fp16 activations", T, cutoff, pm, T / step, pw, tol, tb * 1e3 / c.layers);
+                gemv ? "gemv, fp32" : "matmul2d, fp16 activations", T, pm, cutoff, T / step, pw, tol, tb * 1e3 / c.layers);
     }
     const bool ok = id_miss == 0 && worst < 1e-4 && ok_b;
     printf("%s\n", ok ? "OK" : "FAIL");
