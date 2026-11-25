@@ -43,6 +43,7 @@ int main(int argc, char **argv) {
         V.hist[0].assign((size_t)(KC - 1) * KV, 0.0f);
         V.hist[1].assign((size_t)(KC - 1) * KV, 0.0f);
         double worst = 0;
+        std::vector<float> all_proj((size_t)T * P), all_want((size_t)T * Q);
         for (uint32_t pos = 0; pos < T; pos++) {
             float *pp = (float *)proj.cpu;
             for (uint32_t i = 0; i < P; i++) pp[i] = nd(rng) * (i >= off_r && i < off_sink ? 3.0f : i >= off_kd ? 0.3f : 1.5f);
@@ -59,6 +60,8 @@ int main(int argc, char **argv) {
             }
             m.pos = (int)pos;
             const std::vector<float> want = m.attend(L, V, pj);
+            std::copy(pp, pp + P, all_proj.begin() + (size_t)pos * P);
+            std::copy(want.begin(), want.end(), all_want.begin() + (size_t)pos * Q);
             for (size_t i = V.k.size() - KV; i < V.k.size(); i++) V.k[i] = (float)(__fp16)V.k[i], V.v[i] = (float)(__fp16)V.v[i];
             const uint32_t lo = L.full ? 0 : (pos + 1 > (uint32_t)c.window ? pos + 1 - (uint32_t)c.window : 0), used = (pos - lo + 64) / 64;
             const float tau = 1.0f + c.log_alpha * std::log(std::max((float)(pos + 1) / c.log_floor, 1.0f));
@@ -100,7 +103,42 @@ int main(int argc, char **argv) {
                         t * 1e6 / 200);
         }
         M5E_LOG("layer %d (%s): %u positions, GPU attention vs InklingRef::attend max rel err %.3g", li, L.full ? "full" : "sliding", T, worst);
-        ok = ok && worst < 2e-3;
+        const uint32_t TB = 128, cap_b = L.full ? T : c.window + TB;
+        GpuBuf pb = gpu.alloc_buffer((uint64_t)TB * P * 4), qb = gpu.alloc_buffer((uint64_t)TB * Q * 4), rb = gpu.alloc_buffer((uint64_t)TB * R * 4),
+               kcb = gpu.alloc_buffer((uint64_t)Hkv * cap_b * D * 2), vcb = gpu.alloc_buffer((uint64_t)Hkv * cap_b * D * 2), hkb = gpu.alloc_buffer(hk.bytes),
+               hvb = gpu.alloc_buffer(hv.bytes), ob = gpu.alloc_buffer((uint64_t)TB * Q * 4);
+        memset(hkb.cpu, 0, hkb.bytes);
+        memset(hvb.cpu, 0, hvb.bytes);
+        struct {
+            uint32_t hq, hkv, pos0, T, cap, window, ext, d_rel, full, conv, in_tok;
+            uint32_t off_q, off_k, off_v, off_gate, off_r, off_sink, off_kd, off_vd;
+            float alpha, floor_n, qk_clip, rel_clip, eps, conv_scale, scale;
+        } bp{Hq, Hkv, 0, 0, cap_b, (uint32_t)c.window, (uint32_t)(L.full ? c.rel_extent : c.window), (uint32_t)c.d_rel, L.full, KC, P,
+             off_q, off_k, off_v, off_gate, off_r, off_sink, off_kd, off_vd, c.log_alpha, c.log_floor, c.qk_clip, c.rel_clip, c.eps,
+             1.0f / std::sqrt((float)((L.full ? 2 : 1) * KC + 1)), 1.0f / std::sqrt((float)D)};
+        double worst_b = 0;
+        for (uint32_t t0 = 0; t0 < T; t0 += TB) {
+            bp.pos0 = t0, bp.T = std::min(TB, T - t0);
+            memcpy(pb.cpu, all_proj.data() + (size_t)t0 * P, (size_t)bp.T * P * 4);
+            gpu.begin();
+            gpu.dispatch("ink_attn_prep_b", Hq + Hkv, bp.T, D, {pb.addr, qs.addr, rs.addr, kw.addr, vw.addr, hkb.addr, hvb.addr, qb.addr, rb.addr, kcb.addr, vcb.addr},
+                         &bp, sizeof(bp));
+            gpu.barrier();
+            gpu.dispatch("ink_attn_b", Hkv, bp.T, 128, {qb.addr, rb.addr, rel.addr, kcb.addr, vcb.addr, pb.addr, ob.addr}, &bp, sizeof(bp));
+            gpu.end_and_wait();
+            for (uint32_t t = 0; t < bp.T; t++) {
+                double num = 0, den = 0;
+                for (uint32_t i = 0; i < Q; i++) {
+                    const float want = all_want[(size_t)(t0 + t) * Q + i];
+                    num = std::max(num, (double)std::fabs(((float *)ob.cpu)[(size_t)t * Q + i] - want));
+                    den = std::max(den, (double)std::fabs(want));
+                }
+                worst_b = std::max(worst_b, num / den);
+            }
+        }
+        M5E_LOG("layer %d (%s): %u positions in chunks of %u, batched GPU attention vs InklingRef::attend max rel err %.3g", li, L.full ? "full" : "sliding", T,
+                TB, worst_b);
+        ok = ok && worst < 2e-3 && worst_b < 2e-3;
     }
     printf("%s\n", ok ? "OK" : "FAIL");
     return ok ? 0 : 1;

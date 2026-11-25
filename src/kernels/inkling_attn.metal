@@ -1,6 +1,8 @@
 #include <metal_stdlib>
 using namespace metal;
 
+#include "conv.h"
+
 constant uint IHD = 128;
 constant uint ICHUNK = 64;
 constant uint IQPK = 3;
@@ -19,22 +21,6 @@ inline float tg_sum(float v, threadgroup float *red, uint sg, uint lane) {
     const float s = red[0] + red[1] + red[2] + red[3];
     threadgroup_barrier(mem_flags::mem_threadgroup);
     return s;
-}
-
-inline float conv_one(device const float *proj, uint off_x, uint off_dyn, device const float *w, device float *hist, uint ch, uint n, uint head,
-                      constant InkAttnParams &p) {
-    const uint kc = p.conv;
-    const float x = proj[off_x + ch];
-    float y = w[ch * kc + kc - 1] * x;
-    for (uint k = 0; k + 1 < kc; k++) y += w[ch * kc + k] * hist[k * n + ch];
-    if (p.full) {
-        device const float *d = proj + off_dyn + head * kc;
-        y += d[0] * x;
-        for (uint lag = 1; lag < kc; lag++) y += d[lag] * hist[(kc - 1 - lag) * n + ch];
-    }
-    for (uint k = 0; k + 2 < kc; k++) hist[k * n + ch] = hist[(k + 1) * n + ch];
-    hist[(kc - 2) * n + ch] = x;
-    return (y + x) * p.conv_scale;
 }
 
 kernel void ink_attn_prep(device const float *proj [[buffer(0)]], device const float *q_scale [[buffer(1)]], device const float *rel_scale [[buffer(2)]],
@@ -57,8 +43,8 @@ kernel void ink_attn_prep(device const float *proj [[buffer(0)]], device const f
     }
     const uint h = g - p.hq, ch = h * IHD + t, n = p.hkv * IHD;
     const ulong dst = ((ulong)h * p.cap + p.pos % p.cap) * IHD + t;
-    const float k = conv_one(proj, p.off_k, p.off_kd, k_conv, hist_k, ch, n, h, p);
-    const float v = conv_one(proj, p.off_v, p.off_vd, v_conv, hist_v, ch, n, h, p);
+    const float k = conv_apply(proj[p.off_k + ch], k_conv, hist_k, ch, n, p.conv, p.full ? proj + p.off_kd + h * p.conv : nullptr, p.conv_scale);
+    const float v = conv_apply(proj[p.off_v + ch], v_conv, hist_v, ch, n, p.conv, p.full ? proj + p.off_vd + h * p.conv : nullptr, p.conv_scale);
     const float kn = sqrt(tg_sum(k * k, red, sg, lane)), vs = tg_sum(v * v, red, sg, lane);
     kcache[dst] = half(k * min(1.0f, p.qk_clip / (kn + 1e-6f)));
     vcache[dst] = half(v * rsqrt(vs / IHD + p.eps));

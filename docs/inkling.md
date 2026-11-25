@@ -283,3 +283,25 @@ KV 缓存：滑动层是 1024 行的环形缓冲（位置 t 存在 t mod 1024，
 试过不采用的：Q8_0 每条 lane 读两块（4 字节对齐的 32 位读）、每 SIMD 组 8 行（更慢，SIMD 组少）；512 线程线程组；把合并并入注意力末线程组（单线程组串行合并 3 个头，注意力从 23 µs 变 33 µs）；`ink_mix` 改 256 线程；把归一放进 gate_up 每个线程组（重复读归一权重，慢 1 ms，改为路由内核写一次）。
 
 未达成：tg128 ≥ 65 tok/s（需 15.4 ms/token，实测约 20.2 ms）；每次访问调度 ≤ 4（现为 10 / 14）。按现有内核带宽（230–240 GB/s）只读权重就要约 15.6 ms，65 tok/s 需要权重读取接近峰值且其余开销接近零。
+
+## 预填充（T6.6）
+
+`InklingGpu::prefill` 每块最多 128 个 token（`kInkPrefill`），一块一条命令缓冲；最后一块之后取最后一个 token 的各状态，接解码路径的最终混合、unembed、argmax。每次层访问的步骤与解码相同，按 token 批量：
+
+- 混合、消息门、路由：网格多一维 token（与解码共用内核，解码时 token 数为 1）。循环第 2、3 遍的消息按每个 token 各算一份。
+- 稠密投影 `ink_q8_b`：每个 SIMD 组 4 行 × 8 个 token，权重块读一次、解码一次，乘 8 个 token；归一权重并入权重，平方和按 token 累加。
+- 注意力 `ink_attn_prep_b`、`ink_attn_b`：q、r 按 token 并行；k、v 的短卷积按通道在块内逐 token 顺序做。滑动层环形缓冲容量改为 1024 + 128，块内后写的 token 不会覆盖前面 token 仍要读的位置；窗口下界按 1024 算。
+- 输出投影与 FFN 之后的短卷积、残差：`ink_res_seq` 每通道一个线程，块内逐 token 顺序做。
+- 专家：`moe_group` 按专家把（token，槽位）排成列表；`moe_gate_up_g`、`moe_down_g` 每个专家的权重块只读一次，乘该专家的最多 8 个 token；`ink_res_seq` 按路由权重求和。
+
+正确性：
+- `inkling_attn_test 1300`：块长 128 的批量注意力与逐位置路径误差相同（滑动 6.3e-4，全注意力 9.9e-4，对照 `InklingRef::attend`）。
+- `inkling_moe_test`：128 个 token 的分组 MoE，每层抽查 8 个 token，共 192 个，全部与 `InklingRef::moe` 一致，最大相对误差 5.3e-7。
+- `inkling_gpu_test models/inkling-2-mini-m5w 8 --prefill`：27 个 token 的提示一次预填充，再解码 7 个位置，top-1 与 `InklingRef` 8/8；最后一个提示位置 logits 误差 4.2e-3（逐 token 路径同位置 4.2e-3）。
+- `inkling_gpu_test ... N --prefill-vs-step`：N = 27、64、128、129、130、160、192、199、201、256、300、1300 时预填充与逐 token 解码的下一个 token 相同；N = 200 时不同（200004 对 200008），对照 `InklingRef`：两条路径在该处的 logits 误差同量级（0.046 与 0.055），属路由近似并列，所以这个模式不是严格的通过判据；logits 差 0.004–0.25，来自路由近似并列（两条路径对 `InklingRef` 的误差同量级：64 个 token 时 0.065 与 0.037）。
+
+实测（`m5e bench -m models/inkling-2-mini-m5w -p N -n 32`）：pp512 131.8 tok/s，pp2048 127.9 tok/s（逐 token 约 49 tok/s；llama.cpp 373 tok/s）。每块 128 个 token 约 1 s，其中分组专家约 0.8 s（每层约 17 ms：gate_up 约 12 ms，down 约 5 ms）。按每 token 64 M 次乘加算，专家部分约 0.94 TFLOPS，是 SIMD fp32 峰值的约 15%，受算力限制，不是带宽。
+
+试过不采用的：专家按 K 方向 128 一段把 8 个 token 的输入放进线程组内存、256 线程线程组（18.1 ms/层，更慢）；simdgroup_matrix（fp16，64 行 × 16 个 token 一块，每 32 个 K 反量化一次）gate_up 只快约 2 ms/层，且激活变 fp16 后误差 3.9e-4。
+
+未达成：pp2048 ≥ 2000 tok/s；矩阵乘吞吐 ≥ T0.3 峰值 80%（本条没有用 `matmul2d`）。原生 NVFP4 的 E4M3 块尺度不能直接喂 `matmul2d`（T0.2），要先在转换时把专家重排成矩阵单元能读的格式（例如 int8 或 fp16 分块），这是下一步。

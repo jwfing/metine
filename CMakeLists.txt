@@ -22,7 +22,7 @@ function(add_metallib name std)
   endforeach()
   add_custom_command(OUTPUT ${out}
     COMMAND xcrun -sdk macosx metal -std=${std} -O3 ${srcs} -o ${out}
-    DEPENDS ${srcs}
+    DEPENDS ${srcs} ${CMAKE_SOURCE_DIR}/src/kernels/conv.h ${CMAKE_SOURCE_DIR}/src/quant_tables.h
     COMMENT "metallib ${name}")
   add_custom_target(${name}_metallib DEPENDS ${out})
 endfunction()

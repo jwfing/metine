@@ -295,15 +295,16 @@ int bench_inkling(const std::string &dir, int np, int ng) {
             if (t) bytes += (double)t->bytes;
         bytes += (double)(L.w13->bytes + L.s13->bytes + L.w2->bytes + L.s2->bytes) * c.top_k / c.experts;
     }
-    model.step(1000);
+    std::vector<int32_t> ptoks;
+    for (int i = 0; i < np; i++) ptoks.push_back(1000 + i % 1000);
+    model.prefill(ptoks.data(), std::min<uint32_t>(np, kInkPrefill));
     model.reset();
     double t0 = now();
-    for (int i = 0; i + 1 < np; i++) model.step(1000 + i % 1000);
+    int32_t last = model.prefill(ptoks.data(), (uint32_t)np);
     double t1 = now(), g1 = model.gpu.gpu_seconds;
-    int32_t last = 1000 + (np - 1) % 1000;
     for (int i = 0; i < ng; i++) last = model.step(last);
     double t2 = now(), gpu_busy = model.gpu.gpu_seconds - g1, tg = ng / (t2 - t1), gbs = bytes * tg / 1e9;
-    printf("pp%d\t%.2f tok/s\t(token by token)\n", np - 1, (np - 1) / (t1 - t0));
+    printf("pp%d\t%.2f tok/s\n", np, np / (t1 - t0));
     printf("tg%d\t%.2f tok/s\n", ng, tg);
     printf("bytes_per_token\t%.3f GB\t(dense Q8_0, 8 of %d experts, router, unembed rows used)\n", bytes / 1e9, c.experts);
     printf("bandwidth\t%.1f GB/s\t%.1f%% of %.1f GB/s\n", gbs, 100.0 * gbs / kPeakGBs, kPeakGBs);

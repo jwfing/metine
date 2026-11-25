@@ -109,7 +109,55 @@ int main(int argc, char **argv) {
         M5E_LOG("moe decode, %d visits per token: %.3f ms per token (%s, GPU time over %d tokens)", c.visits(), t * 1e3 / N,
                 route_only ? "route only" : "route + gate_up + down", N);
     }
-    const bool ok = id_miss == 0 && worst < 1e-4;
+    const uint32_t TB = 128;
+    GpuBuf bx = gpu.alloc_buffer((uint64_t)TB * H * 4), bxn = gpu.alloc_buffer((uint64_t)TB * H * 4), bsc = gpu.alloc_buffer((uint64_t)TB * E * 4),
+           bcnt = gpu.alloc_buffer(TB * 4), bids = gpu.alloc_buffer(TB * K * 4), bw = gpu.alloc_buffer(TB * K * 4), offs = gpu.alloc_buffer((E + 1) * 4),
+           lst = gpu.alloc_buffer(TB * K * 4), bact = gpu.alloc_buffer((uint64_t)TB * K * F * 4), bpart = gpu.alloc_buffer((uint64_t)TB * K * H * 4);
+    memset(bcnt.cpu, 0, bcnt.bytes);
+    double worst_b = 0;
+    int miss_b = 0;
+    double tb = 0;
+    for (int li = 0; li < c.layers; li++) {
+        const std::string p = "l" + std::to_string(li) + ".";
+        const Tensor *w13 = get(p + "w13.weight"), *s13 = get(p + "w13.scale"), *w2 = get(p + "w2.weight"), *s2 = get(p + "w2.scale");
+        const uint32_t mx = w13->dtype == DType::F8_E4M3;
+        const uint64_t f13 = mx ? gpu.addr(*s13) : gpu.addr(*get(p + "w13.factor")), f2 = mx ? gpu.addr(*s2) : gpu.addr(*get(p + "w2.factor"));
+        MoeParams pg{F, H, K, 2 * F, c.gate_softcap, c.up_softcap, mx, 0, 0}, pd{H, F, K, H, c.gate_softcap, c.up_softcap, mx, 0, 0};
+        for (uint64_t i = 0; i < (uint64_t)TB * H; i++) ((float *)bx.cpu)[i] = 3.0f * nd(rng);
+        const uint32_t gp2[2] = {TB * K, E};
+        gpu.begin();
+        gpu.dispatch("moe_route", (E + 7) / 8, TB, 256,
+                     {gpu.addr(*get(p + "router")), gpu.addr(*get(p + "router_bias")), bx.addr, bsc.addr, bcnt.addr, bids.addr, bw.addr,
+                      gpu.addr(*get(p + "ffn_norm")), bxn.addr},
+                     &rp, sizeof(rp));
+        gpu.barrier();
+        gpu.dispatch("moe_group", 1, 1, 1024, {bids.addr, offs.addr, lst.addr}, gp2, sizeof(gp2));
+        gpu.barrier();
+        gpu.dispatch("moe_gate_up_g", (F + 3) / 4, E, 64, {gpu.addr(*w13), gpu.addr(*s13), f13, offs.addr, lst.addr, bxn.addr, bact.addr}, &pg, sizeof(pg));
+        gpu.barrier();
+        gpu.dispatch("moe_down_g", (H + 7) / 8, E, 64, {gpu.addr(*w2), gpu.addr(*s2), f2, offs.addr, lst.addr, bact.addr, bpart.addr}, &pd, sizeof(pd));
+        tb += gpu.end_and_wait();
+        for (uint32_t t = 0; t < TB; t += 16) {
+            const float *raw = (const float *)bx.cpu + (size_t)t * H;
+            double ss = 0;
+            for (uint32_t i = 0; i < H; i++) ss += (double)raw[i] * raw[i];
+            const float inv = (float)(1.0 / std::sqrt(ss / H + c.eps));
+            for (uint32_t i = 0; i < H; i++) mn[i] = raw[i] * inv * m.layers[li].ffn_norm[i];
+            m.moe(m.layers[li], mn.data(), f.data());
+            double num = 0, den = 0;
+            for (uint32_t i = 0; i < H; i++) {
+                double v = 0;
+                for (uint32_t s = 0; s < K; s++) v += (double)((float *)bw.cpu)[t * K + s] * ((float *)bpart.cpu)[((size_t)t * K + s) * H + i];
+                num = std::max(num, std::fabs(v - f[i]));
+                den = std::max(den, (double)std::fabs(f[i]));
+            }
+            if (num / den > 1e-3) miss_b++;
+            else worst_b = std::max(worst_b, num / den);
+        }
+    }
+    M5E_LOG("grouped moe, %u tokens per layer: %d of %d checked tokens off (routing), max rel err %.3g; %.2f ms per layer (GPU time)", TB, miss_b,
+            c.layers * (int)TB / 16, worst_b, tb * 1e3 / c.layers);
+    const bool ok = id_miss == 0 && worst < 1e-4 && miss_b == 0 && worst_b < 1e-4;
     printf("%s\n", ok ? "OK" : "FAIL");
     return ok ? 0 : 1;
 }

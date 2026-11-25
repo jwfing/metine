@@ -14,12 +14,12 @@ const uint32_t kTopGroups = 128, kTopMax = 32, kChunk = 64, kHead = 128;
 const uint32_t kSlotH = 4, kSlotPre = 5, kSlots = 6;
 
 struct MixParams {
-    uint32_t h, n, nq;
+    uint32_t h, n, nq, layers, tmax;
     uint32_t idx[8];
 };
 
 struct CtrlParams {
-    uint32_t h, rank, nc, x_stride, msg0;
+    uint32_t h, rank, nc, x_stride, msg0, x_tok, m_tok;
 };
 
 struct Q8Params {
@@ -56,6 +56,24 @@ struct SampleParams {
 
 struct EmbedParams {
     uint32_t k, slot;
+};
+
+struct Q8BParams {
+    uint32_t k, rows, nseg, T;
+    uint32_t seg_end[4], seg_w[4], seg_row0[4], seg_in[4], seg_norm[4];
+    uint32_t in_tok, out_tok;
+    float eps;
+};
+
+struct AttnBParams {
+    uint32_t hq, hkv, pos0, T, cap, window, ext, d_rel, full, conv, in_tok;
+    uint32_t off_q, off_k, off_v, off_gate, off_r, off_sink, off_kd, off_vd;
+    float alpha, floor_n, qk_clip, rel_clip, eps, conv_scale, scale;
+};
+
+struct ResParams {
+    uint32_t h, T, mode, top_k, conv, block_start;
+    float conv_scale;
 };
 
 }
@@ -141,7 +159,7 @@ InklingGpu::InklingGpu(const std::string &dir, uint32_t max_ctx_)
     for (int vi = 0; vi < c.visits(); vi++) {
         const int li = vi < c.layers ? vi : c.loop_start + (vi - c.layers) % (c.loop_end - c.loop_start);
         VisitBufs &V = visits[vi];
-        V.cap = layers[li].full ? max_ctx : std::min<uint32_t>(max_ctx, c.window);
+        V.cap = layers[li].full ? max_ctx : std::min<uint32_t>(max_ctx, c.window + kInkPrefill);
         V.kc = gpu.alloc_buffer((uint64_t)c.kv_heads * V.cap * kHead * 2);
         V.vc = gpu.alloc_buffer((uint64_t)c.kv_heads * V.cap * kHead * 2);
         V.hist[0] = gpu.alloc_buffer((uint64_t)(KC - 1) * KV * 4);
@@ -172,6 +190,27 @@ InklingGpu::InklingGpu(const std::string &dir, uint32_t max_ctx_)
     top = gpu.alloc_buffer(kTopGroups * kTopMax * 8);
     seen = gpu.alloc_buffer(c.vocab);
     tokens = gpu.alloc_buffer(16);
+    const uint64_t TM = kInkPrefill;
+    pslots = gpu.alloc_buffer(kSlots * TM * H * 4);
+    pmixed = gpu.alloc_buffer(3 * TM * H * 4);
+    psrc = gpu.alloc_buffer(3 * TM * H * 4);
+    pproj = gpu.alloc_buffer(TM * P * 4);
+    pq = gpu.alloc_buffer(TM * Q * 4);
+    pr = gpu.alloc_buffer(TM * R * 4);
+    patt = gpu.alloc_buffer(TM * Q * 4);
+    pmsgs = gpu.alloc_buffer(TM * core * 4 * H * 4);
+    pz = gpu.alloc_buffer(TM * 3 * c.gate_rank * 4);
+    pscores = gpu.alloc_buffer(TM * c.experts * 4);
+    pcounter = gpu.alloc_buffer(TM * 4);
+    pids = gpu.alloc_buffer(TM * c.top_k * 4);
+    pwts = gpu.alloc_buffer(TM * c.top_k * 4);
+    pxn = gpu.alloc_buffer(TM * H * 4);
+    offs = gpu.alloc_buffer((c.experts + 1) * 4);
+    list = gpu.alloc_buffer(TM * c.top_k * 4);
+    pact = gpu.alloc_buffer(TM * c.top_k * c.ffn * 4);
+    ppart = gpu.alloc_buffer(TM * c.top_k * H * 4);
+    py = gpu.alloc_buffer(TM * H * 4);
+    ptok = gpu.alloc_buffer(TM * 4);
     for (int j = 0; j < (int)core; j++) {
         const Tensor *t = vec("l" + std::to_string(c.loop_start + j) + ".msg_query", 4 * (int64_t)H);
         memcpy(msgq.cpu + (uint64_t)j * 4 * H * 4, t->data, t->bytes);
@@ -184,6 +223,7 @@ void InklingGpu::reset() {
     for (VisitBufs &V : visits)
         for (GpuBuf &b : V.hist) memset(b.cpu, 0, b.bytes);
     memset(counter.cpu, 0, 4);
+    memset(pcounter.cpu, 0, pcounter.bytes);
     memset(seen.cpu, 0, seen.bytes);
     pos = 0;
 }
@@ -220,7 +260,7 @@ void InklingGpu::encode_forward() {
     gpu.barrier();
     for (int li = c.loop_start; li < c.loop_end; li++) encode_visit(li, li, -1);
     for (int p = 1; p < c.passes; p++) {
-        MixParams mp{H, 2, 4, {(uint32_t)(c.loop_start / c.block + 1), kSlotH}};
+        MixParams mp{H, 2, 4, core, 1, {(uint32_t)(c.loop_start / c.block + 1), kSlotH}};
         gpu.dispatch("ink_mix", 4, core, 1024, {slot, msgq.addr, msgs.addr}, &mp, sizeof(mp));
         gpu.barrier();
         gpu.dispatch("ink_copy", (n4 + 255) / 256, 1, 256, {slot + kSlotPre * H * 4, h_addr}, &n4, 4);
@@ -228,7 +268,14 @@ void InklingGpu::encode_forward() {
         for (int j = 0; j < (int)core; j++) encode_visit(c.loop_start + j, c.layers + (p - 1) * core + j, j);
     }
     for (int li = c.loop_end; li < c.layers; li++) encode_visit(li, li, -1);
-    MixParams mp{H, (uint32_t)(c.layers / c.block + 1), 1, {}};
+    encode_final();
+}
+
+void InklingGpu::encode_final() {
+    const InklingConfig &c = cfg;
+    const uint32_t H = c.hidden;
+    const uint64_t slot = slots.addr, h_addr = slot + kSlotH * H * 4;
+    MixParams mp{H, (uint32_t)(c.layers / c.block + 1), 1, 1, 1, {}};
     for (int b = 0; b < c.layers / c.block; b++) mp.idx[b] = b;
     mp.idx[c.layers / c.block] = kSlotH;
     gpu.dispatch("ink_mix", 1, 1, 1024, {slot, gpu.addr(*out_query), mixed.addr}, &mp, sizeof(mp));
@@ -253,7 +300,7 @@ void InklingGpu::encode_visit(int li, int vi, int msg_layer) {
     const uint32_t nb_attn = li == 0 ? 0 : (li - 1) / c.block + 1, nb_ffn = li / c.block + 1, nq = L.full ? 3 : 1;
     uint64_t in = h_addr;
     if (li > 0) {
-        MixParams mp{H, nb_attn + 1, nq, {}};
+        MixParams mp{H, nb_attn + 1, nq, 1, 1, {}};
         for (uint32_t b = 0; b < nb_attn; b++) mp.idx[b] = b;
         mp.idx[nb_attn] = kSlotH;
         gpu.dispatch("ink_mix", nq, 1, 1024, {slot, gpu.addr(*L.attn_query), mixed.addr}, &mp, sizeof(mp));
@@ -262,7 +309,7 @@ void InklingGpu::encode_visit(int li, int vi, int msg_layer) {
     }
     const bool ctrl = msg_layer >= 0;
     auto control = [&](uint32_t nc, uint32_t first, uint32_t x_stride, uint64_t x) {
-        CtrlParams cp{H, (uint32_t)c.gate_rank, nc, x_stride, (uint32_t)msg_layer * 4 + first};
+        CtrlParams cp{H, (uint32_t)c.gate_rank, nc, x_stride, (uint32_t)msg_layer * 4 + first, 0, 0};
         auto wa = [&](uint32_t k, uint32_t part) { return gpu.addr(*L.ctrl[first + std::min(k, nc - 1)][part]); };
         gpu.dispatch("ink_ctrl_down", (nc * c.gate_rank + 7) / 8, 1, 256, {wa(0, 0), wa(1, 0), wa(2, 0), x, msgs.addr, z.addr}, &cp, sizeof(cp));
         gpu.barrier();
@@ -300,7 +347,7 @@ void InklingGpu::encode_visit(int li, int vi, int msg_layer) {
     }
     gpu.dispatch("ink_q8", (pp.rows + 63) / 32, 1, 256, {w[0], w[1], w[2], in, nw[0], nw[1], nw[2], proj.addr, n0, proj.addr, h_addr, h_addr}, &pp, sizeof(pp));
     gpu.barrier();
-    const uint32_t p32 = (uint32_t)pos, lo = L.full ? 0 : (p32 + 1 > V.cap ? p32 + 1 - V.cap : 0), used = (p32 - lo + kChunk) / kChunk;
+    const uint32_t p32 = (uint32_t)pos, lo = L.full || p32 + 1 <= (uint32_t)c.window ? 0 : p32 + 1 - c.window, used = (p32 - lo + kChunk) / kChunk;
     ap.hq = c.heads, ap.hkv = c.kv_heads, ap.pos = p32, ap.lo = lo, ap.cap = V.cap, ap.n_chunks = (max_ctx + kChunk - 1) / kChunk;
     ap.ext = L.full ? c.rel_extent : c.window, ap.d_rel = c.d_rel, ap.full = L.full, ap.conv = KC;
     ap.tau = 1.0f + c.log_alpha * std::log(std::max((float)(pos + 1) / c.log_floor, 1.0f));
@@ -322,7 +369,7 @@ void InklingGpu::encode_visit(int li, int vi, int msg_layer) {
                  {ao, ao, ao, att.addr, n0, n0, n0, h_addr, gpu.addr(*L.attn_conv), V.hist[2].addr, h_addr, slot + (uint64_t)(li / c.block) * H * 4}, &op,
                  sizeof(op));
     gpu.barrier();
-    MixParams mp{H, nb_ffn + 1, 1, {}};
+    MixParams mp{H, nb_ffn + 1, 1, 1, 1, {}};
     for (uint32_t b = 0; b < nb_ffn; b++) mp.idx[b] = b;
     mp.idx[nb_ffn] = kSlotH;
     gpu.dispatch("ink_mix", 1, 1, 1024, {slot, gpu.addr(*L.ffn_query), mixed.addr}, &mp, sizeof(mp));
@@ -344,5 +391,163 @@ void InklingGpu::encode_visit(int li, int vi, int msg_layer) {
     MoeParams dp{H, (uint32_t)c.ffn, (uint32_t)c.top_k, H, c.gate_softcap, c.up_softcap, L.mx, KC, post_scale};
     gpu.dispatch("moe_down", (H + 7) / 8, 1, 64,
                  {gpu.addr(*L.w2), gpu.addr(*L.s2), f2, ids.addr, wts.addr, act.addr, h_addr, gpu.addr(*L.ffn_conv), V.hist[3].addr}, &dp, sizeof(dp));
+    gpu.barrier();
+}
+
+int32_t InklingGpu::prefill(const int32_t *toks, uint32_t n) {
+    if (n == 0) M5E_FAIL("inkling gpu: empty prefill");
+    if ((uint64_t)pos + n > max_ctx) M5E_FAIL("inkling gpu: prefill of %u tokens at position %d exceeds context %u", n, pos, max_ctx);
+    for (uint32_t i = 0; i < n; i++)
+        if (toks[i] < 0 || toks[i] >= cfg.vocab_unpadded) M5E_FAIL("inkling gpu: token %d out of range", toks[i]);
+    for (uint32_t t0 = 0; t0 < n; t0 += kInkPrefill) {
+        const uint32_t T = std::min(kInkPrefill, n - t0);
+        memcpy(ptok.cpu, toks + t0, T * 4);
+        gpu.begin();
+        encode_chunk(T);
+        if (t0 + T == n) {
+            const uint32_t H = cfg.hidden, n4 = H / 4;
+            for (uint32_t s = 0; s < kSlots; s++)
+                gpu.dispatch("ink_copy", (n4 + 255) / 256, 1, 256, {pslots.addr + ((uint64_t)s * kInkPrefill + T - 1) * H * 4, slots.addr + (uint64_t)s * H * 4},
+                             &n4, 4);
+            gpu.barrier();
+            encode_final();
+        }
+        gpu.end_and_wait();
+        pos += (int)T;
+    }
+    return (int32_t)((uint32_t *)tokens.cpu)[1];
+}
+
+void InklingGpu::encode_chunk(uint32_t T) {
+    const InklingConfig &c = cfg;
+    const uint32_t H = c.hidden, core = c.loop_end - c.loop_start, n4 = T * H / 4;
+    const uint64_t TM = kInkPrefill, h_rows = pslots.addr + kSlotH * TM * H * 4, pre_rows = pslots.addr + kSlotPre * TM * H * 4;
+    const uint32_t k = H;
+    gpu.dispatch("ink_embed_b", (H / 32 + 63) / 64, T, 64, {gpu.addr(*embed), pmixed.addr, ptok.addr}, &k, 4);
+    gpu.barrier();
+    const float rp[2] = {(float)H, c.eps};
+    gpu.dispatch("ink_rmsnorm", T, 1, 1024, {pmixed.addr, gpu.addr(*embed_norm), h_rows}, rp, sizeof(rp));
+    gpu.barrier();
+    for (int li = 0; li < c.loop_start; li++) encode_visit_b(li, li, -1, T);
+    gpu.dispatch("ink_copy", (n4 + 255) / 256, 1, 256, {h_rows, pre_rows}, &n4, 4);
+    gpu.barrier();
+    for (int li = c.loop_start; li < c.loop_end; li++) encode_visit_b(li, li, -1, T);
+    for (int p = 1; p < c.passes; p++) {
+        MixParams mp{H, 2, 4, core, (uint32_t)TM, {(uint32_t)(c.loop_start / c.block + 1), kSlotH}};
+        gpu.dispatch("ink_mix", 4, T * core, 1024, {pslots.addr, msgq.addr, pmsgs.addr}, &mp, sizeof(mp));
+        gpu.barrier();
+        gpu.dispatch("ink_copy", (n4 + 255) / 256, 1, 256, {pre_rows, h_rows}, &n4, 4);
+        gpu.barrier();
+        for (int j = 0; j < (int)core; j++) encode_visit_b(c.loop_start + j, c.layers + (p - 1) * core + j, j, T);
+    }
+    for (int li = c.loop_end; li < c.layers; li++) encode_visit_b(li, li, -1, T);
+}
+
+void InklingGpu::encode_visit_b(int li, int vi, int msg_layer, uint32_t T) {
+    const InklingConfig &c = cfg;
+    const LayerW &L = layers[li];
+    VisitBufs &V = visits[vi];
+    const uint32_t H = c.hidden, Q = c.heads * kHead, KV = c.kv_heads * kHead, R = c.heads * c.d_rel, S = c.heads, KC = c.conv, DY = c.kv_heads * KC;
+    const uint32_t core = c.loop_end - c.loop_start, P = 2 * Q + 2 * KV + R + S + 2 * DY, TM = kInkPrefill;
+    const uint64_t h_rows = pslots.addr + (uint64_t)kSlotH * TM * H * 4;
+    const uint32_t nb_attn = li == 0 ? 0 : (li - 1) / c.block + 1, nb_ffn = li / c.block + 1, nq = L.full ? 3 : 1;
+    uint64_t in = h_rows;
+    uint32_t in_tok = H;
+    if (li > 0) {
+        MixParams mp{H, nb_attn + 1, nq, 1, TM, {}};
+        for (uint32_t b = 0; b < nb_attn; b++) mp.idx[b] = b;
+        mp.idx[nb_attn] = kSlotH;
+        gpu.dispatch("ink_mix", nq, T, 1024, {pslots.addr, gpu.addr(*L.attn_query), pmixed.addr}, &mp, sizeof(mp));
+        gpu.barrier();
+        in = pmixed.addr, in_tok = nq * H;
+    }
+    const bool ctrl = msg_layer >= 0;
+    auto control = [&](uint32_t nc, uint32_t first, uint32_t x_stride, uint64_t x, uint32_t x_tok) {
+        CtrlParams cp{H, (uint32_t)c.gate_rank, nc, x_stride, (uint32_t)msg_layer * 4 + first, x_tok, core * 4};
+        auto wa = [&](uint32_t kk, uint32_t part) { return gpu.addr(*L.ctrl[first + std::min(kk, nc - 1)][part]); };
+        gpu.dispatch("ink_ctrl_down", (nc * c.gate_rank + 7) / 8, T, 256, {wa(0, 0), wa(1, 0), wa(2, 0), x, pmsgs.addr, pz.addr}, &cp, sizeof(cp));
+        gpu.barrier();
+        gpu.dispatch("ink_ctrl_apply", (H + 255) / 256, nc * T, 256,
+                     {wa(0, 1), wa(1, 1), wa(2, 1), wa(0, 2), wa(1, 2), wa(2, 2), x, pmsgs.addr, pz.addr, psrc.addr}, &cp, sizeof(cp));
+        gpu.barrier();
+    };
+    if (ctrl) {
+        control(3, 0, L.full ? H : 0, in, in_tok);
+        in = psrc.addr, in_tok = 3 * H;
+    }
+    Q8BParams pp{H, 0, 0, T, {}, {}, {}, {}, {}, in_tok, P, c.eps};
+    AttnBParams ap{};
+    const uint64_t n0 = gpu.addr(*L.norm[0]);
+    uint64_t w[3] = {gpu.addr(*L.attn_in), gpu.addr(*L.attn_in), gpu.addr(*L.attn_in)}, nw[3] = {n0, n0, n0};
+    if (L.full) {
+        const uint32_t a = 2 * Q + R + S;
+        pp.rows = a + 2 * (KV + DY);
+        pp.nseg = 3;
+        const uint32_t ends[3] = {a, a + KV + DY, a + 2 * (KV + DY)};
+        for (int s = 0; s < 3; s++) pp.seg_end[s] = ends[s], pp.seg_w[s] = s, pp.seg_in[s] = s, pp.seg_norm[s] = s;
+        w[1] = gpu.addr(*L.k_in);
+        w[2] = gpu.addr(*L.v_in);
+        nw[1] = gpu.addr(*L.norm[1]);
+        nw[2] = gpu.addr(*L.norm[2]);
+        ap.off_q = 0, ap.off_gate = Q, ap.off_r = 2 * Q, ap.off_sink = 2 * Q + R, ap.off_k = a, ap.off_kd = a + KV, ap.off_v = a + KV + DY,
+        ap.off_vd = a + 2 * KV + DY;
+    } else {
+        pp.rows = 2 * Q + 2 * KV + R + S;
+        pp.nseg = ctrl ? 4 : 1;
+        const uint32_t ends[4] = {Q, Q + KV, Q + 2 * KV, pp.rows}, ins[4] = {0, 1, 2, 0};
+        for (uint32_t s = 0; s < pp.nseg; s++)
+            pp.seg_end[s] = ctrl ? ends[s] : pp.rows, pp.seg_row0[s] = s ? ends[s - 1] : 0, pp.seg_in[s] = ctrl ? ins[s] : 0;
+        ap.off_q = 0, ap.off_k = Q, ap.off_v = Q + KV, ap.off_gate = Q + 2 * KV, ap.off_r = 2 * Q + 2 * KV, ap.off_sink = 2 * Q + 2 * KV + R;
+    }
+    gpu.dispatch("ink_q8_b", (pp.rows + 7) / 8, (T + 7) / 8, 64, {w[0], w[1], w[2], in, nw[0], nw[1], nw[2], pproj.addr}, &pp, sizeof(pp));
+    gpu.barrier();
+    ap.hq = c.heads, ap.hkv = c.kv_heads, ap.pos0 = (uint32_t)pos, ap.T = T, ap.cap = V.cap, ap.window = c.window;
+    ap.ext = L.full ? c.rel_extent : c.window, ap.d_rel = c.d_rel, ap.full = L.full, ap.conv = KC, ap.in_tok = P;
+    ap.alpha = c.log_alpha, ap.floor_n = c.log_floor, ap.qk_clip = c.qk_clip, ap.rel_clip = c.rel_clip, ap.eps = c.eps;
+    ap.conv_scale = 1.0f / std::sqrt((float)((L.full ? 2 : 1) * KC + 1)), ap.scale = 1.0f / std::sqrt((float)kHead);
+    gpu.dispatch("ink_attn_prep_b", c.heads + c.kv_heads, T, kHead,
+                 {pproj.addr, gpu.addr(*L.q_scale), gpu.addr(*L.rel_scale), gpu.addr(*L.k_conv), gpu.addr(*L.v_conv), V.hist[0].addr, V.hist[1].addr, pq.addr,
+                  pr.addr, V.kc.addr, V.vc.addr},
+                 &ap, sizeof(ap));
+    gpu.barrier();
+    gpu.dispatch("ink_attn_b", c.kv_heads, T, 128, {pq.addr, pr.addr, gpu.addr(*L.rel_proj), V.kc.addr, V.vc.addr, pproj.addr, patt.addr}, &ap, sizeof(ap));
+    gpu.barrier();
+    const float post_scale = 1.0f / std::sqrt((float)(KC + 1));
+    const uint64_t ao = gpu.addr(*L.attn_out);
+    Q8BParams op{Q, H, 1, T, {H}, {0}, {0}, {0}, {3}, Q, H, c.eps};
+    gpu.dispatch("ink_q8_b", (H + 7) / 8, (T + 7) / 8, 64, {ao, ao, ao, patt.addr, n0, n0, n0, py.addr}, &op, sizeof(op));
+    gpu.barrier();
+    ResParams rp{H, T, 0, (uint32_t)c.top_k, KC, li % c.block == 0, post_scale};
+    const uint64_t blk = pslots.addr + (uint64_t)(li / c.block) * TM * H * 4;
+    gpu.dispatch("ink_res_seq", (H + 255) / 256, 1, 256, {py.addr, pwts.addr, gpu.addr(*L.attn_conv), V.hist[2].addr, h_rows, blk}, &rp, sizeof(rp));
+    gpu.barrier();
+    MixParams mp{H, nb_ffn + 1, 1, 1, TM, {}};
+    for (uint32_t b = 0; b < nb_ffn; b++) mp.idx[b] = b;
+    mp.idx[nb_ffn] = kSlotH;
+    gpu.dispatch("ink_mix", 1, T, 1024, {pslots.addr, gpu.addr(*L.ffn_query), pmixed.addr}, &mp, sizeof(mp));
+    gpu.barrier();
+    uint64_t fin = pmixed.addr;
+    if (ctrl) {
+        control(1, 3, 0, pmixed.addr, H);
+        fin = psrc.addr;
+    }
+    RouteParams rt{(uint32_t)c.experts, H, (uint32_t)c.top_k, c.route_scale, 1, c.eps};
+    gpu.dispatch("moe_route", (c.experts + 7) / 8, T, 256,
+                 {gpu.addr(*L.router), gpu.addr(*L.router_bias), fin, pscores.addr, pcounter.addr, pids.addr, pwts.addr, gpu.addr(*L.ffn_norm), pxn.addr}, &rt,
+                 sizeof(rt));
+    gpu.barrier();
+    const uint32_t gp2[2] = {T * (uint32_t)c.top_k, (uint32_t)c.experts};
+    gpu.dispatch("moe_group", 1, 1, 1024, {pids.addr, offs.addr, list.addr}, gp2, sizeof(gp2));
+    gpu.barrier();
+    const uint64_t f13 = L.mx ? gpu.addr(*L.s13) : gpu.addr(*L.f13), f2 = L.mx ? gpu.addr(*L.s2) : gpu.addr(*L.f2);
+    MoeParams gp{(uint32_t)c.ffn, H, (uint32_t)c.top_k, 2 * (uint32_t)c.ffn, c.gate_softcap, c.up_softcap, L.mx, 0, 0};
+    gpu.dispatch("moe_gate_up_g", (c.ffn + 3) / 4, c.experts, 64, {gpu.addr(*L.w13), gpu.addr(*L.s13), f13, offs.addr, list.addr, pxn.addr, pact.addr}, &gp,
+                 sizeof(gp));
+    gpu.barrier();
+    MoeParams dp{H, (uint32_t)c.ffn, (uint32_t)c.top_k, H, c.gate_softcap, c.up_softcap, L.mx, 0, 0};
+    gpu.dispatch("moe_down_g", (H + 7) / 8, c.experts, 64, {gpu.addr(*L.w2), gpu.addr(*L.s2), f2, offs.addr, list.addr, pact.addr, ppart.addr}, &dp, sizeof(dp));
+    gpu.barrier();
+    ResParams fr{H, T, 1, (uint32_t)c.top_k, KC, 0, post_scale};
+    gpu.dispatch("ink_res_seq", (H + 255) / 256, 1, 256, {ppart.addr, pwts.addr, gpu.addr(*L.ffn_conv), V.hist[3].addr, h_rows, h_rows}, &fr, sizeof(fr));
     gpu.barrier();
 }

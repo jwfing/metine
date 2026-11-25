@@ -1,8 +1,10 @@
 #include <metal_stdlib>
 using namespace metal;
 
+#include "conv.h"
+
 struct MixParams {
-    uint h, n, nq;
+    uint h, n, nq, layers, tmax;
     uint idx[8];
 };
 
@@ -11,14 +13,15 @@ kernel void ink_mix(device const float *slots [[buffer(0)]], device const float 
                     uint2 ntg [[threads_per_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
     threadgroup float red[32][16];
     const uint nt = ntg.x;
-    const ulong qi = (ulong)(tg.y * p.nq + tg.x) * p.h;
+    const uint tok = tg.y / p.layers, l = tg.y % p.layers;
+    const ulong qi = (ulong)(l * p.nq + tg.x) * p.h, oi = (ulong)((tok * p.layers + l) * p.nq + tg.x) * p.h;
     device const float *q = queries + qi;
     float ss[8], dq[8];
     for (uint s = 0; s < 8; s++) ss[s] = 0, dq[s] = 0;
     for (uint i = t; i < p.h; i += nt) {
         const float qv = q[i];
         for (uint s = 0; s < p.n; s++) {
-            const float x = slots[(ulong)p.idx[s] * p.h + i];
+            const float x = slots[((ulong)p.idx[s] * p.tmax + tok) * p.h + i];
             ss[s] += x * x;
             dq[s] += x * qv;
         }
@@ -39,44 +42,45 @@ kernel void ink_mix(device const float *slots [[buffer(0)]], device const float 
     for (uint s = 0; s < p.n; s++) sum += w[s] = exp(w[s] - mx);
     for (uint i = t; i < p.h; i += nt) {
         float o = 0;
-        for (uint s = 0; s < p.n; s++) o += w[s] / sum * inv[s] * slots[(ulong)p.idx[s] * p.h + i];
-        out[qi + i] = o;
+        for (uint s = 0; s < p.n; s++) o += w[s] / sum * inv[s] * slots[((ulong)p.idx[s] * p.tmax + tok) * p.h + i];
+        out[oi + i] = o;
     }
 }
 
 struct CtrlParams {
-    uint h, rank, nc, x_stride, msg0;
+    uint h, rank, nc, x_stride, msg0, x_tok, m_tok;
 };
 
 kernel void ink_ctrl_down(device const float *w0 [[buffer(0)]], device const float *w1 [[buffer(1)]], device const float *w2 [[buffer(2)]],
                           device const float *x [[buffer(3)]], device const float *msgs [[buffer(4)]], device float *z [[buffer(5)]],
-                          constant CtrlParams &p [[buffer(6)]], uint tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                          constant CtrlParams &p [[buffer(6)]], uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
                           uint nsg [[simdgroups_per_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
-    const uint row = tg * nsg + sg, c = row / p.rank, r = row % p.rank;
+    const uint row = tg.x * nsg + sg, c = row / p.rank, r = row % p.rank, t = tg.y;
     if (c >= p.nc) return;
     device const float4 *w = (device const float4 *)((c == 0 ? w0 : c == 1 ? w1 : w2) + (ulong)r * 2 * p.h);
-    device const float4 *xv = (device const float4 *)(x + c * p.x_stride), *mv = (device const float4 *)(msgs + (ulong)(p.msg0 + c) * p.h);
+    device const float4 *xv = (device const float4 *)(x + (ulong)t * p.x_tok + c * p.x_stride);
+    device const float4 *mv = (device const float4 *)(msgs + ((ulong)t * p.m_tok + p.msg0 + c) * p.h);
     float sx = 0, sm = 0, dx = 0, dm = 0;
     for (uint i = lane; i < p.h / 4; i += 32) {
         const float4 a = xv[i], b = mv[i];
         sx += dot(a, a), sm += dot(b, b), dx += dot(w[i], a), dm += dot(w[p.h / 4 + i], b);
     }
     sx = simd_sum(sx), sm = simd_sum(sm), dx = simd_sum(dx), dm = simd_sum(dm);
-    if (lane == 0) z[row] = dx * rsqrt(sx / p.h + 1e-6f) + dm * rsqrt(sm / p.h + 1e-6f);
+    if (lane == 0) z[t * p.nc * p.rank + row] = dx * rsqrt(sx / p.h + 1e-6f) + dm * rsqrt(sm / p.h + 1e-6f);
 }
 
 kernel void ink_ctrl_apply(device const float *f0 [[buffer(0)]], device const float *f1 [[buffer(1)]], device const float *f2 [[buffer(2)]],
                            device const float *g0 [[buffer(3)]], device const float *g1 [[buffer(4)]], device const float *g2 [[buffer(5)]],
                            device const float *x [[buffer(6)]], device const float *msgs [[buffer(7)]], device const float *z [[buffer(8)]],
                            device float *out [[buffer(9)]], constant CtrlParams &p [[buffer(10)]], uint2 gid [[thread_position_in_grid]]) {
-    const uint i = gid.x, c = gid.y;
+    const uint i = gid.x, c = gid.y % p.nc, t = gid.y / p.nc;
     if (i >= p.h) return;
     device const float4 *f = (device const float4 *)((c == 0 ? f0 : c == 1 ? f1 : f2) + (ulong)i * p.rank);
     device const float4 *g = (device const float4 *)((c == 0 ? g0 : c == 1 ? g1 : g2) + (ulong)i * p.rank);
-    device const float4 *zv = (device const float4 *)(z + c * p.rank);
+    device const float4 *zv = (device const float4 *)(z + (t * p.nc + c) * p.rank);
     float a = 0, b = 0;
     for (uint k = 0; k < p.rank / 4; k++) a += dot(f[k], zv[k]), b += dot(g[k], zv[k]);
-    out[c * p.h + i] = (1.0f - tanh(a)) * x[c * p.x_stride + i] + tanh(b) * msgs[(ulong)(p.msg0 + c) * p.h + i];
+    out[((ulong)t * p.nc + c) * p.h + i] = (1.0f - tanh(a)) * x[(ulong)t * p.x_tok + c * p.x_stride + i] + tanh(b) * msgs[((ulong)t * p.m_tok + p.msg0 + c) * p.h + i];
 }
 
 struct Q8Params {
@@ -85,14 +89,6 @@ struct Q8Params {
     float eps, cap, conv_scale;
     uint conv, block_start;
 };
-
-inline float conv_res(float x, device const float *cw, device float *hist, uint ch, uint n, uint kc, float scale) {
-    float y = cw[ch * kc + kc - 1] * x;
-    for (uint k = 0; k + 1 < kc; k++) y += cw[ch * kc + k] * hist[k * n + ch];
-    for (uint k = 0; k + 2 < kc; k++) hist[k * n + ch] = hist[(k + 1) * n + ch];
-    hist[(kc - 2) * n + ch] = x;
-    return (y + x) * scale;
-}
 
 kernel void ink_q8(device const uchar *w0 [[buffer(0)]], device const uchar *w1 [[buffer(1)]], device const uchar *w2 [[buffer(2)]],
                    device const float *in [[buffer(3)]], device const float *n0 [[buffer(4)]], device const float *n1 [[buffer(5)]],
@@ -148,7 +144,7 @@ kernel void ink_q8(device const uchar *w0 [[buffer(0)]], device const uchar *w1 
     if (p.mode == 0) {
         out[row] = y;
     } else if (p.mode == 1) {
-        const float c = conv_res(y, cw, hist, row, p.rows, p.conv, p.conv_scale), hv = h_in[row];
+        const float c = conv_apply(y, cw, hist, row, p.rows, p.conv, nullptr, p.conv_scale), hv = h_in[row];
         if (p.block_start) blk[row] = hv;
         out[row] = p.block_start ? c : hv + c;
     } else {
@@ -156,11 +152,13 @@ kernel void ink_q8(device const uchar *w0 [[buffer(0)]], device const uchar *w1 
     }
 }
 
-kernel void ink_rmsnorm(device const float *x [[buffer(0)]], device const float *w [[buffer(1)]], device float *out [[buffer(2)]],
-                        constant float2 &p [[buffer(3)]], uint t [[thread_index_in_threadgroup]], uint nt [[threads_per_threadgroup]],
-                        uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+kernel void ink_rmsnorm(device const float *xin [[buffer(0)]], device const float *w [[buffer(1)]], device float *oin [[buffer(2)]],
+                        constant float2 &p [[buffer(3)]], uint row [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]],
+                        uint nt [[threads_per_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
     threadgroup float red[32];
     const uint h = (uint)p.x;
+    device const float *x = xin + (ulong)row * h;
+    device float *out = oin + (ulong)row * h;
     float ss = 0;
     for (uint i = t; i < h; i += nt) ss += x[i] * x[i];
     ss = simd_sum(ss);
