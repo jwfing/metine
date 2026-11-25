@@ -158,3 +158,29 @@
 - 反量化：`tests/check_dequant.py` 对该文件的 F32、IQ4_NL、Q8_0 张量逐元素与 gguf-py 一致（T1.2）。
 - 端到端：T5.5 在该文件上与 llama.cpp 对照（层访问 ≤ 5.1e-4，贪心 93–116/256）。
 - 与原生权重：`tests/check_inkling_formats.py 64`：冰箱提示，GGUF 贪心生成 64 个 token，再在这条序列上分别用 GGUF 与原生（NVFP4/MXFP8）权重逐位置取 top-1，一致 61/64；`argmax` 模式的 GGUF 结果与自由贪心序列逐个相同。两份权重量化方式不同（IQ4_NL 由原生权重再量化），通过线取 80%（未见资料给出标准，本项目自定）。
+
+# Inkling GPU（M6）
+
+## 权重路径（T6.1）
+
+依据 T0.2–T0.4：`matmul2d` 的 fp4 只接受 ue8m0、块 32 的 MX 尺度，NVFP4（E4M3、块 16）不能直接喂矩阵单元。解码是读带宽受限的 GEMV，不需要矩阵单元，所以（A19）：
+
+- 专家：直接读原生字节。NVFP4（层 0..19）与 MXFP8（层 20..23）在 GEMV 内核里解码（E4M3 与 E2M1 查表，块尺度与每专家因子在点积后施加），不重量化。预填充的矩阵单元路径另做（T6.6）。
+- 稠密矩阵（q、k、v、o、门、相对状态、sink、动态卷积、嵌入、unembed）：原生是 bf16，每 token 48 次层访问约 2.6 GB，加 unembed 0.92 GB；按 PRD 第 3.1 节约 3 GB/token 的预算须压缩。转换时重量化成 Q8_0（每 32 个一组，fp16 尺度；GGUF 版本对稠密矩阵也用 Q8_0），稠密部分降到约 1.9 GB。专家每 token 约 1.8 GB（44 次 NVFP4 访问 1.58 GB，4 次 MXFP8 访问 0.26 GB），合计约 3.7 GB/token，仍高于 3 GB 预算，按 300 GB/s 解码上限约 80 tok/s；稠密保持 bf16 则约 5.4 GB。循环消息门（K = 64）与路由矩阵很小，保持 F32。
+- GGUF（IQ4_NL）路径的稠密矩阵本就是 Q8_0、专家是 IQ4_NL / Q8_0，内核已有（T2.9 的逐类型 GEMV，本条加 Q8_0）。
+
+## 内核（本条）
+
+- `moe_gate_up`：网格 y 为 8 个选中专家的槽位，专家号从 GPU 缓冲读（路由不回 CPU）；每个 SIMD 组算 2 个输出（交错存放的 gate、up 两行），直接写 softcap4(g)·σ(g)·softcap25(u)。
+- `moe_down`：每行对 8 个槽位按路由权重求和，不用原子操作。
+- `gemv_q8_0_{norm,add}`、`embed_q8_0`：加入逐类型 GEMV 族（每 256 个元素 8 个 34 字节块）。
+
+## 测试与实测
+
+- `kernel_test`：NVFP4 与 MXFP8 各一组（16 个专家选 8 个，gate_up 192 × 256、down 256 × 96），对照 CPU 的 `dequant_expert_row` 与双精度累加，最大相对误差 2.7e-7 / 9.7e-6；Q8_0 的 norm、add、embed 四项 ≤ 1.8e-7（embed 逐位一致）。共 83 项全部通过。
+- `build/gemm_q4_bench`，真实尺寸（128 个专家选 8 个，gate_up 2304 × 2304，down 2304 × 1152）：
+
+| 格式 | gate_up µs | down µs | 有效带宽 |
+|---|---|---|---|
+| NVFP4 | 121.0 | 67.7 | 189.9 GB/s |
+| MXFP8 | 208.0 | 92.5 | 218.6 GB/s |

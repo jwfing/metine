@@ -127,6 +127,8 @@ double test_gemv_gg(Gpu &gpu, GgType ty, uint32_t rows, uint32_t k, GgMode mode)
         } else if (ty.t == DType::Q4_K) {
             set_f16(blk, d);
             set_f16(blk + 2, d);
+        } else if (ty.t == DType::Q8_0) {
+            for (int ib = 0; ib < 8; ib++) set_f16(blk + 34 * ib, 0.002f + 0.01f * std::fabs(nd(rng)));
         } else if (ty.t == DType::IQ1_M) {
             _Float16 h = (_Float16)d;
             uint16_t s16;
@@ -176,6 +178,7 @@ double test_gemv_gg(Gpu &gpu, GgType ty, uint32_t rows, uint32_t k, GgMode mode)
 }
 
 const GgType kGgTypes[] = {
+    {DType::Q8_0, "q8_0", 272},
     {DType::BF16, "bf16", 512},      {DType::Q2_K, "q2_k", 84},       {DType::Q4_K, "q4_k", 144},
     {DType::IQ1_M, "iq1_m", 56},     {DType::IQ2_XXS, "iq2_xxs", 66}, {DType::IQ2_XS, "iq2_xs", 74},
     {DType::IQ2_S, "iq2_s", 82},     {DType::IQ3_XXS, "iq3_xxs", 98}, {DType::IQ3_S, "iq3_s", 110},
@@ -280,6 +283,76 @@ double test_gemm_q4(Gpu &gpu, uint32_t M, uint32_t N, uint32_t K, bool norm, boo
         }
     }
     return max_rel_err(yf, ref);
+}
+
+double test_moe(Gpu &gpu, bool mx) {
+    const uint32_t E = 16, F = 96, Hd = 256, top = 8;
+    std::mt19937 rng(37);
+    std::normal_distribution<float> nd(0.f, 1.f);
+    auto fill_codes = [&](GpuBuf &b) {
+        for (uint64_t i = 0; i < b.bytes; i++) b.cpu[i] = (uint8_t)(rng() & 0xff);
+        if (mx)
+            for (uint64_t i = 0; i < b.bytes; i++)
+                if ((b.cpu[i] & 0x7f) == 0x7f) b.cpu[i] ^= 1;
+    };
+    auto fill_scales = [&](GpuBuf &b) {
+        for (uint64_t i = 0; i < b.bytes; i++) b.cpu[i] = mx ? (uint8_t)(120 + rng() % 8) : (uint8_t)(0x30 + rng() % 0x18);
+    };
+    const uint64_t gu_wb = mx ? Hd : Hd / 2, gu_sb = mx ? Hd / 32 : Hd / 16, dn_wb = mx ? F : F / 2, dn_sb = mx ? F / 32 : F / 16;
+    GpuBuf w13 = gpu.alloc_buffer((uint64_t)E * 2 * F * gu_wb), s13 = gpu.alloc_buffer((uint64_t)E * 2 * F * gu_sb),
+           w2 = gpu.alloc_buffer((uint64_t)E * Hd * dn_wb), s2 = gpu.alloc_buffer((uint64_t)E * Hd * dn_sb), fac = gpu.alloc_buffer(E * 4),
+           ids = gpu.alloc_buffer(top * 4), wts = gpu.alloc_buffer(top * 4), x = gpu.alloc_buffer(Hd * 4), act = gpu.alloc_buffer(top * F * 4),
+           y = gpu.alloc_buffer(Hd * 4);
+    fill_codes(w13);
+    fill_codes(w2);
+    fill_scales(s13);
+    fill_scales(s2);
+    std::vector<float> facf(E), wf(top), xf(Hd);
+    for (uint32_t e = 0; e < E; e++) facf[e] = ((float *)fac.cpu)[e] = 0.01f * (1.0f + std::fabs(nd(rng)));
+    const uint32_t pick[top] = {3, 15, 0, 7, 9, 12, 1, 5};
+    for (uint32_t t = 0; t < top; t++) {
+        ((uint32_t *)ids.cpu)[t] = pick[t];
+        wf[t] = ((float *)wts.cpu)[t] = 0.5f + 0.1f * t;
+    }
+    for (uint32_t i = 0; i < Hd; i++) xf[i] = ((float *)x.cpu)[i] = nd(rng);
+    Tensor t13{"w13", mx ? DType::F8_E4M3 : DType::U8, {E, 2 * F, (int64_t)gu_wb}, w13.cpu, w13.bytes},
+        ts13{"s13", mx ? DType::U8 : DType::F8_E4M3, {E, 2 * F, (int64_t)gu_sb}, s13.cpu, s13.bytes},
+        t2{"w2", mx ? DType::F8_E4M3 : DType::U8, {E, Hd, (int64_t)dn_wb}, w2.cpu, w2.bytes},
+        ts2{"s2", mx ? DType::U8 : DType::F8_E4M3, {E, Hd, (int64_t)dn_sb}, s2.cpu, s2.bytes};
+    std::vector<float> ref_act((size_t)top * F), ref_y(Hd, 0.0f), row(std::max(Hd, F));
+    auto softcap = [](float v, float c) { return std::tanh(v / c) * c; };
+    for (uint32_t t = 0; t < top; t++) {
+        const uint32_t e = pick[t];
+        for (uint32_t j = 0; j < F; j++) {
+            double g = 0, u = 0;
+            dequant_expert_row(t13, ts13, mx ? nullptr : facf.data(), (int64_t)e * 2 * F + 2 * j, row.data());
+            for (uint32_t i = 0; i < Hd; i++) g += (double)row[i] * xf[i];
+            dequant_expert_row(t13, ts13, mx ? nullptr : facf.data(), (int64_t)e * 2 * F + 2 * j + 1, row.data());
+            for (uint32_t i = 0; i < Hd; i++) u += (double)row[i] * xf[i];
+            ref_act[(size_t)t * F + j] = softcap((float)g, 4.0f) / (1.0f + std::exp(-(float)g)) * softcap((float)u, 25.0f);
+        }
+    }
+    for (uint32_t r = 0; r < Hd; r++) {
+        double acc = 0;
+        for (uint32_t t = 0; t < top; t++) {
+            dequant_expert_row(t2, ts2, mx ? nullptr : facf.data(), (int64_t)pick[t] * Hd + r, row.data());
+            double d = 0;
+            for (uint32_t i = 0; i < F; i++) d += (double)row[i] * ref_act[(size_t)t * F + i];
+            acc += wf[t] * d;
+        }
+        ref_y[r] = (float)acc;
+    }
+    struct {
+        uint32_t rows, k, top_k, expert_rows;
+        float gate_cap, up_cap;
+        uint32_t mx;
+    } pg{F, Hd, top, 2 * F, 4.0f, 25.0f, mx}, pd{Hd, F, top, Hd, 4.0f, 25.0f, mx};
+    gpu.begin();
+    gpu.dispatch("moe_gate_up", (F + 3) / 4, top, 64, {w13.addr, s13.addr, fac.addr, ids.addr, x.addr, act.addr}, &pg, sizeof(pg));
+    gpu.barrier();
+    gpu.dispatch("moe_down", (Hd + 7) / 8, 1, 64, {w2.addr, s2.addr, fac.addr, ids.addr, wts.addr, act.addr, y.addr}, &pd, sizeof(pd));
+    gpu.end_and_wait();
+    return std::max(max_rel_err((const float *)act.cpu, ref_act), max_rel_err((const float *)y.cpu, ref_y));
 }
 
 double test_deltanet(Gpu &gpu, int steps, bool tiled, uint32_t nb = 1) {
@@ -496,6 +569,8 @@ int main(int argc, char **argv) {
         {"gemm_q4 exact norm add 77x200x1024 (ragged)", 1e-5, [](Gpu &g) { return test_gemm_q4(g, 77, 200, 1024, true, true, true); }},
         {"gemm_q4 exact 50x130x576 (9 groups, plain act)", 1e-5, [](Gpu &g) { return test_gemm_q4(g, 50, 130, 576, false, false, true); }},
         {"gemm_q4 vs float act 96x320x5120 norm", 2e-2, [](Gpu &g) { return test_gemm_q4(g, 96, 320, 5120, true, false, false); }},
+        {"moe NVFP4 gate_up+down, 8 of 16 experts", 1e-5, [](Gpu &g) { return test_moe(g, false); }},
+        {"moe MXFP8 gate_up+down, 8 of 16 experts", 1e-5, [](Gpu &g) { return test_moe(g, true); }},
         {"swiglu 17408 (partial group)", 1e-6, [](Gpu &g) { return test_swiglu(g, 17408 + 77); }},
         {"mtp_prep 5120", 1e-5, [](Gpu &g) { return test_mtp_prep(g, 5120); }},
         {"mtp_prep 3000 (strided tail)", 1e-5, [](Gpu &g) { return test_mtp_prep(g, 3000); }},

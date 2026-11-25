@@ -28,6 +28,7 @@
 - A16 DeltaNet 预填充：T4.3 未实现分块并行形式，预填充暂用核内顺序递归（实测 0.20 ms/token，48 层）。
 - A17 预填充精度：预填充走 int8 激活 GEMM（T4.4），logits 与逐 token fp32 路径相差约 1%，贪心输出在部分提示上于 256 个 token 内分叉。`m5e run` 默认 `--prefill-chunk 512` 取速度；“贪心输出与参考一致（前 256 个 token）”的验收用 `--prefill-chunk 0`（逐 token 提示）核对。
 - A18 Inkling 对照：原生权重反量化到 bf16 约 52 GB，超过 48 GB 内存，transformers 整模型前向不可行。专家与层级对照需把 PyTorch 装进 `.venv`。对照改为：专家反量化对照 transformers 的 `Inkling2LoopDequantizeExperts`；层级对照 transformers 层类（每次载一层）；端到端在同一份 GGUF（IQ4_NL）上对照 llama.cpp（logits 与贪心 256 token）。见 docs/inkling.md。
+- A19 Inkling 权重路径：专家直接读原生 NVFP4 / MXFP8 字节，在 GEMV 内核里解码；稠密矩阵转换时重量化成 Q8_0（稠密部分每 token 由 bf16 约 3.5 GB 降到约 1.9 GB；专家约 1.8 GB；合计约 3.7 GB/token，bf16 稠密时约 5.4 GB）。理由与实测见 docs/inkling.md “权重路径（T6.1）”。
 
 ## M0 硬件探测与基线
 
@@ -99,7 +100,7 @@
 
 ## M6 Inkling 2 Mini 性能（GPU）
 
-- [ ] T6.1 权重路径（fp4 直送 / 整数映射 / GGUF）按 T0.2、T0.3 结论实现。
+- [x] T6.1 权重路径（fp4 直送 / 整数映射 / GGUF）按 T0.2、T0.3 结论实现。
 - [ ] T6.2 `.m5w` 支持 Inkling，专家 gate/up/down 连续存放。
 - [ ] T6.3 MoE 解码内核，路由留在 GPU，无 CPU 回读。
 - [ ] T6.4 滑动窗口注意力与环形 KV 缓存；全注意力加相对位置偏置与 sink。

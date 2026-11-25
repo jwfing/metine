@@ -30,6 +30,15 @@ struct BF16 {
     }
 };
 
+struct Q80 {
+    static constant constexpr uint BYTES = 272;
+    static void sub(blk b, uint ib, thread float *v) {
+        blk q = b + 34 * ib;
+        const float d = f16(q);
+        for (uint j = 0; j < 32; j++) v[j] = d * float(as_type<char>(q[2 + j]));
+    }
+};
+
 struct Q2K {
     static constant constexpr uint BYTES = 84;
     static void sub(blk b, uint ib, thread float *v) {
@@ -279,6 +288,7 @@ kernel void embed_gg(blk w [[buffer(0)]], device float *x [[buffer(1)]], device 
                                                                   constant EmbedParams &, uint);
 
 GG(BF16, "bf16")
+GG(Q80, "q8_0")
 GG(Q2K, "q2_k")
 GG(Q4K, "q4_k")
 GG(IQ2XXS, "iq2_xxs")
