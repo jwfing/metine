@@ -64,6 +64,12 @@ int main(int argc, char **argv) {
         id<MTLBuffer> bufA = make(max_a), bufB = make(max_b), bufC = make(max_c);
 
         const char *only = argc > 1 ? argv[1] : nullptr;
+        bool known = !only || strcmp(only, "sg_scan") == 0 || strcmp(only, "sg_f16_f16") == 0;
+        for (const char *k : kKernels) known |= only && strcmp(only, k) == 0;
+        if (!known) {
+            fprintf(stderr, "unknown argument: %s\n", only);
+            return 1;
+        }
         const int reps = 10, trials = 3;
         printf("| kernel | tile | case | M | N | K | ms | TFLOPS |\n|---|---|---|---|---|---|---|---|\n");
         auto bench = [&](const std::string &fname, const char *tile, const Case &c, int tm, int tn, int threads) {

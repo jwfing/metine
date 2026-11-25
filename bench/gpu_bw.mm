@@ -106,7 +106,11 @@ int main(int argc, char **argv) {
         memset(src.contents, 0x5a, kBytes);
         uint32_t n4 = (uint32_t)(kBytes / 16);
 
-        if (argc > 1 && strcmp(argv[1], "concurrent") == 0) {
+        if (argc > 1 && strcmp(argv[1], "concurrent") != 0) {
+            fprintf(stderr, "unknown argument: %s\n", argv[1]);
+            return 1;
+        }
+        if (argc > 1) {
             id<MTLFunction> fn = [lib newFunctionWithName:@"read_u4_x4"];
             if (!fn) fail("read_u4_x4", nil);
             id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithFunction:fn error:&err];
