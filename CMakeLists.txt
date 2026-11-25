@@ -48,3 +48,4 @@ target_compile_definitions(dispatch_bench PRIVATE DISPATCH_METALLIB="${CMAKE_BIN
 target_link_libraries(dispatch_bench "-framework Metal" "-framework Foundation")
 
 add_executable(m5e src/main.cpp src/json.cpp src/weights.cpp)
+add_executable(dequant_dump tests/dequant_dump.cpp src/json.cpp src/weights.cpp src/dequant.cpp)
