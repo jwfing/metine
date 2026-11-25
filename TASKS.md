@@ -27,6 +27,7 @@
 - A15 DFlash：T3.5 在 llama.cpp（同一 Q4_K_M 主模型、同一提示）上扫描草稿长度，DFlash2 长块（8 个草稿）49.9 tok/s，MTP 最好（6 个）42.6 tok/s。按 m5e 现有批量验证成本（nb = 8 为 236 ms）估算，DFlash2 约 24 tok/s，低于 MTP k = 2 的约 32 tok/s，所以本条保留 MTP；T4.6 在矩阵单元验证落地后重新评估 DFlash。
 - A16 DeltaNet 预填充：T4.3 未实现分块并行形式，预填充暂用核内顺序递归（实测 0.20 ms/token，48 层）。
 - A17 预填充精度：预填充走 int8 激活 GEMM（T4.4），logits 与逐 token fp32 路径相差约 1%，贪心输出在部分提示上于 256 个 token 内分叉。`m5e run` 默认 `--prefill-chunk 512` 取速度；“贪心输出与参考一致（前 256 个 token）”的验收用 `--prefill-chunk 0`（逐 token 提示）核对。
+- A18 Inkling 对照：原生权重反量化到 bf16 约 52 GB，超过 48 GB 内存，transformers 整模型前向不可行。专家与层级对照需把 PyTorch 装进 `.venv`。对照改为：专家反量化对照 transformers 的 `Inkling2LoopDequantizeExperts`；层级对照 transformers 层类（每次载一层）；端到端在同一份 GGUF（IQ4_NL）上对照 llama.cpp（logits 与贪心 256 token）。见 docs/inkling.md。
 
 ## M0 硬件探测与基线
 
@@ -88,7 +89,7 @@
 
 ## M5 Inkling 2 Mini 正确性
 
-- [ ] T5.1 读 transformers `inkling2_loop` 与 llama.cpp 实现，结构笔记写入 `docs/inkling.md`。
+- [x] T5.1 读 transformers `inkling2_loop` 与 llama.cpp 实现，结构笔记写入 `docs/inkling.md`。
 - [ ] T5.2 safetensors 中 NVFP4 / MXFP8 布局确认，专家矩阵解码正确。
 - [ ] T5.3 Inkling 分词器与对话模板。
 - [ ] T5.4 Inkling CPU 参考前向（注意力、卷积、MoE、softcap）。

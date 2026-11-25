@@ -1,0 +1,112 @@
+# Inkling 2 Mini 结构笔记（T5.1）
+
+来源：transformers 5 `models/inkling2_loop/modeling_inkling2_loop.py`、`configuration_inkling2_loop.py`、`conversion_mapping.py`（`inkling2_loop_text`）、`core_model_loading.py`（`Inkling2LoopDequantizeExperts`、`Inkling2LoopMergeMessageQueries`、`Interleave`）；llama.cpp（abca692）`src/models/inkling2.cpp`、`inkling2-loop.cpp`；`models/thinkingmachines__Inkling-2-Mini/config.json` 与 safetensors 头。只记文本模型，视觉塔不做。
+
+## 尺寸
+
+| 项 | 值 |
+|---|---|
+| hidden | 2304 |
+| 物理层 | 24；层 i 为全注意力当 (i + 1) % 6 == 0（5、11、17、23），其余 20 层为滑动窗口注意力 |
+| 注意力头 | q 24、kv 8（两种层相同），头维 128；无 RoPE，位置靠相对位置偏置 |
+| 滑动窗口 | 1024（距离 0..1023） |
+| 相对位置 | d_rel 16，范围 1024（滑动层取窗口 1024，全注意力层取 rel_extent 1024），超出范围偏置为 0 |
+| MoE | 128 个专家，每 token 8 个，专家中间维 1152，无共享专家，路由缩放 8 |
+| 卷积 | 核长 4，每层 4 组状态：K、V、注意力输出、FFN 输出 |
+| 循环 | 核心层 [6, 18) 共 12 层，3 遍；每 token 层访问 6 + 36 + 6 = 48 次；门秩 64 |
+| 残差块 | 每 6 层一块（层号 % 6 == 0 为块边界） |
+| 词表 | 201024（嵌入与 unembed 按此存），有效 200058；输出 logits 取前 200058 |
+| eps | RMSNorm 1e-6 |
+
+## 一层的数据流（非循环层，transformers 记号）
+
+设层输入 h，`blocks` 为之前各块的起点状态列表。
+
+1. 注意力输入：层 0 直接用 h；其余层 `a = mix(blocks, h, attn_query)`。滑动层 1 个查询（q、k、v 共用），全注意力层 3 个查询（分别给 q、k、v）。
+2. 输入归一化：滑动层 `n = RMSNorm(a; attn_norm)`；全注意力层 q、k、v 各自 `RMSNorm(·; q/k/v_input_norm)`。
+3. 注意力（见下节）得到 o，再 `o = conv_post_attn(o)`。
+4. 块边界（层号 % 6 == 0）：`blocks.append(h)`，残差流从 o 重新开始（r = o）；否则 r = h + o。
+5. FFN 输入：`m = mix(blocks, r, mlp_query)`，`m = RMSNorm(m; mlp_norm)`，`f = MoE(m)`，`f = conv_post_mlp(f)`。
+6. 输出 r + f。
+
+模型入口：`x = RMSNorm(embed[token]; embed_norm)`。出口：`y = RMSNorm(mix(blocks, h, output_query); norm)`，`logits = softcap30(unembed · y)`，softcap_c(z) = c · tanh(z / c)。
+
+### mix（块注意力残差）
+
+`states = [unorm(b_0), …, unorm(b_{n-1}), unorm(cur)]`，unorm 为不带权重的 RMSNorm（eps 1e-6）。对每个学到的查询向量 q（fp32，长 2304）：`w = softmax(states · q / sqrt(2304))`，输出 `Σ w_j states_j`（输出是归一化后的状态的加权和）。
+
+### 注意力
+
+- `q = Wq n_q`（3072），每头先乘 `q_l2_clip.scale`（24 × 128），再做 L2 截断：`x · min(1, 22.627 / (|x| + 1e-6))`。
+- `k = Wk n_k`（1024）→ 卷积（滑动层静态，全注意力层动态）→ 每头 L2 截断（22.627，无 scale）。
+- `v = Wv n_v`（1024）→ 卷积 → 每头不带权重的 RMSNorm。
+- 全注意力层：q 与相对状态 r 再乘 τ = 1 + 0.1 · log(max((pos + 1) / 8192, 1))。
+- 相对位置偏置：`r = Wr n_q`（24 × 16），每头乘 `rel_l2_clip.scale` 后 L2 截断（阈值 8）；偏置 b[h, d] = r_h · proj[:, d]（proj 16 × 1024），d = q_pos − k_pos。
+- sink：每头每 token 一个 logit `s = W_sink n_q`（24），只进 softmax 分母，值为 0。
+- 分数 `q·k / sqrt(128) + b`，softmax（含 sink）后乘 v；GQA 每 3 个 q 头共享一个 kv 头。
+- 输出门：`o = o ⊙ sigmoid(W_gate n_q)`（3072），再 `Wo`（2304 × 3072）。
+
+### 短卷积
+
+- 静态（滑动层的 K、V，及所有层的注意力输出、FFN 输出）：conv1d 权重 [C, 1, 4]，因果，`w[3]` 乘当前 token、`w[0]` 乘 3 步前；`out = (conv(x) + x) / sqrt(5)`。
+- 动态（全注意力层的 K、V）：`static_w` [4, C]，下标为回溯距离（0 是当前 token）；每 kv 头另有 4 个 token 相关的抽头 `weight_proj · n`（[8 × 4, 2304]，行号 = 头 × 4 + 回溯距离，距离 0 是当前 token；输入是该投影的输入 n_k 或 n_v），与静态抽头相加；`out = (conv(x) + x) / 3`（sqrt(2·4+1)）。
+- 每次层访问（含每一遍循环）有自己的卷积状态与 KV 缓存。
+
+### MoE
+
+- 路由（fp32）：`logits = W_r m`（128），`s = sigmoid(logits)`；按 `s + bias` 取前 8；权重 = 选中的 s 归一化（和 + 1e-20）× 8。
+- 专家：`gu = W13 m`（2 × 1152），gate = 前半、up = 后半（检查点里按行交错：偶数行 gate、奇数行 up）；`act = softcap4(gate) · sigmoid(gate) · softcap25(up)`；`out = W2 act`；按路由权重 fp32 累加。
+
+## 循环
+
+- 前段：层 0..5 正常。
+- 第 1 遍：层 6..17 正常（与非循环层相同）。
+- 第 p 遍（p = 1, 2，即第 2、3 遍）：从前段输出与前段的 `blocks` 重新开始；上一遍的“bank” = 上一遍在前段之后追加的块（去掉核心第一个块边界追加的那个）加上上一遍的最终输出。对核心层 j，`msg = mix(bank, prev_out, message_query[j])` 给 4 个消息（q、k、v、mlp）。
+- 带消息的层：注意力输入 a（全注意力层为 3 路）分别过门 `ctrl(x, msg) = (1 − tanh(W_f z)) ⊙ x + tanh(W_g z) ⊙ msg`，`z = W_d [unorm(x); unorm(msg)]`（W_d 64 × 4608 按 bf16 计算，输入先转 bf16；W_f、W_g 2304 × 64 按 fp32 计算；检查点里三者都是 bf16）。滑动层因此 q、k、v 输入不同，各自再 `RMSNorm(attn_norm)`。FFN 输入 m 在 RMSNorm 前同样过 mlp 门。
+- 后段：层 18..23 正常，接在最后一遍的输出与 `blocks` 后面。
+- 消息查询：检查点 `middle_cycle_cross_pass_queries`（24 × 2304，每层 [q, mlp]）与 `middle_cycle_cross_pass_kv_queries`（每层 [k, v]），合成每层 (q, k, v, mlp)。
+
+## 权重
+
+### safetensors（`thinkingmachines/Inkling-2-Mini`，原生）
+
+| 张量 | 形状 / 类型 | 用途 |
+|---|---|---|
+| `embed.weight`、`unembed.weight` | [201024, 2304] bf16 | 嵌入、输出 |
+| `embed_norm`、`norm` | [2304] bf16 | 嵌入后、输出前 RMSNorm |
+| `attn_res.attn_queries.{i}` | [2304] f32；全注意力层（i + 1 = 5、11、17、23）为 [3, 2304] | 层 i + 1 的注意力 mix 查询（全注意力层依次给 q、k、v） |
+| `attn_res.mlp_queries.{i}`、`output_query` | [2304] f32 | FFN mix 与输出 mix |
+| `layers.i.attn.wq_du / wk_dv / wv_dv / wo_ud / gate_attn / wr_du / attn_sink_proj` | bf16 | q、k、v、o、输出门、相对状态、sink |
+| `layers.i.attn.q_l2_clip.scale` [24, 128]、`rel_l2_clip.scale` [24, 16]、`rel_logits_proj.proj` [16, 1024] | bf16 | |
+| `layers.i.attn.{k,v}_sconv.weight` [1024, 1, 4] | bf16 | 滑动层静态卷积 |
+| `layers.i.attn.{k,v}_sconv.static_w` [4, 1024]、`weight_proj` [32, 2304] | bf16 | 全注意力层动态卷积 |
+| `layers.i.attn_sconv`、`mlp_sconv` [2304, 1, 4] | bf16 | 注意力输出、FFN 输出卷积 |
+| `layers.i.attn_norm` / `{q,k,v}_input_norm`、`mlp_norm` | bf16 | |
+| `layers.i.mlp.gate.weight` [128, 2304] bf16、`gate.bias` [128] f32 | | 路由 |
+| `layers.i.mlp.experts.w13_weight`、`w2_weight` | 见下 | 专家 |
+| `layers.i.controllers.{attn,k,v,mlp}.{down,forget,gain}_weight` | bf16 | 核心层的消息门（attn 即 q） |
+
+专家格式：
+
+- 层 0..19：NVFP4。`w13_weight` U8 [128, 2304, 1152]（K = 2304，每字节 2 个 E2M1，低半字节是偶数下标），`w13_weight_scale` F8_E4M3 [128, 2304, 144]（每 16 个元素一个），每专家因子 `amax / outer_scale_denominator`（`w13_weight_amax` [128] f32，`…_denominator` [1] f32）。值 = E2M1 × 块尺度 × 专家因子。`w2` 同理，[128, 2304, 576] 与尺度 [128, 2304, 72]。
+- 层 20..23：MXFP8。`w13_weight` F8_E4M3 [128, 2304, 2304]，`w13_weight_scale` U8 [128, 2304, 72]（每 32 个元素一个，2^(s − 127)）；`w2` [128, 2304, 1152]。
+
+### GGUF（`ggml-org/Inkling-2-Mini-GGUF`，IQ4_NL，17.6 GB）
+
+架构 `inkling2_loop`，元数据含全部超参数（滑动窗口模式、循环起止与遍数、门秩、softcap、log 缩放、clip 阈值、SITU β 4/25、专家权重缩放 8）。llama.cpp 把 4 组卷积状态放在一个状态缓冲里（通道偏移 0、kv、2kv、2kv + hidden），循环的每一遍占一组额外的“缓存槽”（槽 24..47），权重与物理层共享。
+
+## 每 token 读量估算（解码）
+
+- 注意力（bf16）：每层 Wq 7.1M + Wk 2.4M + Wv 2.4M + Wo 7.1M + gate 7.1M + Wr 0.9M 参数 ≈ 27M，约 54 MB；48 次访问约 2.6 GB。
+- 专家：每次访问 8 个专家，NVFP4 每专家 w13 2304 × 2304 × 0.5625 B + w2 2304 × 1152 × 0.5625 B ≈ 4.5 MB，8 个 36 MB；48 次访问约 1.7 GB（MXFP8 层略多）。
+- 路由、消息门、unembed（[200058 × 2304] bf16 约 0.92 GB）。
+- MXFP8 层（20..23）专家多读约 0.12 GB，路由与消息门约 0.09 GB。
+- 合计约 5.4 GB/token；按实测带宽 290 GB/s 上限约 53 tok/s（目标 ≥ 46）。
+
+## 参考实现与对照方案（A18）
+
+- 原生权重反量化到 bf16 约 26B 参数、52 GB（transformers 加载时把专家反量化成模型 dtype），超过本机 48 GB 内存，transformers 整模型前向不可行。下面第 1、2 项需要把 PyTorch 装进 `.venv`。
+- 对照分三层：
+  1. 专家反量化：用 transformers 的 `Inkling2LoopDequantizeExperts`（需 PyTorch，单个专家几 MB）与 m5e 的 NVFP4 / MXFP8 解码逐元素比较。
+  2. 层级：用 transformers 的层类，每次只载一层权重（约 2 GB），逐层喂同一隐状态，与 m5e CPU 参考逐层比较。
+  3. 端到端：m5e 跑同一份 GGUF（IQ4_NL）与 llama.cpp 比 logits 与贪心 256 token（T5.6）；原生 NVFP4 路径与 GGUF 路径比 top-1 一致率。
