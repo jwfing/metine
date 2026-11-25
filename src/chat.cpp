@@ -1,0 +1,84 @@
+#include "chat.h"
+
+#include "log.h"
+
+namespace {
+
+bool py_space(uint32_t c) {
+    return (c >= 0x09 && c <= 0x0D) || (c >= 0x1C && c <= 0x20) || c == 0x85 || c == 0xA0 || c == 0x1680 ||
+           (c >= 0x2000 && c <= 0x200A) || c == 0x2028 || c == 0x2029 || c == 0x202F || c == 0x205F || c == 0x3000;
+}
+
+size_t cp_len(unsigned char c) { return c < 0x80 ? 1 : (c >> 5) == 6 ? 2 : (c >> 4) == 14 ? 3 : 4; }
+
+uint32_t cp_at(const std::string &s, size_t i, size_t n) {
+    uint32_t c = (unsigned char)s[i] & (n == 1 ? 0x7F : n == 2 ? 0x1F : n == 3 ? 0x0F : 0x07);
+    for (size_t k = 1; k < n && i + k < s.size(); k++) c = c << 6 | ((unsigned char)s[i + k] & 0x3F);
+    return c;
+}
+
+std::string trim(const std::string &s) {
+    std::vector<std::pair<size_t, size_t>> cps;
+    for (size_t i = 0; i < s.size();) {
+        size_t n = cp_len((unsigned char)s[i]);
+        cps.emplace_back(i, n);
+        i += n;
+    }
+    size_t b = 0, e = cps.size();
+    while (b < e && py_space(cp_at(s, cps[b].first, cps[b].second))) b++;
+    while (e > b && py_space(cp_at(s, cps[e - 1].first, cps[e - 1].second))) e--;
+    if (b == e) return "";
+    return s.substr(cps[b].first, cps[e - 1].first + cps[e - 1].second - cps[b].first);
+}
+
+std::string reasoning_instructions(const ChatOptions &opt) {
+    if (!opt.enable_thinking) return "";
+    const std::string &e = opt.reasoning_effort;
+    if (e == "xhigh")
+        return "Reasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, "
+               "consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final "
+               "answer.";
+    if (e == "low")
+        return "Reasoning effort is set to low. Keep your thinking brief and focused, moving directly to the "
+               "conclusion without unnecessary elaboration.";
+    if (e == "medium") return "";
+    M5E_FAIL("chat: unsupported reasoning effort %s (xhigh, medium, low)", e.c_str());
+}
+
+}
+
+std::string render_qwen_chat(const std::vector<ChatMessage> &messages, const ChatOptions &opt) {
+    if (messages.empty()) M5E_FAIL("chat: no messages");
+    std::string ri = reasoning_instructions(opt), out;
+    if (messages[0].role == "system") {
+        std::string c = trim(messages[0].content);
+        if (!c.empty()) out += "<|im_start|>system\n" + (ri.empty() ? "" : ri + "\n\n") + c + "<|im_end|>\n";
+        else if (!ri.empty()) out += "<|im_start|>system\n" + ri + "<|im_end|>\n";
+    } else if (!ri.empty()) {
+        out += "<|im_start|>system\n" + ri + "<|im_end|>\n";
+    }
+    bool has_user = false;
+    for (const auto &m : messages) {
+        std::string c = trim(m.content);
+        bool tool_response = c.rfind("<tool_response>", 0) == 0 && c.size() >= 16 &&
+                             c.compare(c.size() - 16, 16, "</tool_response>") == 0;
+        has_user |= m.role == "user" && !tool_response;
+    }
+    if (!has_user) M5E_FAIL("chat: no user query found in messages");
+    for (size_t i = 0; i < messages.size(); i++) {
+        const ChatMessage &m = messages[i];
+        std::string c = trim(m.content);
+        if (m.role == "system") {
+            if (i != 0) M5E_FAIL("chat: system message must be at the beginning");
+        } else if (m.role == "user") {
+            out += "<|im_start|>user\n" + c + "<|im_end|>\n";
+        } else if (m.role == "assistant") {
+            out += "<|im_start|>assistant\n<think>\n" + trim(m.reasoning) + "\n</think>\n\n" + c + "<|im_end|>\n";
+        } else {
+            M5E_FAIL("chat: unsupported message role %s", m.role.c_str());
+        }
+    }
+    if (opt.add_generation_prompt)
+        out += opt.enable_thinking ? "<|im_start|>assistant\n<think>\n" : "<|im_start|>assistant\n<think>\n\n</think>\n\n";
+    return out;
+}

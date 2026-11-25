@@ -49,3 +49,6 @@ target_link_libraries(dispatch_bench "-framework Metal" "-framework Foundation")
 
 add_executable(m5e src/main.cpp src/json.cpp src/weights.cpp)
 add_executable(dequant_dump tests/dequant_dump.cpp src/json.cpp src/weights.cpp src/dequant.cpp)
+add_executable(tokenize_dump tests/tokenize_dump.mm src/json.cpp src/tokenizer.mm src/chat.cpp)
+target_compile_options(tokenize_dump PRIVATE -fobjc-arc)
+target_link_libraries(tokenize_dump "-framework Foundation")
