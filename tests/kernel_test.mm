@@ -36,7 +36,7 @@ double max_rel_err(const float *got, const std::vector<float> &ref) {
 
 enum GemvKind { kPlain, kAdd, kNorm, kSwigluNorm };
 
-double test_gemv_q4(Gpu &gpu, uint32_t rows, uint32_t k, GemvKind kind) {
+double test_gemv_q4(Gpu &gpu, uint32_t rows, uint32_t k, GemvKind kind, uint32_t nb = 1) {
     std::mt19937 rng(7);
     std::normal_distribution<float> nd(0.f, 1.f);
     std::uniform_int_distribution<uint32_t> u32;
@@ -48,7 +48,7 @@ double test_gemv_q4(Gpu &gpu, uint32_t rows, uint32_t k, GemvKind kind) {
     } p{out_rows, k, 1e-6f};
     uint32_t groups = k / 64;
     GpuBuf w = gpu.alloc_buffer((uint64_t)rows * k / 2), sb = gpu.alloc_buffer((uint64_t)rows * groups * 4),
-           x = gpu.alloc_buffer((uint64_t)k * 4), y = gpu.alloc_buffer((uint64_t)out_rows * 4),
+           x = gpu.alloc_buffer((uint64_t)nb * k * 4), y = gpu.alloc_buffer((uint64_t)nb * out_rows * 4),
            nw = gpu.alloc_buffer((uint64_t)k * 4);
     uint32_t *wq = (uint32_t *)w.cpu;
     uint16_t *s = (uint16_t *)sb.cpu;
@@ -58,31 +58,39 @@ double test_gemv_q4(Gpu &gpu, uint32_t rows, uint32_t k, GemvKind kind) {
         s[2 * i] = to_bf16(0.02f * nd(rng));
         s[2 * i + 1] = to_bf16(0.1f * nd(rng));
     }
-    for (uint32_t i = 0; i < k; i++) xf[i] = 3.0f * nd(rng);
-    std::vector<float> xin(xf, xf + k), nwf(k);
+    for (uint32_t i = 0; i < nb * k; i++) xf[i] = 3.0f * nd(rng);
+    std::vector<float> nwf(k), ref((size_t)nb * out_rows);
     for (uint32_t i = 0; i < k; i++) nwf[i] = ((float *)nw.cpu)[i] = 1.0f + 0.2f * nd(rng);
-    if (norm) rms_norm(xf, nwf.data(), (int)k, p.eps, xin.data());
-    for (uint32_t i = 0; i < out_rows; i++) yf[i] = nd(rng);
-    std::vector<float> dots(rows), ref(out_rows);
-    for (uint32_t r = 0; r < rows; r++) {
-        double acc = 0;
-        for (uint32_t i = 0; i < k; i++) {
-            uint64_t g = (uint64_t)r * groups + i / 64;
-            uint32_t q = (wq[((uint64_t)r * k + i) / 8] >> (4 * (i % 8))) & 15;
-            acc += ((double)from_bf16(s[2 * g]) * q + from_bf16(s[2 * g + 1])) * xin[i];
+    for (uint32_t i = 0; i < nb * out_rows; i++) yf[i] = nd(rng);
+    for (uint32_t b = 0; b < nb; b++) {
+        std::vector<float> xin(xf + (size_t)b * k, xf + (size_t)(b + 1) * k);
+        if (norm) rms_norm(xin.data(), nwf.data(), (int)k, p.eps, xin.data());
+        std::vector<float> dots(rows);
+        for (uint32_t r = 0; r < rows; r++) {
+            double acc = 0;
+            for (uint32_t i = 0; i < k; i++) {
+                uint64_t g = (uint64_t)r * groups + i / 64;
+                uint32_t q = (wq[((uint64_t)r * k + i) / 8] >> (4 * (i % 8))) & 15;
+                acc += ((double)from_bf16(s[2 * g]) * q + from_bf16(s[2 * g + 1])) * xin[i];
+            }
+            dots[r] = (float)acc;
         }
-        dots[r] = (float)acc;
+        for (uint32_t r = 0; r < out_rows; r++) {
+            double g = dots[r];
+            float yo = yf[(size_t)b * out_rows + r];
+            ref[(size_t)b * out_rows + r] =
+                swiglu ? (float)(g / (1.0 + std::exp(-g)) * dots[r + out_rows]) : kind == kAdd ? yo + dots[r] : dots[r];
+        }
     }
-    for (uint32_t r = 0; r < out_rows; r++) {
-        double g = dots[r];
-        ref[r] = swiglu ? (float)(g / (1.0 + std::exp(-g)) * dots[r + out_rows]) : kind == kAdd ? yf[r] + dots[r] : dots[r];
-    }
-    const char *names[] = {"gemv_q4", "gemv_q4_add", "gemv_q4_norm", "gemv_q4_swiglu_norm"};
+    const char *single[] = {"gemv_q4", "gemv_q4_add", "gemv_q4_norm", "gemv_q4_swiglu_norm"};
+    const char *modes[] = {"_store", "_add", "_norm", "_swiglu_norm"};
+    std::string name = nb == 1 ? single[kind] : "gemv_q4_batch" + std::to_string(nb) + modes[kind];
+    uint32_t per_group = nb == 4 ? 4 : 8;
     gpu.begin();
     if (norm)
-        gpu.dispatch(names[kind], (out_rows + 7) / 8, 1, 64, {w.addr, sb.addr, x.addr, y.addr, nw.addr}, &p, sizeof(p));
+        gpu.dispatch(name.c_str(), (out_rows + per_group - 1) / per_group, 1, 64, {w.addr, sb.addr, x.addr, y.addr, nw.addr}, &p, sizeof(p));
     else
-        gpu.dispatch(names[kind], (out_rows + 7) / 8, 1, 64, {w.addr, sb.addr, x.addr, y.addr}, &p, sizeof(p));
+        gpu.dispatch(name.c_str(), (out_rows + per_group - 1) / per_group, 1, 64, {w.addr, sb.addr, x.addr, y.addr}, &p, sizeof(p));
     gpu.end_and_wait();
     return max_rel_err(yf, ref);
 }
@@ -214,18 +222,19 @@ double test_mtp_prep(Gpu &gpu, uint32_t h) {
     return max_rel_err((const float *)cat.cpu, ref);
 }
 
-double test_deltanet(Gpu &gpu, int steps, bool tiled) {
+double test_deltanet(Gpu &gpu, int steps, bool tiled, uint32_t nb = 1) {
     const int C = 10240, K = 4, Hk = 16, Hv = 48, Dk = 128, Dv = 128, P = 16480;
     struct {
         uint32_t channels, hk, hv, z_off, b_off, a_off, tiled;
         float eps;
-    } p{(uint32_t)C, Hk, Hv, 10240, 16384, 16432, tiled, 1e-6f};
+        uint32_t nb, stride;
+    } p{(uint32_t)C, Hk, Hv, 10240, 16384, 16432, tiled, 1e-6f, nb, (uint32_t)P};
     std::mt19937 rng(11);
     std::normal_distribution<float> nd(0.f, 1.f);
-    GpuBuf proj = gpu.alloc_buffer(P * 4), cw = gpu.alloc_buffer(C * K * 4), ssm_a = gpu.alloc_buffer(Hv * 4),
+    GpuBuf proj = gpu.alloc_buffer((uint64_t)nb * P * 4), cw = gpu.alloc_buffer(C * K * 4), ssm_a = gpu.alloc_buffer(Hv * 4),
            dtb = gpu.alloc_buffer(Hv * 4), gw = gpu.alloc_buffer(Dv * 4), cs0 = gpu.alloc_buffer(3 * C * 4),
            cs1 = gpu.alloc_buffer(3 * C * 4), sstate = gpu.alloc_buffer((uint64_t)Hv * Dk * Dv * 4),
-           y = gpu.alloc_buffer(Hv * Dv * 4);
+           y = gpu.alloc_buffer((uint64_t)nb * Hv * Dv * 4);
     std::vector<float> cwf(C * K), ssm_af(Hv), dtbf(Hv), gwf(Dv);
     auto fill = [&](GpuBuf &b, std::vector<float> &f, float mean, float sd) {
         for (size_t i = 0; i < f.size(); i++) f[i] = ((float *)b.cpu)[i] = mean + sd * nd(rng);
@@ -238,14 +247,17 @@ double test_deltanet(Gpu &gpu, int steps, bool tiled) {
     memset(cs0.cpu, 0, cs0.bytes);
     memset(cs1.cpu, 0x7f, cs1.bytes);
     memset(sstate.cpu, 0, sstate.bytes);
-    std::vector<float> ref_cs(3 * C, 0.f), ref_ss((size_t)Hv * Dv * Dk, 0.f), ref_y(Hv * Dv);
+    std::vector<float> ref_cs(3 * C, 0.f), ref_ss((size_t)Hv * Dv * Dk, 0.f), ref_y((size_t)nb * Hv * Dv);
     DeltaNetDims dims{C, K, Hk, Hv, Dk, Dv, p.eps, tiled};
     double worst = 0;
     for (int st = 0; st < steps; st++) {
         float *pf = (float *)proj.cpu;
-        for (int i = 0; i < P; i++) pf[i] = nd(rng);
-        deltanet_step(dims, pf, pf + 10240, pf + 16432, pf + 16384, cwf.data(), ssm_af.data(), dtbf.data(), gwf.data(),
-                      ref_cs.data(), ref_ss.data(), ref_y.data());
+        for (uint32_t i = 0; i < nb * P; i++) pf[i] = nd(rng);
+        for (uint32_t b = 0; b < nb; b++) {
+            float *pb = pf + (size_t)b * P;
+            deltanet_step(dims, pb, pb + 10240, pb + 16432, pb + 16384, cwf.data(), ssm_af.data(), dtbf.data(), gwf.data(),
+                          ref_cs.data(), ref_ss.data(), ref_y.data() + (size_t)b * Hv * Dv);
+        }
         const GpuBuf &cin = st % 2 ? cs1 : cs0, &cout = st % 2 ? cs0 : cs1;
         gpu.begin();
         gpu.dispatch("deltanet_fused", Hv, 1, 4 * Dv,
@@ -370,9 +382,19 @@ int main(int argc, char **argv) {
         {"gemv_q4_swiglu_norm 34816x5120", 1e-5, [](Gpu &g) { return test_gemv_q4(g, 34816, 5120, kSwigluNorm); }},
         {"gemv_q4_swiglu_norm 106x5184", 1e-5, [](Gpu &g) { return test_gemv_q4(g, 106, 5184, kSwigluNorm); }},
         {"deltanet_fused x6 (double-buffered conv state)", 1e-5, [](Gpu &g) { return test_deltanet(g, 6, false); }},
+        {"gemv_q4_batch2 store 53x5184", 1e-5, [](Gpu &g) { return test_gemv_q4(g, 53, 5184, kPlain, 2); }},
+        {"gemv_q4_batch3 add 53x5184", 1e-5, [](Gpu &g) { return test_gemv_q4(g, 53, 5184, kAdd, 3); }},
+        {"gemv_q4_batch4 norm 53x5184", 1e-5, [](Gpu &g) { return test_gemv_q4(g, 53, 5184, kNorm, 4); }},
+        {"gemv_q4_batch5 swiglu_norm 106x5184", 1e-5, [](Gpu &g) { return test_gemv_q4(g, 106, 5184, kSwigluNorm, 5); }},
+        {"gemv_q4_batch4 swiglu_norm 106x5184", 1e-5, [](Gpu &g) { return test_gemv_q4(g, 106, 5184, kSwigluNorm, 4); }},
+        {"gemv_q4_batch6 add 5120x6144", 1e-5, [](Gpu &g) { return test_gemv_q4(g, 5120, 6144, kAdd, 6); }},
+        {"gemv_q4_batch7 norm 37x5120", 1e-5, [](Gpu &g) { return test_gemv_q4(g, 37, 5120, kNorm, 7); }},
+        {"gemv_q4_batch8 swiglu_norm 34816x5120", 1e-5, [](Gpu &g) { return test_gemv_q4(g, 34816, 5120, kSwigluNorm, 8); }},
         {"swiglu 17408 (partial group)", 1e-6, [](Gpu &g) { return test_swiglu(g, 17408 + 77); }},
         {"mtp_prep 5120", 1e-5, [](Gpu &g) { return test_mtp_prep(g, 5120); }},
         {"mtp_prep 3000 (strided tail)", 1e-5, [](Gpu &g) { return test_mtp_prep(g, 3000); }},
+        {"deltanet_fused 3 tokens/call x4", 1e-5, [](Gpu &g) { return test_deltanet(g, 4, false, 3); }},
+        {"deltanet_fused 8 tokens/call x2 tiled", 1e-5, [](Gpu &g) { return test_deltanet(g, 2, true, 8); }},
         {"deltanet_fused x6 tiled heads", 1e-5, [](Gpu &g) { return test_deltanet(g, 6, true); }},
         {"attention prep+partial+combine x300", 2e-3, [](Gpu &g) { return test_attention(g, 300); }},
         {"penalty+topk k=20 (ties, seen)", 0, [](Gpu &g) { return test_topk(g, 20, 1.5f, 1.1f); }},

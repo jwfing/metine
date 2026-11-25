@@ -8,22 +8,11 @@ struct DeltaNetParams {
     uint hk, hv;
     uint z_off, b_off, a_off, tiled;
     float eps;
+    uint nb, stride;
 };
 
 constant uint PARTS = 4;
 constant uint SEG = D / PARTS;
-
-inline float conv_channel(device const float *proj, device const float *w, device const float *sin, device float *sout,
-                          uint channels, uint c, bool write) {
-    float x = proj[c], s0 = sin[c], s1 = sin[channels + c], s2 = sin[2 * channels + c];
-    float acc = w[c * 4 + 0] * s0 + w[c * 4 + 1] * s1 + w[c * 4 + 2] * s2 + w[c * 4 + 3] * x;
-    if (write) {
-        sout[c] = s1;
-        sout[channels + c] = s2;
-        sout[2 * channels + c] = x;
-    }
-    return acc / (1.0f + exp(-acc));
-}
 
 kernel void deltanet_fused(device const float *proj [[buffer(0)]], device const float *cw [[buffer(1)]],
                            device const float *conv_in [[buffer(2)]], device float *conv_out [[buffer(3)]],
@@ -34,46 +23,74 @@ kernel void deltanet_fused(device const float *proj [[buffer(0)]], device const 
     threadgroup float qn[D], kn[D], vv[D], red[PARTS][D], scratch[PARTS][D / 32];
     const uint group = p.hv / p.hk, kh = p.tiled ? h % p.hk : h / group, dv = tid % D, part = tid / D;
     const bool qk_owner = p.tiled ? h < p.hk : h % group == 0;
-    float c = 0;
-    if (part == 0) c = conv_channel(proj, cw, conv_in, conv_out, p.channels, kh * D + dv, qk_owner);
-    else if (part == 1) c = conv_channel(proj, cw, conv_in, conv_out, p.channels, p.hk * D + kh * D + dv, qk_owner);
-    else if (part == 2) c = conv_channel(proj, cw, conv_in, conv_out, p.channels, 2 * p.hk * D + h * D + dv, true);
-    float sq = simd_sum(c * c);
-    if (tid % 32 == 0) scratch[part][dv / 32] = sq;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    float ss = scratch[part][0] + scratch[part][1] + scratch[part][2] + scratch[part][3];
-    if (part == 0) qn[dv] = c * rsqrt(ss / float(D) + 1e-6f / float(D)) / float(D);
-    else if (part == 1) kn[dv] = c * rsqrt(ss / float(D) + 1e-6f / float(D)) * rsqrt(float(D));
-    else if (part == 2) vv[dv] = c;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    float av = proj[p.a_off + h] + dt_bias[h];
-    float sp = max(av, 0.0f) + log(1.0f + exp(-fabs(av)));
-    float g = exp(ssm_a[h] * sp), beta = 1.0f / (1.0f + exp(-proj[p.b_off + h]));
+    const uint ch = part == 0 ? kh * D + dv : part == 1 ? p.hk * D + kh * D + dv : 2 * p.hk * D + h * D + dv;
+    const bool conv_lane = part < 3, conv_write = part == 2 || (part < 2 && qk_owner);
+    float w0 = 0, w1 = 0, w2 = 0, w3 = 0, s0 = 0, s1 = 0, s2 = 0;
+    if (conv_lane) {
+        w0 = cw[ch * 4];
+        w1 = cw[ch * 4 + 1];
+        w2 = cw[ch * 4 + 2];
+        w3 = cw[ch * 4 + 3];
+        s0 = conv_in[ch];
+        s1 = conv_in[p.channels + ch];
+        s2 = conv_in[2 * p.channels + ch];
+    }
+    const float A = ssm_a[h], dtb = dt_bias[h], gw = gnorm[dv];
     device float *S = state + (ulong)h * D * D + (ulong)part * SEG * D + dv;
     float s[SEG];
-    float mem = 0;
-    for (uint i = 0; i < SEG; i++) {
-        s[i] = S[i * D] * g;
-        mem += s[i] * kn[part * SEG + i];
+    for (uint i = 0; i < SEG; i++) s[i] = S[i * D];
+    for (uint b = 0; b < p.nb; b++) {
+        device const float *pr = proj + (ulong)b * p.stride;
+        float c = 0;
+        if (conv_lane) {
+            float xin = pr[ch];
+            float acc = w0 * s0 + w1 * s1 + w2 * s2 + w3 * xin;
+            s0 = s1;
+            s1 = s2;
+            s2 = xin;
+            c = acc / (1.0f + exp(-acc));
+        }
+        float sq = simd_sum(c * c);
+        if (tid % 32 == 0) scratch[part][dv / 32] = sq;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float ss = scratch[part][0] + scratch[part][1] + scratch[part][2] + scratch[part][3];
+        if (part == 0) qn[dv] = c * rsqrt(ss / float(D) + 1e-6f / float(D)) / float(D);
+        else if (part == 1) kn[dv] = c * rsqrt(ss / float(D) + 1e-6f / float(D)) * rsqrt(float(D));
+        else if (part == 2) vv[dv] = c;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float av = pr[p.a_off + h] + dtb;
+        float sp = max(av, 0.0f) + log(1.0f + exp(-fabs(av)));
+        float g = exp(A * sp), beta = 1.0f / (1.0f + exp(-pr[p.b_off + h]));
+        float mem = 0;
+        for (uint i = 0; i < SEG; i++) {
+            s[i] *= g;
+            mem += s[i] * kn[part * SEG + i];
+        }
+        red[part][dv] = mem;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float delta = (vv[dv] - (red[0][dv] + red[1][dv] + red[2][dv] + red[3][dv])) * beta, out = 0;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint i = 0; i < SEG; i++) {
+            s[i] += kn[part * SEG + i] * delta;
+            out += s[i] * qn[part * SEG + i];
+        }
+        red[part][dv] = out;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float o = red[0][dv] + red[1][dv] + red[2][dv] + red[3][dv];
+        float os = simd_sum(o * o);
+        if (tid % 32 == 0) scratch[part][dv / 32] = os;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (part == 0) {
+            float ys = scratch[0][0] + scratch[0][1] + scratch[0][2] + scratch[0][3];
+            float z = pr[p.z_off + h * D + dv];
+            y[(ulong)b * p.hv * D + h * D + dv] = o * rsqrt(ys / float(D) + p.eps) * gw * (z / (1.0f + exp(-z)));
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    red[part][dv] = mem;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    float delta = (vv[dv] - (red[0][dv] + red[1][dv] + red[2][dv] + red[3][dv])) * beta, out = 0;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint i = 0; i < SEG; i++) {
-        s[i] += kn[part * SEG + i] * delta;
-        S[i * D] = s[i];
-        out += s[i] * qn[part * SEG + i];
-    }
-    red[part][dv] = out;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    float o = red[0][dv] + red[1][dv] + red[2][dv] + red[3][dv];
-    float os = simd_sum(o * o);
-    if (tid % 32 == 0) scratch[part][dv / 32] = os;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (part == 0) {
-        float ys = scratch[0][0] + scratch[0][1] + scratch[0][2] + scratch[0][3];
-        float z = proj[p.z_off + h * D + dv];
-        y[h * D + dv] = o * rsqrt(ys / float(D) + p.eps) * gnorm[dv] * (z / (1.0f + exp(-z)));
+    for (uint i = 0; i < SEG; i++) S[i * D] = s[i];
+    if (conv_lane && conv_write) {
+        conv_out[ch] = s0;
+        conv_out[p.channels + ch] = s1;
+        conv_out[2 * p.channels + ch] = s2;
     }
 }
