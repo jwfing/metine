@@ -13,3 +13,18 @@ add_executable(cpu_bw bench/cpu_bw.c)
 
 add_executable(gpu_info bench/gpu_info.mm)
 target_link_libraries(gpu_info "-framework Metal" "-framework Foundation")
+
+function(add_metallib name src std)
+  set(out ${CMAKE_BINARY_DIR}/${name}.metallib)
+  add_custom_command(OUTPUT ${out}
+    COMMAND xcrun -sdk macosx metal -std=${std} -O3 ${CMAKE_SOURCE_DIR}/${src} -o ${out}
+    DEPENDS ${CMAKE_SOURCE_DIR}/${src}
+    COMMENT "metal ${src}")
+  add_custom_target(${name}_metallib DEPENDS ${out})
+endfunction()
+
+add_metallib(tensor_probe bench/tensor_probe.metal metal4.1)
+add_executable(tensor_probe bench/tensor_probe.mm)
+add_dependencies(tensor_probe tensor_probe_metallib)
+target_compile_definitions(tensor_probe PRIVATE TENSOR_PROBE_METALLIB="${CMAKE_BINARY_DIR}/tensor_probe.metallib")
+target_link_libraries(tensor_probe "-framework Metal" "-framework Foundation")

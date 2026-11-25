@@ -23,7 +23,7 @@
 
 - [x] T0.0 工程初始化：.gitignore、agents.md、TASKS.md、远端仓库。
 - [x] T0.1 硬件探测：CPU 带宽工具、GPU 属性工具，结果写入 `bench/hw.md`。
-- [ ] T0.2 CMake 工程骨架与 metallib 离线编译；最小 `matmul2d` 内核分别用 fp16、int8、int4、fp4 跑通并与 CPU 结果比对。
+- [x] T0.2 CMake 工程骨架与 metallib 离线编译；最小 `matmul2d` 内核分别用 fp16、int8、int4、fp4 跑通并与 CPU 结果比对。
 - [ ] T0.3 `matmul2d` 吞吐：各元素类型，Qwen 与 Inkling 的真实形状，对比 `simdgroup_matrix`。结果写入 `bench/gemm.md`，按实测修正 PRD 第 6 节预填充目标。
 - [ ] T0.4 张量接口问题验证：步长对齐、切片偏移、不规则块、`execution_simdgroups<N>`。结论写入 `bench/gemm.md`。
 - [ ] T0.5 GPU 带宽：只读内核扫线程组大小，得到峰值 GB/s。写入 `bench/hw.md`，回填 PRD 3.1。
