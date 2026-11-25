@@ -26,81 +26,91 @@ void *keep(id o) { return (__bridge_retained void *)o; }
 }
 
 Gpu::Gpu(const std::string &metallib) {
-    id<MTLDevice> d = MTLCreateSystemDefaultDevice();
-    if (!d) M5E_FAIL("gpu: no Metal device");
-    dev = keep(d);
-    queue = keep([d newMTL4CommandQueue]);
-    alloc = keep([d newCommandAllocator]);
-    cb = keep([d newCommandBuffer]);
-    NSError *err = nil;
-    MTL4ArgumentTableDescriptor *atd = [MTL4ArgumentTableDescriptor new];
-    atd.maxBufferBindCount = kMaxBindings;
-    table = keep([d newArgumentTableWithDescriptor:atd error:&err]);
-    if (!table) M5E_FAIL("gpu: argument table: %s", err.localizedDescription.UTF8String);
-    residency = keep([d newResidencySetWithDescriptor:[MTLResidencySetDescriptor new] error:&err]);
-    if (!residency) M5E_FAIL("gpu: residency set: %s", err.localizedDescription.UTF8String);
-    event = keep([d newSharedEvent]);
-    if (!queue || !alloc || !cb || !event) M5E_FAIL("gpu: Metal 4 queue setup failed");
-    [QUEUE addResidencySet:RS];
-    lib = keep([d newLibraryWithURL:[NSURL fileURLWithPath:@(metallib.c_str())] error:&err]);
-    if (!lib) M5E_FAIL("gpu: load %s: %s", metallib.c_str(), err.localizedDescription.UTF8String);
-    consts = alloc_buffer(kConstsBytes);
-    M5E_LOG("gpu: %s, metallib %s", d.name.UTF8String, metallib.c_str());
+    @autoreleasepool {
+        id<MTLDevice> d = MTLCreateSystemDefaultDevice();
+        if (!d) M5E_FAIL("gpu: no Metal device");
+        dev = keep(d);
+        queue = keep([d newMTL4CommandQueue]);
+        alloc = keep([d newCommandAllocator]);
+        cb = keep([d newCommandBuffer]);
+        NSError *err = nil;
+        MTL4ArgumentTableDescriptor *atd = [MTL4ArgumentTableDescriptor new];
+        atd.maxBufferBindCount = kMaxBindings;
+        table = keep([d newArgumentTableWithDescriptor:atd error:&err]);
+        if (!table) M5E_FAIL("gpu: argument table: %s", err.localizedDescription.UTF8String);
+        residency = keep([d newResidencySetWithDescriptor:[MTLResidencySetDescriptor new] error:&err]);
+        if (!residency) M5E_FAIL("gpu: residency set: %s", err.localizedDescription.UTF8String);
+        event = keep([d newSharedEvent]);
+        if (!queue || !alloc || !cb || !event) M5E_FAIL("gpu: Metal 4 queue setup failed");
+        [QUEUE addResidencySet:RS];
+        lib = keep([d newLibraryWithURL:[NSURL fileURLWithPath:@(metallib.c_str())] error:&err]);
+        if (!lib) M5E_FAIL("gpu: load %s: %s", metallib.c_str(), err.localizedDescription.UTF8String);
+        consts = alloc_buffer(kConstsBytes);
+        M5E_LOG("gpu: %s, metallib %s", d.name.UTF8String, metallib.c_str());
+    }
 }
 
 Gpu::~Gpu() {
-    for (auto &kv : pipelines) CFRelease(kv.second);
-    for (void *b : owned) CFRelease(b);
-    for (void *o : {lib, event, residency, table, cb, alloc, queue, dev}) CFRelease(o);
+    @autoreleasepool {
+        for (auto &kv : pipelines) CFRelease(kv.second);
+        for (void *b : owned) CFRelease(b);
+        for (void *o : {lib, event, residency, table, cb, alloc, queue, dev}) CFRelease(o);
+    }
 }
 
+uint64_t Gpu::allocated() const { return (uint64_t)DEV.currentAllocatedSize; }
+
 GpuBuf Gpu::alloc_buffer(uint64_t bytes) {
-    if (enc) M5E_FAIL("gpu: alloc_buffer called while encoding; allocate before begin()");
-    id<MTLBuffer> b = [DEV newBufferWithLength:bytes options:MTLResourceStorageModeShared];
-    if (!b) M5E_FAIL("gpu: cannot allocate %llu bytes", (unsigned long long)bytes);
-    [RS addAllocation:b];
-    residency_dirty = true;
-    owned.push_back(keep(b));
-    return {b.gpuAddress, (uint8_t *)b.contents, bytes};
+    @autoreleasepool {
+        if (enc) M5E_FAIL("gpu: alloc_buffer called while encoding; allocate before begin()");
+        id<MTLBuffer> b = [DEV newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+        if (!b) M5E_FAIL("gpu: cannot allocate %llu bytes", (unsigned long long)bytes);
+        [RS addAllocation:b];
+        residency_dirty = true;
+        owned.push_back(keep(b));
+        return {b.gpuAddress, (uint8_t *)b.contents, bytes};
+    }
 }
 
 void Gpu::map_weights(const WeightFile &w, uint64_t window) {
-    if (enc) M5E_FAIL("gpu: map_weights called while encoding");
-    const uint64_t page = (uint64_t)getpagesize();
-    window = std::min<uint64_t>(window, DEV.maxBufferLength) / page * page;
-    for (const auto &mf : w.files) {
-        uint64_t mapped = (mf->size + page - 1) / page * page, largest = 0;
-        std::vector<const Tensor *> ts;
-        for (const Tensor &t : w.tensors)
-            if (t.data >= mf->base && t.data < mf->base + mf->size) {
-                ts.push_back(&t);
-                largest = std::max(largest, t.bytes);
+    @autoreleasepool {
+        if (enc) M5E_FAIL("gpu: map_weights called while encoding");
+        const uint64_t page = (uint64_t)getpagesize();
+        window = std::min<uint64_t>(window, DEV.maxBufferLength) / page * page;
+        for (const auto &mf : w.files) {
+            uint64_t mapped = (mf->size + page - 1) / page * page, largest = 0;
+            std::vector<const Tensor *> ts;
+            for (const Tensor &t : w.tensors)
+                if (t.data >= mf->base && t.data < mf->base + mf->size) {
+                    ts.push_back(&t);
+                    largest = std::max(largest, t.bytes);
+                }
+            uint64_t stride = mapped <= window ? mapped : (window - std::min(window, largest + page)) / page * page;
+            if (stride == 0) M5E_FAIL("gpu: window %llu too small for tensor of %llu bytes", (unsigned long long)window,
+                                      (unsigned long long)largest);
+            uint64_t n = mapped <= window ? 1 : (mapped - window + stride - 1) / stride + 1;
+            std::vector<id<MTLBuffer>> bufs;
+            for (uint64_t k = 0; k < n; k++) {
+                uint64_t off = k * stride, len = std::min(window, mapped - off);
+                id<MTLBuffer> b = [DEV newBufferWithBytesNoCopy:(void *)(mf->base + off)
+                                                         length:len
+                                                        options:MTLResourceStorageModeShared
+                                                    deallocator:nil];
+                if (!b) M5E_FAIL("gpu: no-copy buffer failed for %s at %llu+%llu", mf->path.c_str(), (unsigned long long)off,
+                                 (unsigned long long)len);
+                [RS addAllocation:b];
+                owned.push_back(keep(b));
+                bufs.push_back(b);
             }
-        uint64_t stride = mapped <= window ? mapped : (window - std::min(window, largest + page)) / page * page;
-        if (stride == 0) M5E_FAIL("gpu: window %llu too small for tensor of %llu bytes", (unsigned long long)window,
-                                  (unsigned long long)largest);
-        uint64_t n = mapped <= window ? 1 : (mapped - window + stride - 1) / stride + 1;
-        std::vector<id<MTLBuffer>> bufs;
-        for (uint64_t k = 0; k < n; k++) {
-            uint64_t off = k * stride, len = std::min(window, mapped - off);
-            id<MTLBuffer> b = [DEV newBufferWithBytesNoCopy:(void *)(mf->base + off)
-                                                     length:len
-                                                    options:MTLResourceStorageModeShared
-                                                deallocator:nil];
-            if (!b) M5E_FAIL("gpu: no-copy buffer failed for %s at %llu+%llu", mf->path.c_str(), (unsigned long long)off,
-                             (unsigned long long)len);
-            [RS addAllocation:b];
-            owned.push_back(keep(b));
-            bufs.push_back(b);
+            for (const Tensor *t : ts) {
+                uint64_t o = (uint64_t)(t->data - mf->base), k = std::min<uint64_t>(o / stride, n - 1);
+                if (o + t->bytes > k * stride + bufs[k].length)
+                    M5E_FAIL("gpu: tensor %s does not fit in window %llu", t->name.c_str(), (unsigned long long)k);
+                tensor_addr[t] = bufs[k].gpuAddress + (o - k * stride);
+            }
+            residency_dirty = true;
+            M5E_LOG("gpu: mapped %s as %llu no-copy buffer(s), %zu tensors", mf->path.c_str(), (unsigned long long)n, ts.size());
         }
-        for (const Tensor *t : ts) {
-            uint64_t o = (uint64_t)(t->data - mf->base), k = std::min<uint64_t>(o / stride, n - 1);
-            if (o + t->bytes > k * stride + bufs[k].length)
-                M5E_FAIL("gpu: tensor %s does not fit in window %llu", t->name.c_str(), (unsigned long long)k);
-            tensor_addr[t] = bufs[k].gpuAddress + (o - k * stride);
-        }
-        residency_dirty = true;
-        M5E_LOG("gpu: mapped %s as %llu no-copy buffer(s), %zu tensors", mf->path.c_str(), (unsigned long long)n, ts.size());
     }
 }
 
@@ -111,78 +121,86 @@ uint64_t Gpu::addr(const Tensor &t) const {
 }
 
 void Gpu::begin() {
-    if (enc) M5E_FAIL("gpu: begin() called twice without end_and_wait()");
-    if (residency_dirty) {
-        [RS commit];
-        residency_dirty = false;
+    @autoreleasepool {
+        if (enc) M5E_FAIL("gpu: begin() called twice without end_and_wait()");
+        if (residency_dirty) {
+            [RS commit];
+            residency_dirty = false;
+        }
+        consts_used = 0;
+        [ALLOC reset];
+        [CB beginCommandBufferWithAllocator:ALLOC];
+        enc = keep([CB computeCommandEncoder]);
+        [ENC setArgumentTable:TABLE];
     }
-    consts_used = 0;
-    [ALLOC reset];
-    [CB beginCommandBufferWithAllocator:ALLOC];
-    enc = keep([CB computeCommandEncoder]);
-    [ENC setArgumentTable:TABLE];
 }
 
 void Gpu::dispatch(const std::string &kernel, uint32_t groups_x, uint32_t groups_y, uint32_t threads,
                    std::initializer_list<uint64_t> addrs, const void *params, uint32_t params_bytes) {
-    if (!enc) M5E_FAIL("gpu: dispatch %s outside begin()/end_and_wait()", kernel.c_str());
-    if (addrs.size() + (params_bytes ? 1 : 0) > kMaxBindings)
-        M5E_FAIL("gpu: kernel %s uses %zu bindings, max %u", kernel.c_str(), addrs.size() + (params_bytes ? 1 : 0),
-                 kMaxBindings);
-    auto it = pipelines.find(kernel);
-    if (it == pipelines.end()) {
-        id<MTLFunction> fn = [(__bridge id<MTLLibrary>)lib newFunctionWithName:@(kernel.c_str())];
-        if (!fn) M5E_FAIL("gpu: kernel %s not in metallib", kernel.c_str());
-        NSError *err = nil;
-        id<MTLComputePipelineState> p = [DEV newComputePipelineStateWithFunction:fn error:&err];
-        if (!p) M5E_FAIL("gpu: pipeline %s: %s", kernel.c_str(), err.localizedDescription.UTF8String);
-        it = pipelines.emplace(kernel, keep(p)).first;
+    @autoreleasepool {
+        if (!enc) M5E_FAIL("gpu: dispatch %s outside begin()/end_and_wait()", kernel.c_str());
+        if (addrs.size() + (params_bytes ? 1 : 0) > kMaxBindings)
+            M5E_FAIL("gpu: kernel %s uses %zu bindings, max %u", kernel.c_str(), addrs.size() + (params_bytes ? 1 : 0),
+                     kMaxBindings);
+        auto it = pipelines.find(kernel);
+        if (it == pipelines.end()) {
+            id<MTLFunction> fn = [(__bridge id<MTLLibrary>)lib newFunctionWithName:@(kernel.c_str())];
+            if (!fn) M5E_FAIL("gpu: kernel %s not in metallib", kernel.c_str());
+            NSError *err = nil;
+            id<MTLComputePipelineState> p = [DEV newComputePipelineStateWithFunction:fn error:&err];
+            if (!p) M5E_FAIL("gpu: pipeline %s: %s", kernel.c_str(), err.localizedDescription.UTF8String);
+            it = pipelines.emplace(kernel, keep(p)).first;
+        }
+        id<MTLComputePipelineState> pso = (__bridge id<MTLComputePipelineState>)it->second;
+        if (threads == 0 || threads > pso.maxTotalThreadsPerThreadgroup)
+            M5E_FAIL("gpu: kernel %s: %u threads per group, pipeline max %lu", kernel.c_str(), threads,
+                     (unsigned long)pso.maxTotalThreadsPerThreadgroup);
+        uint32_t slot = 0;
+        for (uint64_t a : addrs) [TABLE setAddress:a atIndex:slot++];
+        if (params_bytes) {
+            uint64_t off = (consts_used + 255) / 256 * 256;
+            if (off + params_bytes > consts.bytes) M5E_FAIL("gpu: constant buffer full");
+            memcpy(consts.cpu + off, params, params_bytes);
+            [TABLE setAddress:consts.addr + off atIndex:slot++];
+            consts_used = off + params_bytes;
+        }
+        [ENC setComputePipelineState:pso];
+        [ENC dispatchThreadgroups:MTLSizeMake(groups_x, groups_y, 1) threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
     }
-    id<MTLComputePipelineState> pso = (__bridge id<MTLComputePipelineState>)it->second;
-    if (threads == 0 || threads > pso.maxTotalThreadsPerThreadgroup)
-        M5E_FAIL("gpu: kernel %s: %u threads per group, pipeline max %lu", kernel.c_str(), threads,
-                 (unsigned long)pso.maxTotalThreadsPerThreadgroup);
-    uint32_t slot = 0;
-    for (uint64_t a : addrs) [TABLE setAddress:a atIndex:slot++];
-    if (params_bytes) {
-        uint64_t off = (consts_used + 255) / 256 * 256;
-        if (off + params_bytes > consts.bytes) M5E_FAIL("gpu: constant buffer full");
-        memcpy(consts.cpu + off, params, params_bytes);
-        [TABLE setAddress:consts.addr + off atIndex:slot++];
-        consts_used = off + params_bytes;
-    }
-    [ENC setComputePipelineState:pso];
-    [ENC dispatchThreadgroups:MTLSizeMake(groups_x, groups_y, 1) threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
 }
 
 void Gpu::barrier() {
-    if (!enc) M5E_FAIL("gpu: barrier outside begin()/end_and_wait()");
-    [ENC barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch
-                 visibilityOptions:MTL4VisibilityOptionDevice];
+    @autoreleasepool {
+        if (!enc) M5E_FAIL("gpu: barrier outside begin()/end_and_wait()");
+        [ENC barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch
+                     visibilityOptions:MTL4VisibilityOptionDevice];
+    }
 }
 
 double Gpu::end_and_wait() {
-    if (!enc) M5E_FAIL("gpu: end_and_wait() without begin()");
-    [ENC endEncoding];
-    CFRelease(enc);
-    enc = nullptr;
-    [CB endCommandBuffer];
-    MTL4CommitOptions *opts = [MTL4CommitOptions new];
-    dispatch_semaphore_t done = dispatch_semaphore_create(0);
-    __block NSError *gpu_err = nil;
-    __block double gpu_time = 0;
-    [opts addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
-      gpu_err = fb.error;
-      gpu_time = fb.GPUEndTime - fb.GPUStartTime;
-      dispatch_semaphore_signal(done);
-    }];
-    id<MTL4CommandBuffer> cbs[1] = {CB};
-    [QUEUE commit:cbs count:1 options:opts];
-    [QUEUE signalEvent:EVENT value:++event_value];
-    if (![EVENT waitUntilSignaledValue:event_value timeoutMS:60000]) M5E_FAIL("gpu: command buffer timed out");
-    if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC)) != 0)
-        M5E_FAIL("gpu: commit feedback timed out");
-    if (gpu_err) M5E_FAIL("gpu: command buffer failed: %s", gpu_err.localizedDescription.UTF8String);
-    gpu_seconds += gpu_time;
-    return gpu_time;
+    @autoreleasepool {
+        if (!enc) M5E_FAIL("gpu: end_and_wait() without begin()");
+        [ENC endEncoding];
+        CFRelease(enc);
+        enc = nullptr;
+        [CB endCommandBuffer];
+        MTL4CommitOptions *opts = [MTL4CommitOptions new];
+        dispatch_semaphore_t done = dispatch_semaphore_create(0);
+        __block NSError *gpu_err = nil;
+        __block double gpu_time = 0;
+        [opts addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
+          gpu_err = fb.error;
+          gpu_time = fb.GPUEndTime - fb.GPUStartTime;
+          dispatch_semaphore_signal(done);
+        }];
+        id<MTL4CommandBuffer> cbs[1] = {CB};
+        [QUEUE commit:cbs count:1 options:opts];
+        [QUEUE signalEvent:EVENT value:++event_value];
+        if (![EVENT waitUntilSignaledValue:event_value timeoutMS:60000]) M5E_FAIL("gpu: command buffer timed out");
+        if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC)) != 0)
+            M5E_FAIL("gpu: commit feedback timed out");
+        if (gpu_err) M5E_FAIL("gpu: command buffer failed: %s", gpu_err.localizedDescription.UTF8String);
+        gpu_seconds += gpu_time;
+        return gpu_time;
+    }
 }

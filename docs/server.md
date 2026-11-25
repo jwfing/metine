@@ -30,3 +30,18 @@ m5e serve --models inkling=models/inkling-2-mini-m5w,qwen=models/qwen3.8-27b-m5w
 ## 测试
 
 `tests/check_server.py` 启动服务（端口 18081，两个模型），检查：模型列表；top_p 越界、负 seed 回 400；max_tokens 3–12 截断多字节字符（🦜 与埃及象形文字）时 JSON 仍合法；流式客户端读 200 字节后断开，服务 0.1 s 内可再响应；两个模型的非流式回答（17 + 25 = 42）、思考字段、usage；流式增量拼起来与非流式结果逐字相同；Qwen 采样请求；坏 JSON、未知角色、未知模型、超出上下文都回 400 且服务仍可用；模型加载与切换 < 3 s。实测全部通过，加载 0.44 s（Inkling）、切换到 Qwen 0.79 s。
+
+## 模型切换（T7.2）
+
+一次只驻留一个模型：请求的 `model` 与当前不同时，先析构当前的 `QwenGpu` / `InklingGpu`（释放 GPU 缓冲、解除权重映射），再加载新模型并预热。加载后日志记 GPU 已分配内存（`MTLDevice.currentAllocatedSize`）。
+
+修过的问题：`Gpu` 的方法在 C++ 主循环里调用 Metal，没有自动释放池，Metal 内部自动释放的对象一直不回收，连带分配的缓冲不释放：每加载一次模型 GPU 内存多约 1.93 GB（另起进程复现：同一个 `InklingGpu` 建、毁三次，毁后 0.63 → 1.22 → 1.82 GB）。现在 `Gpu` 的构造、析构、分配、映射、`begin`、`dispatch`、`barrier`、`end_and_wait` 各包一层 `@autoreleasepool`，毁后回到 0.03 GB；解码速度不变（tg64 49.1 tok/s，提交开销 1.57%）。
+
+`tests/check_server.py` 依次切换 inkling → qwen → inkling → qwen：
+
+| 指标 | 结果 |
+|---|---|
+| 加载与切换耗时（6 次，热缓存） | 0.37–0.50 s |
+| 加载后 GPU 内存（ctx 8192） | Inkling 18.08 / 18.09 / 18.10 GB，Qwen 16.71 / 16.71 / 16.72 GB |
+
+每次切换仍多约 0.01 GB，原因未定位（推测是设备级的管线与着色器缓存），测试的门限是同一模型几次加载之间相差 < 0.05 GB、单个模型 ≤ 24 GB。

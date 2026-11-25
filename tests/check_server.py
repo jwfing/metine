@@ -93,8 +93,17 @@ try:
     urllib.request.urlopen(URL + "/health").read()
     check("a dropped stream frees the server", time.time() - t < 15, f"{time.time() - t:.1f} s")
     check("server still alive after bad requests", json.loads(urllib.request.urlopen(URL + "/health").read())["status"] == "ok")
-    loads = [float(x) for x in re.findall(r"ready in ([0-9.]+) s", LOG.read_text())]
-    check("model switch under 3 s", len(loads) >= 2 and max(loads) < 3.0, f"load times {loads}")
+    for model in ["inkling", "qwen", "inkling", "qwen"]:
+        status, _ = post({"model": model, "messages": [{"role": "user", "content": "hi"}], "max_tokens": 2, "temperature": 0})
+        check(f"switch to {model}", status == 200)
+    loads = re.findall(r"model (\w+) \(.*\) ready in ([0-9.]+) s, GPU memory ([0-9.]+) GB", LOG.read_text())
+    times = [float(t) for _, t, _ in loads]
+    mem = {}
+    for name, _, gb in loads:
+        mem.setdefault(name, []).append(float(gb))
+    check("model load and switch under 3 s", len(loads) >= 6 and max(times) < 3.0, f"load times {times}")
+    check("one model resident: GPU memory per model does not grow across switches",
+          all(max(v) - min(v) < 0.05 for v in mem.values()) and max(max(v) for v in mem.values()) <= 24.0, f"GB per load {mem}")
 finally:
     srv.terminate()
     srv.wait()

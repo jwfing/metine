@@ -33,6 +33,7 @@ struct Gpu {
     GpuBuf alloc_buffer(uint64_t bytes);
     void map_weights(const WeightFile &w, uint64_t window);
     uint64_t addr(const Tensor &t) const;
+    uint64_t allocated() const;
 
     void begin();
     void dispatch(const std::string &kernel, uint32_t groups_x, uint32_t groups_y, uint32_t threads,

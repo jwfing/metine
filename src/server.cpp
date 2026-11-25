@@ -78,7 +78,8 @@ void load(Engine &e, const std::string &name, const std::string &dir, uint32_t c
         e.qwen = std::make_unique<QwenGpu>(dir, ctx);
         e.qwen->warmup();
     }
-    M5E_LOG("serve: model %s (%s) ready in %.2f s", name.c_str(), dir.c_str(), now() - t0);
+    M5E_LOG("serve: model %s (%s) ready in %.2f s, GPU memory %.2f GB", name.c_str(), dir.c_str(), now() - t0,
+            (e.inkling ? e.ink->gpu.allocated() : e.qwen->gpu.allocated()) / 1e9);
 }
 
 struct Request {
