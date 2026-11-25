@@ -83,6 +83,7 @@
 - [x] T4.2 全注意力预填充（分块在线 softmax）。
 - [!] T4.3 DeltaNet 分块并行预填充。
   - 未解决：未实现分块并行形式（UT 变换）。核内顺序递归 0.20 ms/token；按 fp16 simdgroup 矩阵 5.9 TFLOP/s 估算分块形式约 0.076 ms/token，可省约 0.12 ms/token（预填充时间约 4%）；跨块状态半精度操作数的误差与 fp32 simdgroup 矩阵吞吐未测（见 bench/prefill.md）。
+  - 复做（T6.6 续之后）：实现了块长 64 的分块并行形式（与顺序递归误差 ≤ 1.8e-6），每层 512 / 2048 token 为 2.59 / 9.32 ms，慢于顺序递归的 2.26 / 8.55 ms，未采用，内核已删除；见 bench/prefill.md “分块并行形式（T4.3 复做，未采用）”。
 - [!] T4.4 批大小扫描；pp2048、pp4096 ≥ 520 tok/s。
   - 未解决：pp2048 357 tok/s、pp4096 318 tok/s（段长 1024/512），低于 520；每 token 约 2.8 ms，其中 int8 GEMM 约 2.27 ms（T4.1 只到峰值 57%）。见 bench/prefill.md。
 - [!] T4.5 Qwen 提示缓存与状态快照，命中时首 token ≤ 200 ms。
