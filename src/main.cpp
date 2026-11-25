@@ -1,5 +1,6 @@
 #include "chat.h"
 #include "convert.h"
+#include "dspark_gpu.h"
 #include "inkling_gpu.h"
 #include "json.h"
 #include "log.h"
@@ -140,8 +141,9 @@ std::set<int32_t> eos_ids(const std::string &dir) {
 }
 
 int run_inkling(const Args &a, const std::string &dir) {
-    for (const char *k : {"--spec", "--prefill-chunk"})
-        if (a.kv.count(k)) M5E_FAIL("%s applies to qwen models only", k);
+    if (a.kv.count("--prefill-chunk")) M5E_FAIL("--prefill-chunk applies to qwen models only");
+    const std::string dspark = a.get("--dspark", "");
+    if (a.kv.count("--spec") && dspark.empty()) M5E_FAIL("--spec for inkling needs --dspark <draft gguf>");
     SamplerParams sp;
     sp.temperature = (float)num(a, "--temp", "1.0", 0, 100);
     if (sp.temperature > 0 && sp.temperature < 1e-3f) M5E_FAIL("--temp must be 0 (greedy) or >= 0.001");
@@ -164,22 +166,25 @@ int run_inkling(const Args &a, const std::string &dir) {
     Sampler sampler(sp);
     const bool greedy = sp.temperature == 0;
     if (greedy) model.presence = sp.presence_penalty, model.repetition = sp.repetition_penalty;
-    M5E_LOG("sampling path: %s", greedy ? "gpu greedy (penalties on the gpu)" : "cpu full logits");
+    const int spec_k = dspark.empty() ? 0 : (int)integer(a, "--spec", "2", 1, (int64_t)kSpecMax - 1);
+    if (spec_k && (!greedy || sp.presence_penalty != 0 || sp.repetition_penalty != 1 || a.kv.count("--prompt-cache")))
+        M5E_FAIL("--dspark needs --temp 0, no penalties and no --prompt-cache");
+    std::unique_ptr<DsparkGpu> draft;
+    if (spec_k) draft = std::make_unique<DsparkGpu>(model, dspark);
+    if (prompt.size() + (size_t)n_max + (size_t)spec_k + 1 > model.max_ctx) M5E_FAIL("prompt plus -n plus --spec exceeds --ctx %u", model.max_ctx);
+    M5E_LOG("sampling path: %s", spec_k ? "gpu greedy, dspark speculative" : greedy ? "gpu greedy (penalties on the gpu)" : "cpu full logits");
     const double t0 = now();
     const std::string cache = a.get("--prompt-cache", "");
     const std::vector<int32_t> head(prompt.begin(), prompt.end() - 1);
     const uint32_t cached = cache.empty() || head.empty() ? 0 : model.load_state(cache, head);
-    if (cached < head.size()) model.prefill(head.data() + cached, (uint32_t)(head.size() - cached));
+    if (!draft && cached < head.size()) model.prefill(head.data() + cached, (uint32_t)(head.size() - cached));
     const bool save = !cache.empty() && cached < head.size();
     if (save) model.snapshot(head);
     std::vector<int32_t> out;
     std::string shown;
     size_t printed = 0;
-    int32_t next = model.step(prompt.back());
-    const double t1 = now();
-    while ((int)out.size() < n_max) {
-        const int32_t id = greedy ? next : sampler.sample(model.read_logits());
-        if (eos.count(id)) break;
+    auto emit = [&](int32_t id) {
+        if (eos.count(id) || (int)out.size() >= n_max) return false;
         if (out.empty()) M5E_LOG("first token %.0f ms after start of prompt processing", (now() - t0) * 1e3);
         out.push_back(id);
         tok.decode_append(id, shown);
@@ -187,7 +192,25 @@ int run_inkling(const Args &a, const std::string &dir) {
         fwrite(shown.data() + printed, 1, done - printed, stdout);
         fflush(stdout);
         printed = done;
-        if ((int)out.size() < n_max) next = model.step(id);
+        return (int)out.size() < n_max;
+    };
+    int32_t next = draft ? draft->prefill(prompt.data(), (uint32_t)prompt.size()) : model.step(prompt.back());
+    const double t1 = now();
+    if (draft) {
+        std::vector<int32_t> pend{next};
+        bool go = true;
+        while (go) {
+            for (int32_t id : pend)
+                if (!(go = emit(id))) break;
+            if (go) pend = draft->step(out.back(), (uint32_t)spec_k);
+        }
+        M5E_LOG("dspark: %llu verify rounds, k=%d, mean accepted %.2f drafts per round (%.2f tokens per round)", (unsigned long long)draft->rounds, spec_k,
+                draft->rounds ? (double)draft->accepted / draft->rounds : 0.0, draft->rounds ? 1.0 + (double)draft->accepted / draft->rounds : 0.0);
+    }
+    while (!draft) {
+        const int32_t id = greedy ? next : sampler.sample(model.read_logits());
+        if (!emit(id)) break;
+        next = model.step(id);
     }
     const double t2 = now();
     if (save) model.write_snapshot(cache);
@@ -202,10 +225,11 @@ int run_inkling(const Args &a, const std::string &dir) {
 int cmd_run(int argc, char **argv) {
     Args a = parse(argc, argv, {"--raw", "--no-think"},
                    {"-m", "-p", "-n", "--effort", "--temp", "--top-k", "--top-p", "--min-p", "--presence", "--repeat",
-                    "--seed", "--ctx", "--spec", "--prefill-chunk", "--prompt-cache"});
+                    "--seed", "--ctx", "--spec", "--prefill-chunk", "--prompt-cache", "--dspark"});
     std::string dir = a.get("-m", "");
     if (dir.empty() || !a.kv.count("-p")) M5E_FAIL("run needs -m <model_dir> and -p <prompt>");
     if (json_parse_file(dir + "/config.json").at("model_type").as_string() == "inkling2_loop") return run_inkling(a, dir);
+    if (a.kv.count("--dspark")) M5E_FAIL("--dspark applies to inkling models only");
     check_qwen(dir);
     bool think = !a.flags.count("--no-think");
     SamplerParams sp;

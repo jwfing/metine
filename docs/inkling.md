@@ -344,7 +344,7 @@ T6.6 的专家与稠密内核是 SIMD 点积，受算力限制。续做两处，
 
 DSpark 最长草稿 7 个，验证块最长 8 个 token（pp8 111.7 tok/s，约 71.6 ms）；按每个 token 约 20 ms 的解码，这时平均接受长度要超过约 3.6 才快于逐 token 解码。
 
-## 推测解码（T6.7，未实现）
+## 推测解码（T6.7）
 
 DSpark 草稿模型的结构（`config.json` 的 `mtp_config`，DSPARK Q8_0 GGUF 的元数据，llama.cpp `src/models/dflash.cpp` 与 `src/models/dspark.cpp`）：
 
@@ -354,14 +354,34 @@ DSpark 草稿模型的结构（`config.json` 的 `mtp_config`，DSPARK Q8_0 GGUF
 - 草稿头（`dspark.cpp` 的 `graph_dspark`，只有这部分在该文件里适用于 Inkling；文件后半是 DSV4 / Mistral 的图）：Inkling2 的 RNN 式 Markov 头（秩 256，`markov_head_type: rnn_hidden`），门控状态随块内位置逐个传递，并读入上一个已确认 token 的目标特征混合（`markov_ctx_mix`、`markov_ctx_norm`）；每个位置的抽样（[均匀数 | 1/温度]）按位置顺序进行，所以头部在块内是顺序的。没有置信度头（GGUF `dflash.has_confidence_head = False`）。
 - 草稿 GGUF 没有 `token_embd` 与 `output.weight`，与目标模型共用嵌入和 lm_head。
 
-要做的：
-1. 草稿模型 CPU 参考，对照 llama.cpp（A8）。
-2. GPU 内核：主干、特征注入、Markov/RNN 头。
-3. 目标侧取特征：第 5、23、41 次访问的输入与最终归一输出（解码与验证都要）。
-4. 目标侧批量验证：`encode_chunk` 已支持任意 ≤ 512 的块长（1 个 token 走解码路径，小块用 GEMV 内核，见上节“小块”）、KV 按位置写，但预填充最后只对第 T−1 行做最终混合、unembed、argmax；验证要对块内每一行都出 logits / argmax。
-5. 拒绝后的状态：KV 按位置覆盖、读取只覆盖 [lo, pos]，不需回滚；短卷积历史（48 次访问 × 4 份，每份 3 行 fp32，合计约 3.8 MB）在块内逐 token 更新，只做验证前快照只能回到块前，要到“接受 k 个之后”还须按位置保存历史或重放已接受的 token。
+实现（`src/dspark_gpu.cpp`，内核 `src/kernels/dspark.metal`；`m5e run ... --temp 0 --dspark <DSPARK gguf> [--spec N]`，N 为草稿长度，默认 2，最大 7）：
+- 只做贪心：要求 `--temp 0`、无惩罚、不用 `--prompt-cache`，否则报错退出（A21）。
+- 目标侧取特征：`InklingGpu::feats` 打开时，批量路径在第 5、23、41 次访问（按时间顺序；对应访问槽 5、29、47，`encode_chunk` 的访问槽编号是物理层 0–23 再接第 2、3 遍）开始时把 h 拷进 `pfeat`，块末 `encode_rows_out` 对每一行做最终混合与 `final_norm`，作为第 4 个特征。
+- 注入：`dsp_mix` 对每个位置算 3 层各自的 `ctx_mix` 加权和与 Markov 头的 `markov_ctx_mix`，各自 RMS 归一乘权重；`attn_k_ctx` / `attn_v_ctx` 用 Q8_0 GEMV，`dsp_qkv` 对 K 做每头 RMS 归一与 NeoX RoPE，写入草稿 KV（每层 8 头 × 上下文长度，fp16）。最后一行的 Markov 混合存为 f_rnn。
+- 草稿块：锚点（未处理的最后一个 token）的嵌入取目标的 Q8_0 嵌入行，乘 `token_embd_norm` 归一；其余位置取 `mask_embd`。3 层：RMS → Q/K/V（Q8_0 GEMV）→ q/k 每头归一与 RoPE（块的 K/V 写入草稿 KV 的块位置，之后被注入覆盖）→ 非因果注意力，键为 [lo, pos0 + 块长)（滑动层 lo = pos0 − 1024）→ 输出投影与残差 → SwiGLU FFN 与残差；`output_norm` 之后用目标的 unembed 算第 1..N 行的 logits。
+- Markov 头按位置顺序：joint = [状态, `markov_w1[prev]`, 第 i 行隐状态, f_rnn] 乘 `joint_proj`（bf16）加偏置，门控更新状态，`markov_w2`（bf16，200058 × 256）加偏置作 logits 偏置，加到基础 logits 后 softcap 30，argmax 得第 i 个草稿 token，作为下一步的 prev。每步 5 次调度。
+- 验证：目标批量路径一次处理 [锚点, 草稿 1..N]（`encode_verify`），每一行做最终混合、归一、unembed（`ink_q8_gv`）与 argmax。接受最长的一致前缀 a 个，输出这 a 个草稿加目标在第 a 行的 token。
+- 拒绝后的状态：位置退回 pos0 + a + 1；KV 后面的行不读、之后覆盖；短卷积历史在验证时按 token 记录输入（`hlog`，前 3 行是验证前的历史），下一轮开始时 `ink_hist_roll` 取第 a + 1 到 a + 3 行恢复。被接受的 a + 1 行特征在下一轮开始时注入草稿 KV。每轮一条命令缓冲：恢复历史 → 注入 → 草稿 → 验证。
+- 提示预填充：每块（≤ 512 个 token）都走批量路径并注入，最后一行做 unembed 与 argmax。
 
-本轮未做，T6.7 标为 [!]。
+正确性（A21）：
+- 推测解码的输出与逐 token 贪心逐字相同：`tests/check_dspark.py`，4 个提示（代码、中文、1547 个 token 的长提示覆盖分块注入与草稿滑动窗口、513 个 token 的原始提示覆盖最后一块只有 1 个 token），草稿长度 1、2、3、7，每个 256 个 token，16 种全部相同。
+- 草稿本身对照 llama.cpp 的接受长度：同一代码提示、草稿长度 3，m5e（默认思考强度）每轮 2.69 个 token，llama.cpp 2.83。llama-cli 加不加 `--reasoning off` 生成文本与统计都相同（165 / 90），都是展开的思考；m5e 默认思考强度时生成文本前 327 个字符与之相同，之后因目标量化不同（IQ4_NL 对 Q8_0 + NVFP4）分叉。`--no-think`（effort none）是另一种模板，思考很短，不作对照。按访问槽而不是时间顺序取特征时为 2.13，改正后为 2.69。
+
+实测（代码提示，`--temp 0 -n 256`，默认思考强度；同一会话逐 token 解码 51.3 tok/s）：
+
+| 草稿长度 | 每轮 token | 解码 |
+|---|---|---|
+| 1 | 1.72 | 50.6 tok/s |
+| 2 | 2.34 | 55.5 tok/s |
+| 3 | 2.69 | 53.1 tok/s |
+| 4 | 3.07 | 52.3 tok/s |
+| 5 | 3.19 | 47.3 tok/s |
+| 7 | 3.81 | 44.8 tok/s |
+
+`--no-think`（思考很短）时接受率低，草稿长度 3 为每轮 2.35 个 token、46.7 tok/s，低于逐 token 解码；中文提示草稿长度 2 为 1.79、42.6 tok/s；1547 个 token 的长提示（复述上下文）草稿长度 7 为 6.10、67.3 tok/s。
+
+耗时（临时去掉验证测得）：注入、草稿与恢复每轮 4.1 ms（N = 2）、4.9 ms（N = 3）；其余是验证，3 个 token 约 38 ms。3 个 token 平均用到约 22 个不同专家（单 token 8 个），验证接近按这个专家数读权重的下限。代码类 ≥ 90 tok/s 未达成。
 
 接受长度实测（第二轮）：llama.cpp（同一构建）以 IQ4_NL 为目标、DSPARK Q8_0 为草稿，`llama-cli --spec-type draft-dspark -md <dspark gguf> --spec-draft-n-max N -ngld 99 -c 4096 -st -n 256 --temp 0 -ngl 99 --reasoning off`，提示与 Qwen 推测解码相同（“Write a Python function that parses an ISO 8601 date string …”）。不加 `-c` 时按模型最大长度分配 KV，Metal 报内存不足。
 

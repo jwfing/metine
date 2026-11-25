@@ -118,7 +118,7 @@ kernel void ink_q8_gv(device const uchar *w [[buffer(0)]], device const float *x
 }
 
 struct InkAttnBParams {
-    uint hq, hkv, pos0, T, cap, window, ext, d_rel, full, conv, in_tok;
+    uint hq, hkv, pos0, T, cap, window, ext, d_rel, full, conv, in_tok, log;
     uint off_q, off_k, off_v, off_gate, off_r, off_sink, off_kd, off_vd;
     float alpha, floor_n, qk_clip, rel_clip, eps, conv_scale, scale;
 };
@@ -135,7 +135,8 @@ inline float tg_sum4(float v, threadgroup float *red, uint sg, uint lane) {
 kernel void ink_attn_prep_b(device const float *proj [[buffer(0)]], device const float *q_scale [[buffer(1)]], device const float *rel_scale [[buffer(2)]],
                             device const float *k_conv [[buffer(3)]], device const float *v_conv [[buffer(4)]], device float *hist_k [[buffer(5)]],
                             device float *hist_v [[buffer(6)]], device float *q [[buffer(7)]], device float *r [[buffer(8)]], device half *kcache [[buffer(9)]],
-                            device half *vcache [[buffer(10)]], constant InkAttnBParams &p [[buffer(11)]], uint2 g2 [[threadgroup_position_in_grid]],
+                            device half *vcache [[buffer(10)]], device float *log_k [[buffer(11)]], device float *log_v [[buffer(12)]],
+                            constant InkAttnBParams &p [[buffer(13)]], uint2 g2 [[threadgroup_position_in_grid]],
                             uint t [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
     threadgroup float red[4];
     const uint g = g2.x, tok = g2.y;
@@ -154,8 +155,11 @@ kernel void ink_attn_prep_b(device const float *proj [[buffer(0)]], device const
     }
     if (tok != 0) return;
     const uint h = g - p.hq, ch = h * 128 + t, n = p.hkv * 128;
+    if (p.log)
+        for (uint k = 0; k + 1 < p.conv; k++) log_k[k * n + ch] = hist_k[k * n + ch], log_v[k * n + ch] = hist_v[k * n + ch];
     for (uint s = 0; s < p.T; s++) {
         device const float *pj = proj + (ulong)s * p.in_tok;
+        if (p.log) log_k[(p.conv - 1 + s) * n + ch] = pj[p.off_k + ch], log_v[(p.conv - 1 + s) * n + ch] = pj[p.off_v + ch];
         const float k = conv_apply(pj[p.off_k + ch], k_conv, hist_k, ch, n, p.conv, p.full ? pj + p.off_kd + h * p.conv : nullptr, p.conv_scale);
         const float v = conv_apply(pj[p.off_v + ch], v_conv, hist_v, ch, n, p.conv, p.full ? pj + p.off_vd + h * p.conv : nullptr, p.conv_scale);
         const float kn = sqrt(tg_sum4(k * k, red, sg, lane)), vs = tg_sum4(v * v, red, sg, lane);
@@ -240,21 +244,39 @@ kernel void moe_group(device const uint *ids [[buffer(0)]], device uint *offs [[
 struct ResParams {
     uint h, T, mode, top_k, conv, block_start;
     float conv_scale;
+    uint log;
 };
 
 kernel void ink_res_seq(device const float *y [[buffer(0)]], device const float *wts [[buffer(1)]], device const float *cw [[buffer(2)]],
-                        device float *hist [[buffer(3)]], device float *hbuf [[buffer(4)]], device float *blk [[buffer(5)]], constant ResParams &p [[buffer(6)]],
-                        uint ch [[thread_position_in_grid]]) {
+                        device float *hist [[buffer(3)]], device float *hbuf [[buffer(4)]], device float *blk [[buffer(5)]], device float *log [[buffer(6)]],
+                        constant ResParams &p [[buffer(7)]], uint ch [[thread_position_in_grid]]) {
     if (ch >= p.h) return;
+    if (p.log)
+        for (uint k = 0; k + 1 < p.conv; k++) log[k * p.h + ch] = hist[k * p.h + ch];
     for (uint t = 0; t < p.T; t++) {
         float v = 0;
         if (p.mode == 0) v = y[(ulong)t * p.h + ch];
         else
             for (uint s = 0; s < p.top_k; s++) v += wts[t * p.top_k + s] * y[((ulong)t * p.top_k + s) * p.h + ch];
+        if (p.log) log[(p.conv - 1 + t) * p.h + ch] = v;
         const float c = conv_apply(v, cw, hist, ch, p.h, p.conv, nullptr, p.conv_scale);
         const ulong i = (ulong)t * p.h + ch;
         const float hv = hbuf[i];
         if (p.block_start) blk[i] = hv;
         hbuf[i] = p.block_start ? c : hv + c;
     }
+}
+
+struct RollParams {
+    uint kv, h, keep, rows;
+};
+
+kernel void ink_hist_roll(device float *h0 [[buffer(0)]], device float *h1 [[buffer(1)]], device float *h2 [[buffer(2)]], device float *h3 [[buffer(3)]],
+                          device const float *l0 [[buffer(4)]], device const float *l1 [[buffer(5)]], device const float *l2 [[buffer(6)]],
+                          device const float *l3 [[buffer(7)]], constant RollParams &p [[buffer(8)]], uint2 gid [[thread_position_in_grid]]) {
+    const uint ch = gid.x, j = gid.y, n = j < 2 ? p.kv : p.h;
+    if (ch >= n) return;
+    device float *h = j == 0 ? h0 : j == 1 ? h1 : j == 2 ? h2 : h3;
+    device const float *l = j == 0 ? l0 : j == 1 ? l1 : j == 2 ? l2 : l3;
+    for (uint k = 0; k < p.rows; k++) h[k * n + ch] = l[(p.keep + k) * n + ch];
 }

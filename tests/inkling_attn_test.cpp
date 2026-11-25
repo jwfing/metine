@@ -110,10 +110,10 @@ int main(int argc, char **argv) {
         memset(hkb.cpu, 0, hkb.bytes);
         memset(hvb.cpu, 0, hvb.bytes);
         struct {
-            uint32_t hq, hkv, pos0, T, cap, window, ext, d_rel, full, conv, in_tok;
+            uint32_t hq, hkv, pos0, T, cap, window, ext, d_rel, full, conv, in_tok, log;
             uint32_t off_q, off_k, off_v, off_gate, off_r, off_sink, off_kd, off_vd;
             float alpha, floor_n, qk_clip, rel_clip, eps, conv_scale, scale;
-        } bp{Hq, Hkv, 0, 0, cap_b, (uint32_t)c.window, (uint32_t)(L.full ? c.rel_extent : c.window), (uint32_t)c.d_rel, L.full, KC, P,
+        } bp{Hq, Hkv, 0, 0, cap_b, (uint32_t)c.window, (uint32_t)(L.full ? c.rel_extent : c.window), (uint32_t)c.d_rel, L.full, KC, P, 0,
              off_q, off_k, off_v, off_gate, off_r, off_sink, off_kd, off_vd, c.log_alpha, c.log_floor, c.qk_clip, c.rel_clip, c.eps,
              1.0f / std::sqrt((float)((L.full ? 2 : 1) * KC + 1)), 1.0f / std::sqrt((float)D)};
         double worst_b = 0;
@@ -121,7 +121,8 @@ int main(int argc, char **argv) {
             bp.pos0 = t0, bp.T = std::min(TB, T - t0);
             memcpy(pb.cpu, all_proj.data() + (size_t)t0 * P, (size_t)bp.T * P * 4);
             gpu.begin();
-            gpu.dispatch("ink_attn_prep_b", Hq + Hkv, bp.T, D, {pb.addr, qs.addr, rs.addr, kw.addr, vw.addr, hkb.addr, hvb.addr, qb.addr, rb.addr, kcb.addr, vcb.addr},
+            gpu.dispatch("ink_attn_prep_b", Hq + Hkv, bp.T, D, {pb.addr, qs.addr, rs.addr, kw.addr, vw.addr, hkb.addr, hvb.addr, qb.addr, rb.addr, kcb.addr, vcb.addr,
+                                                            hkb.addr, hvb.addr},
                          &bp, sizeof(bp));
             gpu.barrier();
             gpu.dispatch("ink_attn_b", Hkv, bp.T, 128, {qb.addr, rb.addr, rel.addr, kcb.addr, vcb.addr, pb.addr, ob.addr}, &bp, sizeof(bp));

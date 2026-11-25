@@ -30,6 +30,7 @@
 - A18 Inkling 对照：原生权重反量化到 bf16 约 52 GB，超过 48 GB 内存，transformers 整模型前向不可行。专家与层级对照需把 PyTorch 装进 `.venv`。对照改为：专家反量化对照 transformers 的 `Inkling2LoopDequantizeExperts`；层级对照 transformers 层类（每次载一层）；端到端在同一份 GGUF（IQ4_NL）上对照 llama.cpp（logits 与贪心 256 token）。见 docs/inkling.md。
 - A19 Inkling 权重路径：专家直接读原生 NVFP4 / MXFP8 字节，在 GEMV 内核里解码；稠密矩阵转换时重量化成 Q8_0（稠密部分每 token 由 bf16 约 3.5 GB 降到约 1.9 GB；专家约 1.8 GB；合计约 3.7 GB/token，bf16 稠密时约 5.4 GB）。理由与实测见 docs/inkling.md “权重路径（T6.1）”。
 - A20 “专家 gate/up/down 连续存放”按每个专家的行连续实现：gate/up 交错在 `w13` 的一块里，down 在 `w2` 的一块里，按专家号直接寻址；不把 w13 与 w2 拼成一块（行长不同，解码不需要）。m5w 只从原生权重转换；GGUF（IQ4_NL）专家不进 m5w。
+- A21 DSpark：只做贪心推测（`--temp 0`、无惩罚、不与 `--prompt-cache` 同用），其它组合报错退出。草稿模型没有单独的 CPU 参考：正确性按“推测输出与逐 token 贪心逐字相同”验收（验证保证），草稿质量对照 llama.cpp 同一草稿在同一提示上的平均接受长度。默认草稿长度取代码提示实测最快的 2。
 
 ## M0 硬件探测与基线
 
@@ -112,7 +113,7 @@
 - [!] T6.6 MoE 预填充，pp2048 ≥ 2000 tok/s；矩阵乘吞吐 ≥ T0.3 峰值 80%。
   - 未解决：批量预填充实测 pp512 319.0、pp2048 300.0 tok/s（先前 131.8 / 127.9；逐 token 约 49），未到 2000，低于 llama.cpp 373（0.81 倍）。专家与稠密投影改用 simdgroup_matrix（fp32）后，块长 512 时专家约 22 ms/层；仍没有用 `matmul2d`，矩阵乘吞吐 ≥ 峰值 80% 未达成。第二轮：小块（≤ 48 个 token）改用分组 GEMV 专家与 Q8_0 GEMV 稠密投影，pp9 48.6 → 109.8、pp16 68.0 → 125.5 tok/s，2–8 个 token 的块不再走逐 token 解码路径。分析见 docs/inkling.md “预填充（T6.6）”与“小块（第二轮）”。
 - [!] T6.7 DSpark 推测解码，代码类文本 ≥ 90 tok/s。
-  - 未解决：未实现。DSpark 草稿模型（`mtp.safetensors`，`mtp_config`）是 3 层 DFlash 块草稿（块长 8），用目标模型第 5、23、41 次层访问（从 0 计）的输入与最终归一后的输出作特征注入草稿 KV，再接 Inkling2 的 RNN 式 Markov 头（秩 256），没有置信度头，与目标共用嵌入和 lm_head。llama.cpp 中主干与特征注入在 `src/models/dflash.cpp`（635 行），Markov/RNN 头在 `src/models/dspark.cpp` 的 `graph_dspark`，调度在 `common/speculative.cpp`。缺的工作见 docs/inkling.md “推测解码（T6.7，未实现）”，超出本轮。第二轮实测 llama.cpp 的 DSpark 接受长度：代码提示上草稿长度 3 为 2.83、7 为 3.64（llama.cpp 解码 35.4 → 42.7 tok/s）；按 m5e 的验证成本估算约 56 tok/s，验证按峰值带宽读权重也约 74 tok/s，90 tok/s 按这组接受率达不到。
+  - 未解决：已实现（`DsparkGpu`，`m5e run --temp 0 --dspark <DSPARK gguf> [--spec N]`），输出与逐 token 贪心逐字相同（`tests/check_dspark.py` 16 种情形）。代码提示上草稿长度 2 最快：每轮 2.34 个 token，55.5 tok/s（逐 token 51.3，1.08 倍；llama.cpp DSpark 42.7），未到 90。验证 3 个 token 约 38 ms，接近按用到的专家数（约 22 个，单 token 8 个）读权重的下限；llama.cpp 实测接受长度（草稿 3 为 2.83）下，验证达到峰值带宽也约 74 tok/s。见 docs/inkling.md “推测解码（T6.7）”。
 - [x] T6.8 Inkling 提示缓存与状态快照（48 份 KV 与卷积缓存），命中时首 token ≤ 200 ms。
 
 ## M7 服务与收尾

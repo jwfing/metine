@@ -25,7 +25,7 @@ PRD 第 6 节逐条实测，本机 M5 Pro 48 GB，提交 f3eea86 之后的构建
 | 指标 | 目标 | 实测 | 结论 | 来源 |
 |---|---|---|---|---|
 | 解码，逐 token | ≥ 65 tok/s | 47.97 tok/s | 未达成 | regression.md tg128（T6.5 [!]） |
-| 推测解码，代码类文本 | ≥ 90 tok/s | 未实现 | 未达成 | T6.7 [!] |
+| 推测解码，代码类文本 | ≥ 90 tok/s | 55.35 tok/s（DSpark，草稿长度 2，每轮 2.34 个 token） | 未达成 | regression.md tg_spec_code（`m5e run --temp 0 -n 256 --dspark ... --spec 2`）；T6.7 [!] |
 | 预填充（2K 到 4K 提示） | ≥ 2000 tok/s | pp2048 300.0 tok/s（验收时 127.9；T6.6 续改为矩阵乘后重测） | 未达成 | regression.md（T6.6 [!]） |
 | 相对最快现有实现：解码 ≥ 1.3 倍 | ≥ 45.9 | 47.97（1.36 倍） | 达成 | regression.md |
 | GPU 带宽利用率 | 不适用 | 180.3 GB/s（参考） | — | regression.md |

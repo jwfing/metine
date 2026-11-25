@@ -30,6 +30,7 @@ cmake --build build -j
 | Qwen3.8-27B 4-bit（主路径） | `mlx-community/Qwen3.8-27B-4bit`，MTP 头 `mlx-community/Qwen3.8-27B-MTP-4bit` | `m5e convert models/mlx-community__Qwen3.8-27B-4bit models/qwen3.8-27b-m5w models/mlx-community__Qwen3.8-27B-MTP-4bit` |
 | Qwen3.8-27B 3.5 bpw | `ISTA-DASLab/Qwen3.8-27B-GSQ-RCO-GGUF` 的 IQ3_S | `m5e convert models/ISTA-DASLab__Qwen3.8-27B-GSQ-RCO-GGUF/Qwen3.8-27B-GSQ-RCO-IQ3_S.gguf models/qwen3.8-27b-iq3s-m5w models/mlx-community__Qwen3.8-27B-4bit`（第三个参数是同一模型的 HF 配置与分词器目录，MLX 目录即可） |
 | Inkling 2 Mini | `thinkingmachines/Inkling-2-Mini`（原生 NVFP4 / MXFP8 专家） | `m5e convert models/thinkingmachines__Inkling-2-Mini models/inkling-2-mini-m5w` |
+| Inkling DSpark 草稿 | `unsloth/Inkling-2-Mini-GGUF` 的 `dspark-Inkling-2-Mini-Q8_0.gguf` | 不转换，`--dspark` 直接读 GGUF |
 
 Inkling 的稠密矩阵转换时重量化为 Q8_0，专家保留原生字节（docs/inkling.md）。
 
@@ -38,6 +39,7 @@ Inkling 的稠密矩阵转换时重量化为 Q8_0，专家保留原生字节（d
 ```
 m5e run -m models/qwen3.8-27b-m5w -p "写一个快速排序" [--no-think] [--temp 0] [-n 512] [--spec 2] [--prompt-cache FILE]
 m5e run -m models/inkling-2-mini-m5w -p "Explain RAID 5" [--effort low] [--temp 0] [--prompt-cache FILE]
+m5e run -m models/inkling-2-mini-m5w -p "..." --temp 0 --dspark models/unsloth__Inkling-2-Mini-GGUF/dspark-Inkling-2-Mini-Q8_0.gguf [--spec 2]
 m5e bench -m <m5w 目录> -p 512 -n 128
 m5e serve --models inkling=models/inkling-2-mini-m5w,qwen=models/qwen3.8-27b-m5w --port 8080
 m5e info <gguf | safetensors | 目录>
@@ -55,6 +57,7 @@ m5e info <gguf | safetensors | 目录>
 | Qwen 4-bit 预填充 pp512 / pp2048 | 402 / 363 tok/s | 309 / 307 | 392 / 411 | 1.03 / 0.88 |
 | Qwen IQ3_S 解码 tg128 | 15.7 tok/s | 18.2 | | 0.87 |
 | Inkling 解码 tg128 | 49.0 tok/s（提交开销 1.6%） | 35.3（IQ4_NL） | 不支持 | 1.39 |
+| Inkling DSpark 推测解码，代码提示（草稿长度 2） | 55.4 tok/s | | 不支持 | 1.57 |
 | Inkling 预填充 pp512 / pp2048 | 319 / 300 tok/s | 435 / 373 | 不支持 | 0.73 / 0.81 |
 
 `python bench/regression.py [--llama]` 重跑 m5e 的全部基准（llama.cpp 只在加 `--llama` 时重跑，否则取 T0.9 的数；MLX 不重跑），写入 `bench/regression.md` 与 `.json`，与上次结果比较：吞吐下降超过 5% 或提交开销升高超过 1 个百分点时退出码为 1。
@@ -75,6 +78,7 @@ uv pip install --python .venv/bin/python mlx-lm transformers torch tokenizers hu
 
 - `build/kernel_test`：84 个内核单测（各量化格式的 GEMV、注意力、DeltaNet、MoE、采样）。
 - Qwen：`tests/check_qwen.py`（对照 mlx-lm）、`check_gguf.py`（对照 llama.cpp）、`check_mtp.py`、`check_spec.py`、`check_prompt_cache.py`、`build/batch_test`。
+- Inkling DSpark：`check_dspark.py`（推测输出与逐 token 贪心逐字相同）。
 - Inkling：`check_inkling_layers.py`（对照 transformers 层类）、`check_inkling.py`（对照 llama.cpp）、`check_inkling_m5w.py`、`check_inkling_formats.py`、`build/inkling_moe_test`、`build/inkling_attn_test`、`build/inkling_gpu_test`、`check_prompt_cache.py inkling`。
 - 分词与对话模板（含工具）：`check_tokenizer.py qwen|inkling`（对照 transformers）。
 - 服务：`check_server.py`。
@@ -93,7 +97,7 @@ TASKS.md 里标 [!] 的条目及原因：
 - T5.5 Inkling 与 llama.cpp 贪心前 256 token 在路由近似并列处分叉。
 - T6.5 Inkling 解码 48–50 tok/s，未到 65；每次层访问 10 次调度，未到 ≤ 4。
 - T6.6 Inkling 预填充 300 tok/s（simdgroup 矩阵乘），未到 2000，未用 `matmul2d`。
-- T6.7 Inkling DSpark 推测解码未实现。
+- T6.7 Inkling DSpark 推测解码代码提示 55.4 tok/s（逐 token 49.9–51.3），未到 90；验证多个 token 时用到的专家数成倍增加，接近读权重下限。
 
 ## 目录
 
