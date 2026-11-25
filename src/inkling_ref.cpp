@@ -457,40 +457,11 @@ void InklingRef::moe(const Layer &L, const float *mn, float *f) const {
     }
 }
 
-std::vector<float> InklingRef::visit(int li, int vi, const std::vector<float> &h, std::vector<std::vector<float>> &blocks,
-                                     const float *msgs) {
+std::vector<float> InklingRef::attend(const Layer &L, Visit &V, Proj &pj) const {
     const InklingConfig &c = cfg;
-    Layer &L = layers[li];
-    Visit &V = visits[vi];
-    const int H = c.hidden, D = c.head_dim, Hq = c.heads, Hkv = c.kv_heads, Q = Hq * D, KV = Hkv * D;
-    std::vector<float> src[3] = {h, h, h};
-    if (li > 0) {
-        const int nq = L.full ? 3 : 1;
-        std::vector<float> a = mix(blocks, h, L.attn_query.data(), nq, H);
-        for (int j = 0; j < 3; j++) src[j].assign(a.begin() + (L.full ? j : 0) * H, a.begin() + ((L.full ? j : 0) + 1) * H);
-    }
-    if (msgs)
-        for (int j = 0; j < 3; j++) src[j] = control(L.ctrl[j], src[j].data(), msgs + (size_t)j * H, H, c.gate_rank);
-    std::vector<float> n[3];
-    for (int j = 0; j < 3; j++) {
-        n[j].resize((size_t)H);
-        rms(src[j].data(), L.norm[L.full ? j : 0].data(), H, c.eps, n[j].data());
-    }
+    const int D = c.head_dim, Hq = c.heads, Hkv = c.kv_heads, Q = Hq * D, KV = Hkv * D;
+    std::vector<float> &q = pj.q, &k = pj.k, &v = pj.v, &r = pj.r, &sink = pj.sink, &gate = pj.gate, &kd = pj.kd, &vd = pj.vd;
     const float tau = 1.0f + c.log_alpha * std::log(std::max((float)(pos + 1) / c.log_floor, 1.0f));
-    std::vector<float> q((size_t)Q), k((size_t)KV), v((size_t)KV), r((size_t)(Hq * c.d_rel)), sink((size_t)Hq), gate((size_t)Q);
-    matvec(L.wq, 0, Q, n[0].data(), q.data());
-    matvec(L.wk, 0, KV, n[1].data(), k.data());
-    matvec(L.wv, 0, KV, n[2].data(), v.data());
-    matvec(L.wr, 0, Hq * c.d_rel, n[0].data(), r.data());
-    matvec(L.sink, 0, Hq, n[0].data(), sink.data());
-    matvec(L.gate, 0, Q, n[0].data(), gate.data());
-    std::vector<float> kd, vd;
-    if (L.full) {
-        kd.resize((size_t)(Hkv * c.conv));
-        vd.resize((size_t)(Hkv * c.conv));
-        matvec(L.k_dyn, 0, Hkv * c.conv, n[1].data(), kd.data());
-        matvec(L.v_dyn, 0, Hkv * c.conv, n[2].data(), vd.data());
-    }
     conv_step(L.k_conv, V.hist[0], L.full ? kd.data() : nullptr, Hkv, c.conv, k.data(), KV);
     conv_step(L.v_conv, V.hist[1], L.full ? vd.data() : nullptr, Hkv, c.conv, v.data(), KV);
     for (int hh = 0; hh < Hq; hh++) {
@@ -509,7 +480,7 @@ std::vector<float> InklingRef::visit(int li, int vi, const std::vector<float> &h
     }
     V.k.insert(V.k.end(), k.begin(), k.end());
     V.v.insert(V.v.end(), v.begin(), v.end());
-    if ((int)(V.k.size() / KV) != pos + 1) M5E_FAIL("inkling: visit %d cache holds %zu positions at position %d", vi, V.k.size() / KV, pos);
+    if ((int)(V.k.size() / KV) != pos + 1) M5E_FAIL("inkling: visit cache holds %zu positions at position %d", V.k.size() / KV, pos);
     const int ext = L.full ? c.rel_extent : c.window, lo = L.full ? 0 : std::max(0, pos - c.window + 1);
     std::vector<float> att((size_t)Q);
     for (int hh = 0; hh < Hq; hh++) {
@@ -534,6 +505,43 @@ std::vector<float> InklingRef::visit(int li, int vi, const std::vector<float> &h
             att[(size_t)(hh * D + d)] = (float)(o / sum) * sigmoid(gate[(size_t)(hh * D + d)]);
         }
     }
+    return att;
+}
+
+std::vector<float> InklingRef::visit(int li, int vi, const std::vector<float> &h, std::vector<std::vector<float>> &blocks,
+                                     const float *msgs) {
+    const InklingConfig &c = cfg;
+    Layer &L = layers[li];
+    Visit &V = visits[vi];
+    const int H = c.hidden, D = c.head_dim, Hq = c.heads, Hkv = c.kv_heads, Q = Hq * D, KV = Hkv * D;
+    std::vector<float> src[3] = {h, h, h};
+    if (li > 0) {
+        const int nq = L.full ? 3 : 1;
+        std::vector<float> a = mix(blocks, h, L.attn_query.data(), nq, H);
+        for (int j = 0; j < 3; j++) src[j].assign(a.begin() + (L.full ? j : 0) * H, a.begin() + ((L.full ? j : 0) + 1) * H);
+    }
+    if (msgs)
+        for (int j = 0; j < 3; j++) src[j] = control(L.ctrl[j], src[j].data(), msgs + (size_t)j * H, H, c.gate_rank);
+    std::vector<float> n[3];
+    for (int j = 0; j < 3; j++) {
+        n[j].resize((size_t)H);
+        rms(src[j].data(), L.norm[L.full ? j : 0].data(), H, c.eps, n[j].data());
+    }
+    Proj pj;
+    pj.q.resize((size_t)Q), pj.k.resize((size_t)KV), pj.v.resize((size_t)KV), pj.r.resize((size_t)(Hq * c.d_rel)), pj.sink.resize((size_t)Hq), pj.gate.resize((size_t)Q);
+    matvec(L.wq, 0, Q, n[0].data(), pj.q.data());
+    matvec(L.wk, 0, KV, n[1].data(), pj.k.data());
+    matvec(L.wv, 0, KV, n[2].data(), pj.v.data());
+    matvec(L.wr, 0, Hq * c.d_rel, n[0].data(), pj.r.data());
+    matvec(L.sink, 0, Hq, n[0].data(), pj.sink.data());
+    matvec(L.gate, 0, Q, n[0].data(), pj.gate.data());
+    if (L.full) {
+        pj.kd.resize((size_t)(Hkv * c.conv));
+        pj.vd.resize((size_t)(Hkv * c.conv));
+        matvec(L.k_dyn, 0, Hkv * c.conv, n[1].data(), pj.kd.data());
+        matvec(L.v_dyn, 0, Hkv * c.conv, n[2].data(), pj.vd.data());
+    }
+    std::vector<float> att = attend(L, V, pj);
     std::vector<float> o((size_t)H);
     matvec(L.wo, 0, H, att.data(), o.data());
     conv_step(L.attn_conv, V.hist[2], nullptr, 1, c.conv, o.data(), H);

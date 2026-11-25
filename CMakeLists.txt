@@ -125,3 +125,8 @@ add_executable(inkling_moe_test tests/inkling_moe_test.cpp src/inkling_ref.cpp s
 add_dependencies(inkling_moe_test m5e_metallib)
 target_compile_definitions(inkling_moe_test PRIVATE M5E_METALLIB="${CMAKE_BINARY_DIR}/m5e.metallib")
 target_link_libraries(inkling_moe_test "-framework Accelerate" "-framework Metal" "-framework Foundation")
+
+add_executable(inkling_attn_test tests/inkling_attn_test.cpp src/inkling_ref.cpp src/json.cpp src/weights.cpp src/dequant.cpp src/gpu.mm)
+add_dependencies(inkling_attn_test m5e_metallib)
+target_compile_definitions(inkling_attn_test PRIVATE M5E_METALLIB="${CMAKE_BINARY_DIR}/m5e.metallib")
+target_link_libraries(inkling_attn_test "-framework Accelerate" "-framework Metal" "-framework Foundation")

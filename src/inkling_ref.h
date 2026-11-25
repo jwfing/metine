@@ -27,6 +27,9 @@ struct InklingRef {
         std::vector<float> norm[3], ffn_norm, q_scale, rel_scale, rel_proj, k_conv, v_conv, attn_conv, ffn_conv;
         std::vector<float> attn_query, ffn_query, router, router_bias, msg_query, ctrl[4][3];
     };
+    struct Proj {
+        std::vector<float> q, k, v, r, sink, gate, kd, vd;
+    };
     struct Visit {
         std::vector<float> k, v, hist[4];
     };
@@ -40,6 +43,7 @@ struct InklingRef {
 
     explicit InklingRef(const std::string &path);
     std::vector<float> forward(int32_t token, std::vector<float> *visit_out = nullptr);
+    std::vector<float> attend(const Layer &L, Visit &V, Proj &pj) const;
     void moe(const Layer &L, const float *mn, float *f) const;
     std::vector<float> visit(int li, int vi, const std::vector<float> &h, std::vector<std::vector<float>> &blocks,
                              const float *msgs);
