@@ -111,7 +111,7 @@
   - 未解决：批量预填充实测 pp512 131.8、pp2048 127.9 tok/s（逐 token 约 49），未到 2000，也低于 llama.cpp 373；专家分组内核受 SIMD 算力限制（约 0.94 TFLOPS），没有用 `matmul2d`，矩阵乘吞吐指标未达成。分析与试过的方案见 docs/inkling.md “预填充（T6.6）”。
 - [!] T6.7 DSpark 推测解码，代码类文本 ≥ 90 tok/s。
   - 未解决：未实现。DSpark 草稿模型（`mtp.safetensors`，`mtp_config`）是 3 层 DFlash 块草稿（块长 8），用目标模型第 5、23、41 次层访问（从 0 计）的输入与最终归一后的输出作特征注入草稿 KV，再接 Inkling2 的 RNN 式 Markov 头（秩 256），没有置信度头，与目标共用嵌入和 lm_head。llama.cpp 中主干与特征注入在 `src/models/dflash.cpp`（635 行），Markov/RNN 头在 `src/models/dspark.cpp` 的 `graph_dspark`，调度在 `common/speculative.cpp`。缺的工作见 docs/inkling.md “推测解码（T6.7，未实现）”，超出本轮。
-- [ ] T6.8 Inkling 提示缓存与状态快照（48 份 KV 与卷积缓存），命中时首 token ≤ 200 ms。
+- [x] T6.8 Inkling 提示缓存与状态快照（48 份 KV 与卷积缓存），命中时首 token ≤ 200 ms。
 
 ## M7 服务与收尾
 

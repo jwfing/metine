@@ -4,6 +4,8 @@
 #include "log.h"
 
 #include <algorithm>
+#include <cerrno>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <unordered_map>
@@ -189,6 +191,7 @@ InklingGpu::InklingGpu(const std::string &dir, uint32_t max_ctx_)
     logits = gpu.alloc_buffer((uint64_t)c.vocab_unpadded * 4);
     top = gpu.alloc_buffer(kTopGroups * kTopMax * 8);
     seen = gpu.alloc_buffer(c.vocab);
+    scratch_seen = gpu.alloc_buffer(c.vocab);
     tokens = gpu.alloc_buffer(16);
     const uint64_t TM = kInkPrefill;
     pslots = gpu.alloc_buffer(kSlots * TM * H * 4);
@@ -226,6 +229,12 @@ void InklingGpu::reset() {
     memset(pcounter.cpu, 0, pcounter.bytes);
     memset(seen.cpu, 0, seen.bytes);
     pos = 0;
+}
+
+void InklingGpu::warmup() {
+    const int32_t t = 0;
+    step(prefill(&t, 1));
+    reset();
 }
 
 std::vector<float> InklingGpu::read_logits() const {
@@ -268,10 +277,10 @@ void InklingGpu::encode_forward() {
         for (int j = 0; j < (int)core; j++) encode_visit(c.loop_start + j, c.layers + (p - 1) * core + j, j);
     }
     for (int li = c.loop_end; li < c.layers; li++) encode_visit(li, li, -1);
-    encode_final();
+    encode_final(true);
 }
 
-void InklingGpu::encode_final() {
+void InklingGpu::encode_final(bool generated) {
     const InklingConfig &c = cfg;
     const uint32_t H = c.hidden;
     const uint64_t slot = slots.addr, h_addr = slot + kSlotH * H * 4;
@@ -285,10 +294,11 @@ void InklingGpu::encode_final() {
     gpu.dispatch("ink_q8", ((uint32_t)c.vocab_unpadded + 63) / 32, 1, 256, {un, un, un, mixed.addr, fn, fn, fn, logits.addr, fn, logits.addr, h_addr, h_addr},
                  &up, sizeof(up));
     gpu.barrier();
-    SampleParams sp{(uint32_t)c.vocab_unpadded, 1, kTopGroups, 1, 0.0f, 1.0f};
-    gpu.dispatch("topk_partial", kTopGroups, 1, 128, {logits.addr, seen.addr, top.addr}, &sp, sizeof(sp));
+    SampleParams sp{(uint32_t)c.vocab_unpadded, 1, kTopGroups, 1, generated ? presence : 0.0f, generated ? repetition : 1.0f};
+    const uint64_t sn = generated ? seen.addr : scratch_seen.addr;
+    gpu.dispatch("topk_partial", kTopGroups, 1, 128, {logits.addr, sn, top.addr}, &sp, sizeof(sp));
     gpu.barrier();
-    gpu.dispatch("argmax_final", 1, 1, 32, {top.addr, tokens.addr, seen.addr}, &sp, sizeof(sp));
+    gpu.dispatch("argmax_final", 1, 1, 32, {top.addr, tokens.addr, sn}, &sp, sizeof(sp));
 }
 
 void InklingGpu::encode_visit(int li, int vi, int msg_layer) {
@@ -410,7 +420,7 @@ int32_t InklingGpu::prefill(const int32_t *toks, uint32_t n) {
                 gpu.dispatch("ink_copy", (n4 + 255) / 256, 1, 256, {pslots.addr + ((uint64_t)s * kInkPrefill + T - 1) * H * 4, slots.addr + (uint64_t)s * H * 4},
                              &n4, 4);
             gpu.barrier();
-            encode_final();
+            encode_final(false);
         }
         gpu.end_and_wait();
         pos += (int)T;
@@ -550,4 +560,64 @@ void InklingGpu::encode_visit_b(int li, int vi, int msg_layer, uint32_t T) {
     ResParams fr{H, T, 1, (uint32_t)c.top_k, KC, 0, post_scale};
     gpu.dispatch("ink_res_seq", (H + 255) / 256, 1, 256, {ppart.addr, pwts.addr, gpu.addr(*L.ffn_conv), V.hist[3].addr, h_rows, h_rows}, &fr, sizeof(fr));
     gpu.barrier();
+}
+
+template <typename F> void InklingGpu::state_segments(uint32_t n_pos, F &&f) {
+    for (VisitBufs &V : visits) {
+        for (GpuBuf &b : V.hist) f(b.cpu, b.bytes);
+        const uint64_t rows = std::min(n_pos, V.cap), head = (uint64_t)V.cap * kHead * 2;
+        for (GpuBuf *c : {&V.kc, &V.vc})
+            for (int h = 0; h < cfg.kv_heads; h++) f(c->cpu + h * head, rows * kHead * 2);
+    }
+}
+
+void InklingGpu::snapshot(const std::vector<int32_t> &toks) {
+    if (toks.size() != (size_t)pos || toks.empty()) M5E_FAIL("inkling gpu: snapshot of %zu tokens at position %d", toks.size(), pos);
+    const uint64_t ident = wf.files[0]->size;
+    const uint32_t hdr[5] = {0x4b49354d, (uint32_t)pos, (uint32_t)toks.size(), (uint32_t)ident, (uint32_t)(ident >> 32)};
+    snap.assign((const uint8_t *)hdr, (const uint8_t *)(hdr + 5));
+    snap.insert(snap.end(), (const uint8_t *)toks.data(), (const uint8_t *)(toks.data() + toks.size()));
+    state_segments((uint32_t)pos, [&](uint8_t *p, uint64_t n) { snap.insert(snap.end(), p, p + n); });
+}
+
+void InklingGpu::write_snapshot(const std::string &path) {
+    if (snap.empty()) M5E_FAIL("inkling gpu: no snapshot to write");
+    FILE *f = fopen(path.c_str(), "wb");
+    if (!f) M5E_FAIL("inkling gpu: cannot create %s: %s", path.c_str(), strerror(errno));
+    const bool ok = fwrite(snap.data(), 1, snap.size(), f) == snap.size();
+    if (fclose(f) != 0 || !ok) M5E_FAIL("inkling gpu: write %s failed", path.c_str());
+    M5E_LOG("prompt cache: saved %u tokens (%.1f MB) to %s", ((const uint32_t *)snap.data())[1], snap.size() / 1e6, path.c_str());
+}
+
+uint32_t InklingGpu::load_state(const std::string &path, const std::vector<int32_t> &prompt) {
+    FILE *f = fopen(path.c_str(), "rb");
+    if (!f && errno == ENOENT) {
+        M5E_LOG("prompt cache: %s not found, miss", path.c_str());
+        return 0;
+    }
+    if (!f) M5E_FAIL("inkling gpu: cannot open %s: %s", path.c_str(), strerror(errno));
+    uint32_t hdr[5];
+    const uint64_t ident = wf.files[0]->size;
+    if (fread(hdr, 4, 5, f) != 5 || hdr[0] != 0x4b49354d || hdr[1] != hdr[2] || hdr[1] > max_ctx)
+        M5E_FAIL("inkling gpu: %s is not an inkling state file for this context size", path.c_str());
+    if (hdr[3] != (uint32_t)ident || hdr[4] != (uint32_t)(ident >> 32)) M5E_FAIL("inkling gpu: %s was saved for a different model file", path.c_str());
+    std::vector<int32_t> toks(hdr[2]);
+    if (fread(toks.data(), 4, toks.size(), f) != toks.size()) M5E_FAIL("inkling gpu: %s is truncated", path.c_str());
+    if (toks.empty() || toks.size() > prompt.size() || !std::equal(toks.begin(), toks.end(), prompt.begin())) {
+        fclose(f);
+        M5E_LOG("prompt cache: %s holds %zu tokens that are not a prefix of the prompt, miss", path.c_str(), toks.size());
+        return 0;
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    reset();
+    bool ok = true;
+    state_segments(hdr[1], [&](uint8_t *p, uint64_t n) { ok = ok && fread(p, 1, n, f) == n; });
+    uint8_t extra;
+    ok = ok && fread(&extra, 1, 1, f) == 0;
+    fclose(f);
+    if (!ok) M5E_FAIL("inkling gpu: %s does not match this model's state layout", path.c_str());
+    pos = (int)hdr[1];
+    M5E_LOG("prompt cache: hit, restored %u tokens from %s in %.0f ms", hdr[1], path.c_str(),
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() * 1e3);
+    return hdr[1];
 }

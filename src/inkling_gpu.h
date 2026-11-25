@@ -27,19 +27,26 @@ struct InklingGpu {
     std::vector<LayerW> layers;
     std::vector<VisitBufs> visits;
     const Tensor *embed = nullptr, *unembed = nullptr, *embed_norm = nullptr, *final_norm = nullptr, *out_query = nullptr;
-    GpuBuf slots, mixed, src, proj, q, r, part, att, msgs, msgq, z, scores, counter, ids, wts, xn, act, logits, top, seen, tokens;
+    GpuBuf slots, mixed, src, proj, q, r, part, att, msgs, msgq, z, scores, counter, ids, wts, xn, act, logits, top, seen, scratch_seen, tokens;
     GpuBuf pslots, pmixed, psrc, pproj, pq, pr, patt, pmsgs, pz, pscores, pcounter, pids, pwts, pxn, offs, list, pact, ppart, py, ptok;
     int pos = 0;
+    float presence = 0.0f, repetition = 1.0f;
+    std::vector<uint8_t> snap;
 
     InklingGpu(const std::string &dir, uint32_t max_ctx);
     int32_t step(int32_t token);
     int32_t prefill(const int32_t *toks, uint32_t n);
+    void snapshot(const std::vector<int32_t> &toks);
+    void write_snapshot(const std::string &path);
+    uint32_t load_state(const std::string &path, const std::vector<int32_t> &prompt);
     std::vector<float> read_logits() const;
     void reset();
+    void warmup();
 
   private:
+    template <typename F> void state_segments(uint32_t n_pos, F &&f);
     void encode_forward();
-    void encode_final();
+    void encode_final(bool generated);
     void encode_visit(int li, int vi, int msg_layer);
     void encode_chunk(uint32_t T);
     void encode_visit_b(int li, int vi, int msg_layer, uint32_t T);

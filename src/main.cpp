@@ -130,7 +130,11 @@ void check_qwen(const std::string &dir) {
 std::set<int32_t> eos_ids(const std::string &dir) {
     Json g = json_parse_file(dir + "/generation_config.json");
     std::set<int32_t> ids;
-    for (const Json &e : g.at("eos_token_id").arr) ids.insert((int32_t)e.as_int());
+    const Json &e = g.at("eos_token_id");
+    if (e.kind == Json::Array)
+        for (const Json &x : e.arr) ids.insert((int32_t)x.as_int());
+    else
+        ids.insert((int32_t)e.as_int());
     return ids;
 }
 
@@ -143,12 +147,73 @@ size_t complete_utf8(const std::string &s) {
     return n - (i - 1) >= need ? n : i - 1;
 }
 
+int run_inkling(const Args &a, const std::string &dir) {
+    for (const char *k : {"--spec", "--prefill-chunk"})
+        if (a.kv.count(k)) M5E_FAIL("%s applies to qwen models only", k);
+    SamplerParams sp;
+    sp.temperature = (float)num(a, "--temp", "1.0", 0, 100);
+    if (sp.temperature > 0 && sp.temperature < 1e-3f) M5E_FAIL("--temp must be 0 (greedy) or >= 0.001");
+    sp.top_k = (int)integer(a, "--top-k", "0", 0, 1 << 30);
+    sp.top_p = (float)num(a, "--top-p", "1", 0, 1);
+    sp.min_p = (float)num(a, "--min-p", "0", 0, 1);
+    sp.presence_penalty = (float)num(a, "--presence", "0", -100, 100);
+    sp.repetition_penalty = (float)num(a, "--repeat", "1", 0, 100);
+    sp.seed = (uint64_t)integer(a, "--seed", "0", 0, (int64_t)1 << 53);
+    const int n_max = (int)integer(a, "-n", "512", 1, 1 << 30);
+    Tokenizer tok(dir + "/tokenizer.json");
+    std::string text = a.get("-p", "");
+    if (!a.flags.count("--raw")) text = render_inkling_chat({{"user", text, ""}}, a.flags.count("--no-think") ? "none" : a.get("--effort", ""));
+    const std::vector<int32_t> prompt = tok.encode(text);
+    if (prompt.empty()) M5E_FAIL("empty prompt");
+    const std::set<int32_t> eos = eos_ids(dir);
+    InklingGpu model(dir, (uint32_t)integer(a, "--ctx", "32768", 256, 1 << 20));
+    model.warmup();
+    if (prompt.size() + (size_t)n_max > model.max_ctx) M5E_FAIL("prompt plus -n exceeds --ctx %u", model.max_ctx);
+    Sampler sampler(sp);
+    const bool greedy = sp.temperature == 0;
+    if (greedy) model.presence = sp.presence_penalty, model.repetition = sp.repetition_penalty;
+    M5E_LOG("sampling path: %s", greedy ? "gpu greedy (penalties on the gpu)" : "cpu full logits");
+    const double t0 = now();
+    const std::string cache = a.get("--prompt-cache", "");
+    const std::vector<int32_t> head(prompt.begin(), prompt.end() - 1);
+    const uint32_t cached = cache.empty() || head.empty() ? 0 : model.load_state(cache, head);
+    if (cached < head.size()) model.prefill(head.data() + cached, (uint32_t)(head.size() - cached));
+    const bool save = !cache.empty() && cached < head.size();
+    if (save) model.snapshot(head);
+    std::vector<int32_t> out;
+    std::string shown;
+    size_t printed = 0;
+    int32_t next = model.step(prompt.back());
+    const double t1 = now();
+    while ((int)out.size() < n_max) {
+        const int32_t id = greedy ? next : sampler.sample(model.read_logits());
+        if (eos.count(id)) break;
+        if (out.empty()) M5E_LOG("first token %.0f ms after start of prompt processing", (now() - t0) * 1e3);
+        out.push_back(id);
+        tok.decode_append(id, shown);
+        const size_t done = complete_utf8(shown);
+        fwrite(shown.data() + printed, 1, done - printed, stdout);
+        fflush(stdout);
+        printed = done;
+        if ((int)out.size() < n_max) next = model.step(id);
+    }
+    const double t2 = now();
+    if (save) model.write_snapshot(cache);
+    fwrite(shown.data() + printed, 1, shown.size() - printed, stdout);
+    printf("\n");
+    M5E_LOG("prompt %zu tokens (%u from cache) processed in %.0f ms", prompt.size(), cached, (t1 - t0) * 1e3);
+    M5E_LOG("generated %zu tokens", out.size());
+    if (out.size() > 1) M5E_LOG("decode %zu tokens %.2f tok/s", out.size() - 1, (out.size() - 1) / (t2 - t1));
+    return 0;
+}
+
 int cmd_run(int argc, char **argv) {
     Args a = parse(argc, argv, {"--raw", "--no-think"},
                    {"-m", "-p", "-n", "--effort", "--temp", "--top-k", "--top-p", "--min-p", "--presence", "--repeat",
                     "--seed", "--ctx", "--spec", "--prefill-chunk", "--prompt-cache"});
     std::string dir = a.get("-m", "");
     if (dir.empty() || !a.kv.count("-p")) M5E_FAIL("run needs -m <model_dir> and -p <prompt>");
+    if (json_parse_file(dir + "/config.json").at("model_type").as_string() == "inkling2_loop") return run_inkling(a, dir);
     check_qwen(dir);
     bool think = !a.flags.count("--no-think");
     SamplerParams sp;
@@ -297,8 +362,7 @@ int bench_inkling(const std::string &dir, int np, int ng) {
     }
     std::vector<int32_t> ptoks;
     for (int i = 0; i < np; i++) ptoks.push_back(1000 + i % 1000);
-    model.prefill(ptoks.data(), std::min<uint32_t>(np, kInkPrefill));
-    model.reset();
+    model.warmup();
     double t0 = now();
     int32_t last = model.prefill(ptoks.data(), (uint32_t)np);
     double t1 = now(), g1 = model.gpu.gpu_seconds;
@@ -356,7 +420,7 @@ int cmd_bench(int argc, char **argv) {
 void usage() {
     fprintf(stderr, "usage:\n"
                     "  m5e info <model.gguf | model.safetensors | model_dir>\n"
-                    "  m5e run -m <m5w_dir> -p <prompt> [--raw] [--no-think] [--effort xhigh|medium|low] [-n N] [--ctx N]\n"
+                    "  m5e run -m <m5w_dir> -p <prompt> [--raw] [--no-think] [--effort none|minimal|low|medium|high|xhigh|max] [-n N] [--ctx N]\n"
                     "          [--temp T] [--top-k K] [--top-p P] [--min-p P] [--presence X] [--repeat X] [--seed S] [--spec K] [--prefill-chunk N]\n"
                     "          [--prompt-cache FILE]\n"
                     "  m5e bench -m <m5w_dir> [-p N] [-n N] [--prefill-chunk N]\n"

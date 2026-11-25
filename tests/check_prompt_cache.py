@@ -5,7 +5,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 M5E = str(ROOT / "build/m5e")
-M5W = str(ROOT / "models/qwen3.8-27b-m5w")
+MODEL = sys.argv[1] if len(sys.argv) > 1 else "qwen"
+M5W = str(ROOT / ("models/qwen3.8-27b-m5w" if MODEL == "qwen" else "models/inkling-2-mini-m5w"))
 CACHE = ROOT / ".tmp/prompt_cache_test.bin"
 DOC = (ROOT / "PRD.md").read_text()[:6000]
 BASE = "Document:\n" + DOC + "\n\nQuestion: what is the main goal of this project?\nAnswer:"
@@ -36,6 +37,11 @@ cases = [("miss, saves state", BASE, ref_base, False, 0), ("exact hit", BASE, re
          ("prefix hit, 4 remaining tokens (fused start, cache file kept)", LONGER, ref_long, True, 200),
          ("same prefix hit again", LONGER, ref_long, True, 200),
          ("prefix hit, more than 8 remaining tokens (no latency bound)", TURN, ref_turn, True, 0)]
+if MODEL == "inkling":
+    cases = [("miss, saves state", BASE, ref_base, False, 0), ("exact hit", BASE, ref_base, True, 200),
+             ("prefix hit, 4 remaining tokens, saves the longer prefix", LONGER, ref_long, True, 200),
+             ("exact hit on the longer prefix", LONGER, ref_long, True, 200),
+             ("cache no longer a prefix, miss", TURN, ref_turn, False, 0)]
 for name, prompt, ref, want_hit, bound in cases:
     out, first, hit = run(prompt, True)
     good = out == ref and (hit > 0) == want_hit and (bound == 0 or first <= bound)
