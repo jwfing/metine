@@ -109,7 +109,7 @@
 - 对照分三层：
   1. 专家反量化：用 transformers 的 `Inkling2LoopDequantizeExperts`（需 PyTorch，单个专家几 MB）与 m5e 的 NVFP4 / MXFP8 解码逐元素比较。
   2. 层级：用 transformers 的层类，每次只载一层权重（约 2 GB），逐层喂同一隐状态，与 m5e CPU 参考逐层比较。
-  3. 端到端：m5e 跑同一份 GGUF（IQ4_NL）与 llama.cpp 比 logits 与贪心 256 token（T5.6）；原生 NVFP4 路径与 GGUF 路径比 top-1 一致率。
+  3. 端到端：m5e 跑同一份 GGUF（IQ4_NL）与 llama.cpp 比 logits 与贪心 256 token（T5.5）；原生 NVFP4 路径与 GGUF 路径比 top-1 一致率。
 
 ## 专家解码（T5.2）
 
@@ -150,3 +150,11 @@
 - 循环机制：灯塔与冰箱两个提示在提示末，48 次层访问（含第 2、3 遍带消息的层）与 llama.cpp 相差均 ≤ 5.1e-4，说明前段、三遍核心、消息 mix 与门、后段与输出 mix 的实现一致。上海提示在提示末就有跳变：前段与第 1 遍 ≤ 2.4e-4，第 2 遍增至 2.4e-3，第一次超过容差在执行顺序第 35 次访问（第 3 遍层 11），第 3 遍最大 2.5e-2；这次跳变未单独核对路由分数。
 - 分叉：灯塔提示在第 117 个生成 token 处分叉，此处 llama.cpp 前两名 logit 差 0.023（“ like” 26.069、“ with” 26.046），m5e 为 “ with” 26.049、“ like” 26.034。在该上下文（147 token）逐层比较，误差在第 3 遍层 10（槽 40，执行顺序第 34 次访问）从约 5e-4 跳到 1.5e-2；m5e 在该访问上第 8、9 名专家的路由分数差只有 0.0012（槽 43 为 8e-5），上游 5e-4 量级的差异足以改变选中的专家。两种实现（llama.cpp Metal 量化矩阵乘与 m5e CPU fp32 逐行反量化）的数值差异经路由近似并列放大，贪心输出在约 100 个 token 后分叉。
 - 结论：与 llama.cpp 的贪心一致只到 93–116 个 token，未达到 256。
+
+## GGUF 路径（T5.6）
+
+`InklingRef` 直接读 `ggml-org/Inkling-2-Mini-GGUF` 的 IQ4_NL 文件（专家 IQ4_NL / Q8_0，稠密矩阵 Q8_0，归一化与卷积 F32），配置取自 GGUF 元数据（含滑动窗口模式与循环参数的核对），分词器与对话模板用原生目录的 `tokenizer.json` 与 T5.3 的渲染。
+
+- 反量化：`tests/check_dequant.py` 对该文件的 F32、IQ4_NL、Q8_0 张量逐元素与 gguf-py 一致（T1.2）。
+- 端到端：T5.5 在该文件上与 llama.cpp 对照（层访问 ≤ 5.1e-4，贪心 93–116/256）。
+- 与原生权重：`tests/check_inkling_formats.py 64`：冰箱提示，GGUF 贪心生成 64 个 token，再在这条序列上分别用 GGUF 与原生（NVFP4/MXFP8）权重逐位置取 top-1，一致 61/64；`argmax` 模式的 GGUF 结果与自由贪心序列逐个相同。两份权重量化方式不同（IQ4_NL 由原生权重再量化），通过线取 80%（未见资料给出标准，本项目自定）。

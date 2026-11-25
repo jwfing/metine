@@ -34,7 +34,19 @@ int main(int argc, char **argv) {
         if (fclose(out) != 0) M5E_FAIL("inkling_dump: write failed");
         return 0;
     }
-    if ((argc != 5 && argc != 6) || strcmp(argv[1], "run") != 0) M5E_FAIL("usage: inkling_dump run <model> <logits_out> <n_gen> [visits_out] | layer <model> <in> <out>");
+    if (argc == 3 && strcmp(argv[1], "argmax") == 0) {
+        InklingRef m(argv[2]);
+        int32_t t;
+        int n = 0;
+        while (std::cin >> t && ++n) {
+            std::vector<float> l = m.forward(t);
+            printf("%d\n", (int)(std::max_element(l.begin(), l.end()) - l.begin()));
+            fflush(stdout);
+        }
+        if (n == 0) M5E_FAIL("inkling_dump: empty input");
+        return 0;
+    }
+    if ((argc != 5 && argc != 6) || strcmp(argv[1], "run") != 0) M5E_FAIL("usage: inkling_dump run <model> <logits_out> <n_gen> [visits_out] | layer <model> <in> <out> | argmax <model>");
     InklingRef m(argv[2]);
     std::vector<int32_t> prompt;
     int32_t id;
