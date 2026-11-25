@@ -210,6 +210,8 @@ InklingGpu::InklingGpu(const std::string &dir, uint32_t max_ctx_)
     offs = gpu.alloc_buffer((c.experts + 1) * 4);
     list = gpu.alloc_buffer(TM * c.top_k * 4);
     pact = gpu.alloc_buffer(TM * c.top_k * c.ffn * 4);
+    pxg = gpu.alloc_buffer((TM * c.top_k + 64) * H * 2);
+    pag = gpu.alloc_buffer((TM * c.top_k + 64) * c.ffn * 2);
     ppart = gpu.alloc_buffer(TM * c.top_k * H * 4);
     py = gpu.alloc_buffer(TM * H * 4);
     pnorm = gpu.alloc_buffer(TM * 3 * H * 4);
@@ -575,13 +577,21 @@ void InklingGpu::encode_visit_b(int li, int vi, int msg_layer, uint32_t T) {
     gpu.barrier();
     const uint64_t f13 = L.mx ? gpu.addr(*L.s13) : gpu.addr(*L.f13), f2 = L.mx ? gpu.addr(*L.s2) : gpu.addr(*L.f2);
     MoeParams gp{(uint32_t)c.ffn, H, (uint32_t)c.top_k, 2 * (uint32_t)c.ffn, c.gate_softcap, c.up_softcap, L.mx, 0, 0};
-    const bool gemv = T <= kInkGemv;
-    if (gemv) gpu.dispatch("moe_gate_up_g", (c.ffn + 3) / 4, c.experts, 64, {gpu.addr(*L.w13), gpu.addr(*L.s13), f13, offs.addr, list.addr, pxn.addr, pact.addr}, &gp, sizeof(gp));
-    else gpu.dispatch("moe_gate_up_mm", 2 * c.ffn / 64, c.experts, 128, {gpu.addr(*L.w13), gpu.addr(*L.s13), f13, offs.addr, list.addr, pxn.addr, pact.addr}, &gp, sizeof(gp));
-    gpu.barrier();
     MoeParams dp{H, (uint32_t)c.ffn, (uint32_t)c.top_k, H, c.gate_softcap, c.up_softcap, L.mx, 0, 0};
-    if (gemv) gpu.dispatch("moe_down_g", (H + 7) / 8, c.experts, 64, {gpu.addr(*L.w2), gpu.addr(*L.s2), f2, offs.addr, list.addr, pact.addr, ppart.addr}, &dp, sizeof(dp));
-    else gpu.dispatch("moe_down_mm", H / 64, c.experts, 128, {gpu.addr(*L.w2), gpu.addr(*L.s2), f2, offs.addr, list.addr, pact.addr, ppart.addr}, &dp, sizeof(dp));
+    if (T <= kInkGemv) {
+        gpu.dispatch("moe_gate_up_g", (c.ffn + 3) / 4, c.experts, 64, {gpu.addr(*L.w13), gpu.addr(*L.s13), f13, offs.addr, list.addr, pxn.addr, pact.addr}, &gp,
+                     sizeof(gp));
+        gpu.barrier();
+        gpu.dispatch("moe_down_g", (H + 7) / 8, c.experts, 64, {gpu.addr(*L.w2), gpu.addr(*L.s2), f2, offs.addr, list.addr, pact.addr, ppart.addr}, &dp, sizeof(dp));
+    } else {
+        const uint32_t gh[3] = {T * (uint32_t)c.top_k, H, (uint32_t)c.top_k};
+        gpu.dispatch("moe_gather_half", (H / 4 + 63) / 64, T * c.top_k, 64, {pxn.addr, list.addr, pxg.addr}, gh, sizeof(gh));
+        gpu.barrier();
+        gpu.dispatch("moe_gate_up_mm", 2 * c.ffn / 64, c.experts, 128, {gpu.addr(*L.w13), gpu.addr(*L.s13), f13, offs.addr, list.addr, pxg.addr, pag.addr}, &gp,
+                     sizeof(gp));
+        gpu.barrier();
+        gpu.dispatch("moe_down_mm", H / 64, c.experts, 128, {gpu.addr(*L.w2), gpu.addr(*L.s2), f2, offs.addr, list.addr, pag.addr, ppart.addr}, &dp, sizeof(dp));
+    }
     gpu.barrier();
     ResParams fr{H, T, 1, (uint32_t)c.top_k, KC, 0, post_scale, feats && T <= kSpecMax};
     gpu.dispatch("ink_res_seq", (H + 255) / 256, 1, 256, {ppart.addr, pwts.addr, gpu.addr(*L.ffn_conv), V.hist[3].addr, h_rows, h_rows, V.hlog[3].addr}, &fr, sizeof(fr));

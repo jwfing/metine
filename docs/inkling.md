@@ -352,6 +352,33 @@ T6.6 的专家与稠密内核是 SIMD 点积，受算力限制。续做两处，
 
 DSpark 最长草稿 7 个，验证块最长 8 个 token（pp8 111.7 tok/s，约 71.6 ms）；按每个 token 约 20 ms 的解码，这时平均接受长度要超过约 3.6 才快于逐 token 解码。
 
+## 预填充：专家改用 matmul2d（与 oMLX 对比后）
+
+起因：bench/omlx.md 中 oMLX 的预填充约 1050 tok/s，m5e 约 310。按内核类别去掉调度（临时副本，只看计时）测 pp2048（基线 299 tok/s，约 6.85 s）：专家约 4.0 s，混合、消息门与归一约 0.93 s，稠密投影约 0.92 s，注意力约 0.67 s，`ink_res_seq` 约 0.21 s，路由与分组约 0.1 s。
+
+改动：块长 > 48 时专家走 `matmul2d`（M5 神经加速器），激活为 fp16。
+- `moe_gather_half`：按 `moe_group` 的专家顺序把 token 输入整理成连续的 half 行（`pxg`），每个专家的行连续。
+- `moe_gate_up_mm` / `moe_down_mm`（模板 `moe_mm`）：每个线程组算一个专家的 64 行权重 × 64 个 token；K 每步 64，权重用 `block_vals` 解码成 half 放进线程组内存，左操作数直接从设备内存的整理行读，`matmul2d` 乘加累积到 float。gate_up 的输出按整理顺序写成 half（`pag`），down 直接读，结果按（token，槽位）写回 `ppart`。
+- NVFP4 的值（e2m1 × E4M3 尺度）在 fp16 里精确；每个专家的全局因子最后再乘。
+
+实验过程（`inkling_moe_test`，只计专家内核，10 次平均，ms/层）：
+
+| 内核 | 512 个 token | 2048 个 token |
+|---|---|---|
+| 原 simdgroup fp32（64 行 × 32 个 token） | 21.07 | 64.24 |
+| matmul2d，输入搬进线程组内存（最好的块：64 × 64，8 个 SIMD 组） | 11.39 | 35.62 |
+| matmul2d，输入预先整理、直接读设备内存（64 × 64，采用） | 9.83 | 28.08 |
+| 同上，128 个 token × 32 行 | 14.24 | 34.94 |
+
+输入搬进线程组内存时，按去掉各部分的计时估算，2048 个 token 每层约 13 ms 在输入搬运、约 12 ms 在权重解码、约 13 ms 在矩阵乘与其余；预先整理去掉了输入搬运。采用的版本 2048 个 token 时约 9.3 TFLOPS（原 simdgroup 版约 4.1）。
+
+正确性：
+- `inkling_moe_test`：512 与 2048 个 token 的 matmul2d 专家每层抽查 8 个 token，全部对照 `InklingRef::moe`，最大相对误差约 5e-4（fp16 激活，门槛 2e-3）；GEMV 路径仍 ≤ 1e-6（门槛 1e-4）。
+- `inkling_gpu_test`：`--prefill` 8/8；`--prefill-vs-step` N = 64、130、300、600、1300 下一个 token 都相同，logits 差 0.04–0.44，与改前同一量级；256 个位置 280/282，0 个参考差 ≥ 0.1 的分歧。
+- `check_prompt_cache.py inkling` 五种情形输出一致；`check_dspark.py 128 2` 四个提示一致。
+
+实测（`m5e bench -p N -n 2`）：pp512 320 → 488、pp2048 299 → 443、pp4096 288 → 419 tok/s；解码不变（tg128 50.8）。
+
 ## 推测解码（T6.7）
 
 DSpark 草稿模型的结构（`config.json` 的 `mtp_config`，DSPARK Q8_0 GGUF 的元数据，llama.cpp `src/models/dflash.cpp` 与 `src/models/dspark.cpp`）：
