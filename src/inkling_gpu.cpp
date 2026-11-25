@@ -93,7 +93,7 @@ InklingGpu::InklingGpu(const std::string &dir, uint32_t max_ctx_)
         M5E_FAIL("inkling gpu: %s is not an inkling m5w directory (run m5e convert)", dir.c_str());
     if (c.head_dim != (int)kHead || c.heads != 3 * c.kv_heads || c.d_rel > 32 || c.experts > 256 || c.top_k > 32 || c.hidden % 256 ||
         c.ffn % 32 || c.gate_rank % 32 || 3 * c.hidden > 4 * 1728 || c.heads * (int)kHead > 4 * 1728 || c.layers % c.block || c.layers / c.block > 4 || c.loop_start % c.block ||
-        c.loop_end - c.loop_start != 2 * c.block || max_ctx == 0)
+        c.loop_end - c.loop_start != 2 * c.block || c.conv < 2 || c.conv > 9 || max_ctx == 0)
         M5E_FAIL("inkling gpu: unsupported dimensions or loop structure");
     std::unordered_map<std::string, const Tensor *> by;
     for (const Tensor &t : wf.tensors) by[t.name] = &t;
@@ -471,7 +471,7 @@ void InklingGpu::encode_chunk(uint32_t T) {
     for (int li = c.loop_start; li < c.loop_end; li++) encode_visit_b(li, li, -1, T);
     for (int p = 1; p < c.passes; p++) {
         MixParams mp{H, 2, 4, core, (uint32_t)TM, {(uint32_t)(c.loop_start / c.block + 1), kSlotH}};
-        gpu.dispatch("ink_mix", 4, T * core, 1024, {pslots.addr, msgq.addr, pmsgs.addr}, &mp, sizeof(mp));
+        gpu.dispatch("ink_mix", 4, T * core, 256, {pslots.addr, msgq.addr, pmsgs.addr}, &mp, sizeof(mp));
         gpu.barrier();
         gpu.dispatch("ink_copy", (n4 + 255) / 256, 1, 256, {pre_rows, h_rows}, &n4, 4);
         gpu.barrier();
@@ -499,7 +499,7 @@ void InklingGpu::encode_visit_b(int li, int vi, int msg_layer, uint32_t T) {
         MixParams mp{H, nb_attn + 1, nq, 1, TM, {}};
         for (uint32_t b = 0; b < nb_attn; b++) mp.idx[b] = b;
         mp.idx[nb_attn] = kSlotH;
-        gpu.dispatch("ink_mix", nq, T, 1024, {pslots.addr, gpu.addr(*L.attn_query), pmixed.addr}, &mp, sizeof(mp));
+        gpu.dispatch("ink_mix", nq, T, 256, {pslots.addr, gpu.addr(*L.attn_query), pmixed.addr}, &mp, sizeof(mp));
         gpu.barrier();
         in = pmixed.addr, in_tok = nq * H;
     }
@@ -585,6 +585,7 @@ void InklingGpu::encode_visit_b(int li, int vi, int msg_layer, uint32_t T) {
                   pr.addr, V.kc.addr, V.vc.addr, V.hlog[0].addr, V.hlog[1].addr},
                  &ap, sizeof(ap));
     gpu.barrier();
+    gpu.dispatch("ink_attn_hist_b", (KV + 255) / 256, 1, 256, {pproj.addr, V.hist[0].addr, V.hist[1].addr, V.hlog[0].addr, V.hlog[1].addr}, &ap, sizeof(ap));
     gpu.dispatch("ink_attn_b", c.kv_heads, T, 128, {pq.addr, pr.addr, gpu.addr(*L.rel_proj), V.kc.addr, V.vc.addr, pproj.addr, patt.addr}, &ap, sizeof(ap));
     gpu.barrier();
     const float post_scale = 1.0f / std::sqrt((float)(KC + 1));
@@ -595,12 +596,13 @@ void InklingGpu::encode_visit_b(int li, int vi, int msg_layer, uint32_t T) {
     gpu.barrier();
     ResParams rp{H, T, 0, (uint32_t)c.top_k, KC, li % c.block == 0, post_scale, feats && T <= kSpecMax};
     const uint64_t blk = pslots.addr + (uint64_t)(li / c.block) * TM * H * 4;
-    gpu.dispatch("ink_res_seq", (H + 255) / 256, 1, 256, {py.addr, pwts.addr, gpu.addr(*L.attn_conv), V.hist[2].addr, h_rows, blk, V.hlog[2].addr}, &rp, sizeof(rp));
+    gpu.dispatch("ink_res_par", (H + 255) / 256, T, 256, {py.addr, pwts.addr, gpu.addr(*L.attn_conv), V.hist[2].addr, h_rows, blk, V.hlog[2].addr}, &rp, sizeof(rp));
     gpu.barrier();
+    gpu.dispatch("ink_res_hist", (H + 255) / 256, 1, 256, {py.addr, pwts.addr, V.hist[2].addr, V.hlog[2].addr}, &rp, sizeof(rp));
     MixParams mp{H, nb_ffn + 1, 1, 1, TM, {}};
     for (uint32_t b = 0; b < nb_ffn; b++) mp.idx[b] = b;
     mp.idx[nb_ffn] = kSlotH;
-    gpu.dispatch("ink_mix", 1, T, 1024, {pslots.addr, gpu.addr(*L.ffn_query), pmixed.addr}, &mp, sizeof(mp));
+    gpu.dispatch("ink_mix", 1, T, 256, {pslots.addr, gpu.addr(*L.ffn_query), pmixed.addr}, &mp, sizeof(mp));
     gpu.barrier();
     uint64_t fin = pmixed.addr;
     if (ctrl) {
@@ -634,8 +636,10 @@ void InklingGpu::encode_visit_b(int li, int vi, int msg_layer, uint32_t T) {
     }
     gpu.barrier();
     ResParams fr{H, T, 1, (uint32_t)c.top_k, KC, 0, post_scale, feats && T <= kSpecMax};
-    gpu.dispatch("ink_res_seq", (H + 255) / 256, 1, 256, {ppart.addr, pwts.addr, gpu.addr(*L.ffn_conv), V.hist[3].addr, h_rows, h_rows, V.hlog[3].addr}, &fr, sizeof(fr));
+    gpu.dispatch("ink_res_par", (H + 255) / 256, T, 256, {ppart.addr, pwts.addr, gpu.addr(*L.ffn_conv), V.hist[3].addr, h_rows, h_rows, V.hlog[3].addr}, &fr,
+                 sizeof(fr));
     gpu.barrier();
+    gpu.dispatch("ink_res_hist", (H + 255) / 256, 1, 256, {ppart.addr, pwts.addr, V.hist[3].addr, V.hlog[3].addr}, &fr, sizeof(fr));
 }
 
 void InklingGpu::encode_rows_out(uint32_t T) {
@@ -644,7 +648,7 @@ void InklingGpu::encode_rows_out(uint32_t T) {
     MixParams mp{H, nb + 1, 1, 1, kInkPrefill, {}};
     for (uint32_t b = 0; b < nb; b++) mp.idx[b] = b;
     mp.idx[nb] = kSlotH;
-    gpu.dispatch("ink_mix", 1, T, 1024, {pslots.addr, gpu.addr(*out_query), pmixed.addr}, &mp, sizeof(mp));
+    gpu.dispatch("ink_mix", 1, T, 256, {pslots.addr, gpu.addr(*out_query), pmixed.addr}, &mp, sizeof(mp));
     gpu.barrier();
     const NormBParams np{H, 1, H, c.eps};
     const uint64_t fn = gpu.addr(*final_norm), f3 = pfeat.addr + 3ull * kInkPrefill * H * 4;

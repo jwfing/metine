@@ -125,6 +125,7 @@ int main(int argc, char **argv) {
                                                             hkb.addr, hvb.addr},
                          &bp, sizeof(bp));
             gpu.barrier();
+            gpu.dispatch("ink_attn_hist_b", (Hkv * D + 255) / 256, 1, 256, {pb.addr, hkb.addr, hvb.addr, hkb.addr, hvb.addr}, &bp, sizeof(bp));
             gpu.dispatch("ink_attn_b", Hkv, bp.T, 128, {qb.addr, rb.addr, rel.addr, kcb.addr, vcb.addr, pb.addr, ob.addr}, &bp, sizeof(bp));
             gpu.end_and_wait();
             for (uint32_t t = 0; t < bp.T; t++) {

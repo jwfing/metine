@@ -226,9 +226,25 @@ inline float tg_sum4(float v, threadgroup float *red, uint sg, uint lane) {
     return s;
 }
 
+inline float conv_in(device const float *proj, device const float *hist, constant InkAttnBParams &p, uint off, int j, uint ch, uint n) {
+    return j < 0 ? hist[(p.conv - 1 + j) * n + ch] : proj[(ulong)j * p.in_tok + off + ch];
+}
+
+inline float conv_tok(device const float *proj, device const float *hist, device const float *w, constant InkAttnBParams &p, uint off, int tok, uint ch, uint n,
+                      device const float *dyn) {
+    const float x = conv_in(proj, hist, p, off, tok, ch, n);
+    float y = w[ch * p.conv + p.conv - 1] * x;
+    for (uint k = 0; k + 1 < p.conv; k++) y += w[ch * p.conv + k] * conv_in(proj, hist, p, off, tok - int(p.conv - 1) + int(k), ch, n);
+    if (dyn) {
+        y += dyn[0] * x;
+        for (uint lag = 1; lag < p.conv; lag++) y += dyn[lag] * conv_in(proj, hist, p, off, tok - int(lag), ch, n);
+    }
+    return (y + x) * p.conv_scale;
+}
+
 kernel void ink_attn_prep_b(device const float *proj [[buffer(0)]], device const float *q_scale [[buffer(1)]], device const float *rel_scale [[buffer(2)]],
-                            device const float *k_conv [[buffer(3)]], device const float *v_conv [[buffer(4)]], device float *hist_k [[buffer(5)]],
-                            device float *hist_v [[buffer(6)]], device float *q [[buffer(7)]], device float *r [[buffer(8)]], device half *kcache [[buffer(9)]],
+                            device const float *k_conv [[buffer(3)]], device const float *v_conv [[buffer(4)]], device const float *hist_k [[buffer(5)]],
+                            device const float *hist_v [[buffer(6)]], device float *q [[buffer(7)]], device float *r [[buffer(8)]], device half *kcache [[buffer(9)]],
                             device half *vcache [[buffer(10)]], device float *log_k [[buffer(11)]], device float *log_v [[buffer(12)]],
                             constant InkAttnBParams &p [[buffer(13)]], uint2 g2 [[threadgroup_position_in_grid]],
                             uint t [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
@@ -247,19 +263,31 @@ kernel void ink_attn_prep_b(device const float *proj [[buffer(0)]], device const
         }
         return;
     }
-    if (tok != 0) return;
     const uint h = g - p.hq, ch = h * 128 + t, n = p.hkv * 128;
-    if (p.log)
-        for (uint k = 0; k + 1 < p.conv; k++) log_k[k * n + ch] = hist_k[k * n + ch], log_v[k * n + ch] = hist_v[k * n + ch];
-    for (uint s = 0; s < p.T; s++) {
-        device const float *pj = proj + (ulong)s * p.in_tok;
-        if (p.log) log_k[(p.conv - 1 + s) * n + ch] = pj[p.off_k + ch], log_v[(p.conv - 1 + s) * n + ch] = pj[p.off_v + ch];
-        const float k = conv_apply(pj[p.off_k + ch], k_conv, hist_k, ch, n, p.conv, p.full ? pj + p.off_kd + h * p.conv : nullptr, p.conv_scale);
-        const float v = conv_apply(pj[p.off_v + ch], v_conv, hist_v, ch, n, p.conv, p.full ? pj + p.off_vd + h * p.conv : nullptr, p.conv_scale);
-        const float kn = sqrt(tg_sum4(k * k, red, sg, lane)), vs = tg_sum4(v * v, red, sg, lane);
-        const ulong dst = ((ulong)h * p.cap + (p.pos0 + s) % p.cap) * 128 + t;
-        kcache[dst] = half(k * min(1.0f, p.qk_clip / (kn + 1e-6f)));
-        vcache[dst] = half(v * rsqrt(vs / 128 + p.eps));
+    device const float *pj = proj + (ulong)tok * p.in_tok;
+    if (p.log) log_k[(p.conv - 1 + tok) * n + ch] = pj[p.off_k + ch], log_v[(p.conv - 1 + tok) * n + ch] = pj[p.off_v + ch];
+    const float k = conv_tok(proj, hist_k, k_conv, p, p.off_k, int(tok), ch, n, p.full ? pj + p.off_kd + h * p.conv : nullptr);
+    const float v = conv_tok(proj, hist_v, v_conv, p, p.off_v, int(tok), ch, n, p.full ? pj + p.off_vd + h * p.conv : nullptr);
+    const float kn = sqrt(tg_sum4(k * k, red, sg, lane)), vs = tg_sum4(v * v, red, sg, lane);
+    const ulong dst = ((ulong)h * p.cap + (p.pos0 + tok) % p.cap) * 128 + t;
+    kcache[dst] = half(k * min(1.0f, p.qk_clip / (kn + 1e-6f)));
+    vcache[dst] = half(v * rsqrt(vs / 128 + p.eps));
+}
+
+kernel void ink_attn_hist_b(device const float *proj [[buffer(0)]], device float *hist_k [[buffer(1)]], device float *hist_v [[buffer(2)]],
+                            device float *log_k [[buffer(3)]], device float *log_v [[buffer(4)]], constant InkAttnBParams &p [[buffer(5)]],
+                            uint ch [[thread_position_in_grid]]) {
+    const uint n = p.hkv * 128;
+    if (ch >= n) return;
+    float nk[8], nv[8];
+    for (uint k = 0; k + 1 < p.conv; k++) {
+        const int j = int(p.T) - int(p.conv - 1) + int(k);
+        nk[k] = conv_in(proj, hist_k, p, p.off_k, j, ch, n);
+        nv[k] = conv_in(proj, hist_v, p, p.off_v, j, ch, n);
+    }
+    for (uint k = 0; k + 1 < p.conv; k++) {
+        if (p.log) log_k[k * n + ch] = hist_k[k * n + ch], log_v[k * n + ch] = hist_v[k * n + ch];
+        hist_k[k * n + ch] = nk[k], hist_v[k * n + ch] = nv[k];
     }
 }
 
@@ -341,23 +369,38 @@ struct ResParams {
     uint log;
 };
 
-kernel void ink_res_seq(device const float *y [[buffer(0)]], device const float *wts [[buffer(1)]], device const float *cw [[buffer(2)]],
-                        device float *hist [[buffer(3)]], device float *hbuf [[buffer(4)]], device float *blk [[buffer(5)]], device float *log [[buffer(6)]],
-                        constant ResParams &p [[buffer(7)]], uint ch [[thread_position_in_grid]]) {
+inline float res_in(device const float *y, device const float *wts, constant ResParams &p, int t, uint ch, device const float *hist) {
+    if (t < 0) return hist[(p.conv - 1 + t) * p.h + ch];
+    if (p.mode == 0) return y[(ulong)t * p.h + ch];
+    float v = 0;
+    for (uint s = 0; s < p.top_k; s++) v += wts[t * p.top_k + s] * y[((ulong)t * p.top_k + s) * p.h + ch];
+    return v;
+}
+
+kernel void ink_res_par(device const float *y [[buffer(0)]], device const float *wts [[buffer(1)]], device const float *cw [[buffer(2)]],
+                        device const float *hist [[buffer(3)]], device float *hbuf [[buffer(4)]], device float *blk [[buffer(5)]], device float *log [[buffer(6)]],
+                        constant ResParams &p [[buffer(7)]], uint2 gid [[thread_position_in_grid]]) {
+    const uint ch = gid.x, t = gid.y;
+    if (ch >= p.h || t >= p.T) return;
+    const float x = res_in(y, wts, p, t, ch, hist);
+    float c = cw[ch * p.conv + p.conv - 1] * x;
+    for (uint k = 0; k + 1 < p.conv; k++) c += cw[ch * p.conv + k] * res_in(y, wts, p, int(t) - int(p.conv - 1) + int(k), ch, hist);
+    c = (c + x) * p.conv_scale;
+    if (p.log) log[(p.conv - 1 + t) * p.h + ch] = x;
+    const ulong i = (ulong)t * p.h + ch;
+    const float hv = hbuf[i];
+    if (p.block_start) blk[i] = hv;
+    hbuf[i] = p.block_start ? c : hv + c;
+}
+
+kernel void ink_res_hist(device const float *y [[buffer(0)]], device const float *wts [[buffer(1)]], device float *hist [[buffer(2)]],
+                         device float *log [[buffer(3)]], constant ResParams &p [[buffer(4)]], uint ch [[thread_position_in_grid]]) {
     if (ch >= p.h) return;
-    if (p.log)
-        for (uint k = 0; k + 1 < p.conv; k++) log[k * p.h + ch] = hist[k * p.h + ch];
-    for (uint t = 0; t < p.T; t++) {
-        float v = 0;
-        if (p.mode == 0) v = y[(ulong)t * p.h + ch];
-        else
-            for (uint s = 0; s < p.top_k; s++) v += wts[t * p.top_k + s] * y[((ulong)t * p.top_k + s) * p.h + ch];
-        if (p.log) log[(p.conv - 1 + t) * p.h + ch] = v;
-        const float c = conv_apply(v, cw, hist, ch, p.h, p.conv, nullptr, p.conv_scale);
-        const ulong i = (ulong)t * p.h + ch;
-        const float hv = hbuf[i];
-        if (p.block_start) blk[i] = hv;
-        hbuf[i] = p.block_start ? c : hv + c;
+    float nh[8];
+    for (uint k = 0; k + 1 < p.conv; k++) nh[k] = res_in(y, wts, p, int(p.T) - int(p.conv - 1) + int(k), ch, hist);
+    for (uint k = 0; k + 1 < p.conv; k++) {
+        if (p.log) log[k * p.h + ch] = hist[k * p.h + ch];
+        hist[k * p.h + ch] = nh[k];
     }
 }
 

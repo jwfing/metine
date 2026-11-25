@@ -403,6 +403,16 @@ DSpark 最长草稿 7 个，验证块最长 8 个 token（pp8 111.7 tok/s，约 
 
 实测：pp512 616、pp2048 588、pp4096 545 tok/s（本节开头为 320 / 299 / 288）；tg128 50.6。
 
+按内核计时（2048 个 token，每次调度后等 GPU 完成，临时代码不进仓库）后，改了三处逐 token 串行或线程组过大的内核：
+
+- 残差卷积：`ink_res_seq` 每个通道一个线程，顺序走完整块的 T 个 token。改为 `ink_res_par`（每个 token × 通道一个线程，前 KC − 1 个 token 读历史）加 `ink_res_hist`（屏障后更新历史与日志）。2048 个 token 335 → 约 68 ms。
+- 注意力预处理：`ink_attn_prep_b` 的 k / v 卷积原来在 token 0 的线程组里顺序走全部 token。现在每个 token 各算自己的卷积，历史由 `ink_attn_hist_b` 在屏障后更新，与 `ink_attn_b` 同一阶段。137 → 约 20 ms。
+- `ink_mix` 预填充线程组 1024 → 256：266 → 约 103 ms。
+
+卷积数学不变，只改执行顺序。实测 pp512 740、pp2048 701、pp4096 648 tok/s；tg128 49.9。
+
+正确性：`inkling_attn_test 1300`（`inkling_attn_test` 加了 `ink_attn_hist_b` 调度）最大相对误差 9.9e-4；`inkling_moe_test` OK；`--prefill` 8/8；`--prefill-vs-step` 在 N = 3、17、33、130、600、1024、1025、1026、1028、1029、1030、1100、2049、2051、2100、3075 时下一个 token 相同。N = 1027 时不同（200008 对 200004，块长 1024 时这一项原来相同）。logits 差 0.196，改前是 0.219，同一量级；跨块边界的相邻长度都相同。所以按 N = 200 的先例判为路由近似并列。256 个位置 280/282；`check_prompt_cache.py inkling` 与 `check_dspark.py 128 2` 通过（61.6 / 43.3 / 56.1 / 63.3 tok/s）。
+
 ## 推测解码（T6.7）
 
 DSpark 草稿模型的结构（`config.json` 的 `mtp_config`，DSPARK Q8_0 GGUF 的元数据，llama.cpp `src/models/dflash.cpp` 与 `src/models/dspark.cpp`）：

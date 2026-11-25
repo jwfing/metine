@@ -58,7 +58,7 @@ m5e info <gguf | safetensors | 目录>
 | Qwen IQ3_S 解码 tg128 | 15.7 tok/s | 18.2 | | 0.87 |
 | Inkling 解码 tg128 | 49.0 tok/s（提交开销 1.6%） | 35.3（IQ4_NL） | 不支持 | 1.39 |
 | Inkling DSpark 推测解码，代码提示（草稿长度 2） | 55.4 tok/s | | 不支持 | 1.57 |
-| Inkling 预填充 pp512 / pp2048 | 616 / 588 tok/s | 435 / 373 | 不支持 | 1.42 / 1.58 |
+| Inkling 预填充 pp512 / pp2048 | 740 / 701 tok/s | 435 / 373 | 不支持 | 1.70 / 1.88 |
 
 `python bench/regression.py [--llama]` 重跑 m5e 的全部基准（llama.cpp 只在加 `--llama` 时重跑，否则取 T0.9 的数；MLX 不重跑），写入 `bench/regression.md` 与 `.json`，与上次结果比较：吞吐下降超过 5% 或提交开销升高超过 1 个百分点时退出码为 1。
 
