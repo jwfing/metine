@@ -53,13 +53,14 @@ double test_rms_norm(Gpu &gpu, int rows, int n) {
     return max_rel_err((const float *)y.cpu, ref);
 }
 
-double test_gemv_q4(Gpu &gpu, uint32_t rows, uint32_t k) {
+double test_gemv_q4(Gpu &gpu, uint32_t rows, uint32_t k, bool swiglu) {
     std::mt19937 rng(7);
     std::normal_distribution<float> nd(0.f, 1.f);
     std::uniform_int_distribution<uint32_t> u32;
+    uint32_t out_rows = swiglu ? rows / 2 : rows;
     struct {
         uint32_t rows, k;
-    } p{rows, k};
+    } p{out_rows, k};
     uint32_t groups = k / 64;
     GpuBuf w = gpu.alloc_buffer((uint64_t)rows * k / 2), sb = gpu.alloc_buffer((uint64_t)rows * groups * 4),
            x = gpu.alloc_buffer((uint64_t)k * 4), y = gpu.alloc_buffer((uint64_t)rows * 4);
@@ -72,7 +73,7 @@ double test_gemv_q4(Gpu &gpu, uint32_t rows, uint32_t k) {
         s[2 * i + 1] = to_bf16(0.1f * nd(rng));
     }
     for (uint32_t i = 0; i < k; i++) xf[i] = nd(rng);
-    std::vector<float> ref(rows);
+    std::vector<float> dots(rows), ref(out_rows);
     for (uint32_t r = 0; r < rows; r++) {
         double acc = 0;
         for (uint32_t i = 0; i < k; i++) {
@@ -80,10 +81,15 @@ double test_gemv_q4(Gpu &gpu, uint32_t rows, uint32_t k) {
             uint32_t q = (wq[((uint64_t)r * k + i) / 8] >> (4 * (i % 8))) & 15;
             acc += ((double)from_bf16(s[2 * g]) * q + from_bf16(s[2 * g + 1])) * xf[i];
         }
-        ref[r] = (float)acc;
+        dots[r] = (float)acc;
+    }
+    for (uint32_t r = 0; r < out_rows; r++) {
+        double g = dots[r];
+        ref[r] = swiglu ? (float)(g / (1.0 + std::exp(-g)) * dots[r + out_rows]) : dots[r];
     }
     gpu.begin();
-    gpu.dispatch("gemv_q4", (rows + 7) / 8, 1, 64, {w.addr, sb.addr, x.addr, y.addr}, &p, sizeof(p));
+    gpu.dispatch(swiglu ? "gemv_q4_swiglu" : "gemv_q4", (out_rows + 7) / 8, 1, 64, {w.addr, sb.addr, x.addr, y.addr}, &p,
+                 sizeof(p));
     gpu.end_and_wait();
     return max_rel_err((const float *)y.cpu, ref);
 }
@@ -101,11 +107,13 @@ int main(int argc, char **argv) {
     std::vector<Case> cases = {
         {"rms_norm 7x5120", 1e-6, [](Gpu &g) { return test_rms_norm(g, 7, 5120); }},
         {"rms_norm 48x128", 1e-6, [](Gpu &g) { return test_rms_norm(g, 48, 128); }},
-        {"gemv_q4 16480x5120", 1e-5, [](Gpu &g) { return test_gemv_q4(g, 16480, 5120); }},
-        {"gemv_q4 5120x17408", 1e-5, [](Gpu &g) { return test_gemv_q4(g, 5120, 17408); }},
-        {"gemv_q4 53x6144 (partial tile)", 1e-5, [](Gpu &g) { return test_gemv_q4(g, 53, 6144); }},
-        {"gemv_q4 50x5184 (k lane tail)", 1e-5, [](Gpu &g) { return test_gemv_q4(g, 50, 5184); }},
-        {"gemv_q4 7x320 (short k)", 1e-5, [](Gpu &g) { return test_gemv_q4(g, 7, 320); }},
+        {"gemv_q4 16480x5120", 1e-5, [](Gpu &g) { return test_gemv_q4(g, 16480, 5120, false); }},
+        {"gemv_q4 5120x17408", 1e-5, [](Gpu &g) { return test_gemv_q4(g, 5120, 17408, false); }},
+        {"gemv_q4 53x6144 (partial tile)", 1e-5, [](Gpu &g) { return test_gemv_q4(g, 53, 6144, false); }},
+        {"gemv_q4 50x5184 (k lane tail)", 1e-5, [](Gpu &g) { return test_gemv_q4(g, 50, 5184, false); }},
+        {"gemv_q4 7x320 (short k)", 1e-5, [](Gpu &g) { return test_gemv_q4(g, 7, 320, false); }},
+        {"gemv_q4_swiglu 34816x5120", 1e-5, [](Gpu &g) { return test_gemv_q4(g, 34816, 5120, true); }},
+        {"gemv_q4_swiglu 106x5184 (partial tile)", 1e-5, [](Gpu &g) { return test_gemv_q4(g, 106, 5184, true); }},
     };
     int fails = 0, ran = 0;
     for (const Case &c : cases) {
