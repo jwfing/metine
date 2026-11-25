@@ -132,3 +132,55 @@ MTP 草稿取 argmax，是确定的（草稿分布为单点）。标准推测采
 |---|---|---|---|
 | 代码（ISO 8601，seed 3） | 17.63 tok/s | 30.94 tok/s | 2.73 |
 | 对话（冰箱原理，seed 5） | 17.65 tok/s | 24.86 tok/s | 2.27 |
+
+# DFlash 对比与代码类速度（T3.5）
+
+## DFlash 与 MTP：在 llama.cpp 上对比
+
+DFlash 草稿（`ggml-org/Qwen3.8-27B-GGUF` 的 `dflash-Qwen3.8-27B-Q8_0.gguf`，1.9B Q8_0，5 层块扩散，读主模型第 6/20/34/48 层隐状态，块长上限 15）是另一种架构，在 m5e 里要整套新前向。先在同一个 llama.cpp（abca692）、同一主模型（`lmstudio-community` Q4_K_M，带 MTP 层）、同一提示上对两种草稿扫描草稿长度（`--spec-draft-n-max`，默认 3），再按 m5e 的验证成本估算。
+
+`llama-cli -st -n 256 --temp 0 -ngl 99 --reasoning off -lv 5`，提示“Write a Python function that parses an ISO 8601 date string …”；“每次验证 token”取 llama.cpp 统计行的 `#mean acc len`：
+
+| 草稿 | 最多草稿数 | tok/s | 每次验证 token |
+|---|---|---|---|
+| 无 | – | 16.0 | 1 |
+| MTP | 2 | 26.8 | 2.90 |
+| MTP | 4 | 35.4 | 4.25 |
+| MTP | 6 | 42.6 | 5.67 |
+| MTP | 8 | 28.6 | 6.07 |
+| DFlash2 | 3 | 32.5 | 3.74 |
+| DFlash2 | 6 | 46.7 | 5.67 |
+| DFlash2 | 8 | 49.9 | 6.20 |
+| DFlash2 | 12 | 49.7 | 6.20 |
+| DFlash2 | 15 | 49.6 | 6.20 |
+
+llama.cpp 上最快的是 DFlash2 长块（8 个草稿，49.9 tok/s，复审重跑得 52.0），比 MTP 最好的一档（6 个，42.6）快约 1.17 倍。
+
+## 在 m5e 上保留哪个
+
+收益取决于验证 k + 1 个 token 的成本。m5e 现在的批量验证（T3.2 表）：nb = 3 为 79 ms，nb = 7 为 194 ms，nb = 8 为 236 ms（批大小上限 8）。按上表的每次验证 token 估算：
+
+| 方案 | 每步成本 | 每步 token | 估计 tok/s |
+|---|---|---|---|
+| MTP k = 2（现行） | 79 + 2 × 3.45 = 86 ms | 2.78（T3.1 代码类） | 32 |
+| MTP k = 6 | 194 + 6 × 3.45 = 215 ms | 5.67 | 26 |
+| DFlash2 7 个草稿（nb = 8） | 236 + 约 14 ms（llama.cpp 实测每次起草 13.8 ms） | 约 6.1 | 24 |
+
+在标量 fp32 批量 GEMV 下，长块验证太贵，DFlash 在 m5e 上估计比 MTP k = 2 慢，所以本条保留 MTP。DFlash 的优势要等批量验证便宜（T4.1 矩阵单元 GEMM）后才能兑现：届时复核草稿长度并重新评估 DFlash（T4.6）。
+
+## m5e 代码类文本
+
+`m5e run --no-think --temp 0 --presence 0 -n 256`（SQL 提示 154 个 token 后自然结束）：
+
+| 提示 | `--spec 0` | `--spec 2` | `--spec 3` |
+|---|---|---|---|
+| Python ISO 8601 解析 | 17.61 | 30.37 | 28.31 |
+| C++ 线程安全 LRU | 17.60 | 30.10 | 27.09 |
+| SQL 前 5 名客户 | 16.95 | 31.36 | 29.58 |
+| JavaScript debounce | 17.64 | 30.90 | 27.54 |
+
+4 个提示都高于 PRD 定义的 25.8 tok/s（T0.9 最快非推测实现 18.4 的 1.4 倍）；k = 2 最快。
+
+## 与本机最快推测解码的差距
+
+本机现有最快的推测解码是 llama.cpp + DFlash2 长块，同一 ISO 8601 提示约 50–52 tok/s；m5e 为 30.4 tok/s，约为其 0.6 倍。差距在验证成本：m5e 的批量 GEMV 用 fp32 标量乘加，nb = 2 时每多一个 token 8.8 ms，已接近标量算力上限（每 token 约 270 亿次乘加，约 8.3 ms），所以 k 只能取 2；llama.cpp 的批量矩阵乘用 simdgroup 矩阵，长块验证便宜。
