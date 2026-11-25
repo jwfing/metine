@@ -1,0 +1,41 @@
+#pragma once
+#include "weights.h"
+
+#include <cstdint>
+#include <initializer_list>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+struct GpuBuf {
+    uint64_t addr = 0;
+    uint8_t *cpu = nullptr;
+    uint64_t bytes = 0;
+};
+
+struct Gpu {
+    void *dev = nullptr, *queue = nullptr, *alloc = nullptr, *cb = nullptr, *enc = nullptr;
+    void *table = nullptr, *residency = nullptr, *event = nullptr, *lib = nullptr;
+    uint64_t event_value = 0;
+    bool residency_dirty = false;
+    std::unordered_map<std::string, void *> pipelines;
+    std::vector<void *> owned;
+    GpuBuf consts;
+    uint64_t consts_used = 0;
+    std::unordered_map<const Tensor *, uint64_t> tensor_addr;
+
+    explicit Gpu(const std::string &metallib);
+    ~Gpu();
+    Gpu(const Gpu &) = delete;
+    Gpu &operator=(const Gpu &) = delete;
+
+    GpuBuf alloc_buffer(uint64_t bytes);
+    void map_weights(const WeightFile &w, uint64_t window);
+    uint64_t addr(const Tensor &t) const;
+
+    void begin();
+    void dispatch(const std::string &kernel, uint32_t groups_x, uint32_t groups_y, uint32_t threads,
+                  std::initializer_list<uint64_t> addrs, const void *params, uint32_t params_bytes);
+    void barrier();
+    double end_and_wait();
+};
