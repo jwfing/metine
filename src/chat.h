@@ -15,3 +15,4 @@ struct ChatOptions {
 };
 
 std::string render_qwen_chat(const std::vector<ChatMessage> &messages, const ChatOptions &opt);
+std::string render_inkling_chat(const std::vector<ChatMessage> &messages, const std::string &effort);

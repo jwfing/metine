@@ -82,3 +82,33 @@ std::string render_qwen_chat(const std::vector<ChatMessage> &messages, const Cha
         out += opt.enable_thinking ? "<|im_start|>assistant\n<think>\n" : "<|im_start|>assistant\n<think>\n\n</think>\n\n";
     return out;
 }
+
+std::string render_inkling_chat(const std::vector<ChatMessage> &messages, const std::string &effort) {
+    static const std::pair<const char *, const char *> kEffort[] = {{"none", "0"},     {"minimal", "0.1"}, {"low", "0.2"}, {"medium", "0.7"},
+                                                                   {"high", "0.9"},    {"xhigh", "0.99"},  {"max", "0.99"}};
+    std::string level = effort.empty() ? "0.9" : "";
+    for (const auto &e : kEffort)
+        if (effort == e.first) level = e.second;
+    if (level.empty()) M5E_FAIL("chat: unknown reasoning effort %s (none, minimal, low, medium, high, xhigh, max)", effort.c_str());
+    const std::string effort_msg = "<|message_system|><|content_text|>Thinking effort level: " + level + "<|end_message|>";
+    std::string out;
+    bool emitted = false;
+    for (const ChatMessage &m : messages) {
+        std::string head;
+        if (m.role == "user") head = "<|message_user|>";
+        else if (m.role == "assistant") head = "<|message_model|>";
+        else if (m.role == "system") head = "<|message_system|>";
+        else if (m.role == "tool") head = "<|message_tool|>";
+        else M5E_FAIL("chat: unknown message role %s", m.role.c_str());
+        if (!emitted && m.role != "system") {
+            out += effort_msg;
+            emitted = true;
+        }
+        const bool assistant = m.role == "assistant";
+        if (assistant && !m.reasoning.empty()) out += head + "<|content_thinking|>" + m.reasoning + "<|end_message|>";
+        if (!m.content.empty() || !(assistant && !m.reasoning.empty())) out += head + "<|content_text|>" + m.content + "<|end_message|>";
+        if (assistant) out += "<|content_model_end_sampling|>";
+    }
+    if (!emitted) out += effort_msg;
+    return out;
+}

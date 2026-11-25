@@ -10,7 +10,7 @@ struct Tokenizer {
     std::unordered_map<std::string, int32_t> token_to_id;
     std::unordered_map<std::string, int32_t> merge_rank;
     std::vector<std::pair<std::string, int32_t>> added;
-    bool nfc = false;
+    bool nfc = false, ignore_merges = false;
     void *regex = nullptr;
 
     explicit Tokenizer(const std::string &tokenizer_json);

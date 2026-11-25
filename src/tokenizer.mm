@@ -109,8 +109,8 @@ Tokenizer::Tokenizer(const std::string &path) {
     regex = (__bridge_retained void *)re;
 
     const Json &model = j.at("model");
-    if (model.at("type").as_string() != "BPE" || model.at("byte_fallback").b || model.at("ignore_merges").b)
-        M5E_FAIL("tokenizer: unsupported BPE model options");
+    if (model.at("type").as_string() != "BPE" || model.at("byte_fallback").b) M5E_FAIL("tokenizer: unsupported BPE model options");
+    ignore_merges = model.at("ignore_merges").b;
     for (const auto &kv : model.at("vocab").obj) {
         int32_t id = (int32_t)kv.second.as_int();
         if (id >= (int32_t)id_to_token.size()) id_to_token.resize(id + 1);
@@ -118,7 +118,10 @@ Tokenizer::Tokenizer(const std::string &path) {
         token_to_id[kv.first] = id;
     }
     int32_t rank = 0;
-    for (const auto &m : model.at("merges").arr) merge_rank[m.as_string()] = rank++;
+    for (const auto &m : model.at("merges").arr) {
+        if (m.kind == Json::Array && m.arr.size() == 2) merge_rank[m.arr[0].as_string() + " " + m.arr[1].as_string()] = rank++;
+        else merge_rank[m.as_string()] = rank++;
+    }
     for (const auto &a : j.at("added_tokens").arr) {
         if (a.at("lstrip").b || a.at("rstrip").b || a.at("single_word").b || a.at("normalized").b)
             M5E_FAIL("tokenizer: unsupported added token flags for %s", a.at("content").as_string().c_str());
@@ -135,6 +138,13 @@ Tokenizer::Tokenizer(const std::string &path) {
 Tokenizer::~Tokenizer() { CFRelease(regex); }
 
 void Tokenizer::bpe(const std::string &word, std::vector<int32_t> &out) const {
+    if (ignore_merges) {
+        auto it = token_to_id.find(word);
+        if (it != token_to_id.end()) {
+            out.push_back(it->second);
+            return;
+        }
+    }
     std::vector<std::string> parts;
     for (size_t i = 0; i < word.size();) {
         size_t n = utf8_len((unsigned char)word[i]);

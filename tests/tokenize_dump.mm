@@ -35,11 +35,17 @@ int main() {
                 const Json *r = m.find("reasoning_content");
                 msgs.push_back({m.at("role").as_string(), m.at("content").as_string(), r ? r->as_string() : ""});
             }
-            ChatOptions opt;
-            opt.enable_thinking = c.at("enable_thinking").b;
-            opt.reasoning_effort = c.at("reasoning_effort").as_string();
-            opt.add_generation_prompt = c.at("add_generation_prompt").b;
-            text = render_qwen_chat(msgs, opt);
+            const Json *tpl = req.find("template");
+            if (tpl && tpl->as_string() == "inkling") {
+                const Json *e = c.find("reasoning_effort");
+                text = render_inkling_chat(msgs, e && e->kind == Json::String ? e->as_string() : "");
+            } else {
+                ChatOptions opt;
+                opt.enable_thinking = c.at("enable_thinking").b;
+                opt.reasoning_effort = c.at("reasoning_effort").as_string();
+                opt.add_generation_prompt = c.at("add_generation_prompt").b;
+                text = render_qwen_chat(msgs, opt);
+            }
         }
         std::vector<int32_t> ids = tok.encode(text);
         std::string o = "{\"rendered\":" + jstr(text) + ",\"ids\":[";

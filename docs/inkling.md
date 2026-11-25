@@ -116,3 +116,9 @@
 `src/dequant.cpp`：`fp8_e4m3`（E4M3FN：偏置 7，指数 0 为非规格数 m · 2⁻⁹，0x7F/0xFF 为 NaN）、E2M1 表、`dequant_expert_row(w, scale, factor, row, out)`。row 为展平后的行号（专家 × 行数 + 行）；factor 非空时按 NVFP4 解码（每专家 amax / outer_scale_denominator），为空时按 MXFP8 解码。`dequant_row` 也支持 F8_E4M3 张量。
 
 `tests/check_inkling_dequant.py`：用 transformers 的 `Inkling2LoopDequantizeExperts`（输出取 fp32）对照，层 0、19（NVFP4）与层 20、23（MXFP8）的 w13、w2，专家 0、77、127，每个专家首、中、末三行，共 72 行逐位一致。比对在交错重排之前（检查点行序：w13 偶数行 gate、奇数行 up）。
+
+## 分词器与对话模板（T5.3）
+
+- 分词器：与 Qwen 共用 `Tokenizer`（字节级 BPE）。Inkling 的 `tokenizer.json` 无归一化，预分词为 o200k 风格的正则 + ByteLevel，`merges` 以 `[a, b]` 数组存放，`ignore_merges = true`（整段预分词结果在词表里时直接取该 id，不做合并）；两点已支持。60 个特殊 token 均为 special、无 strip 标志，按最长匹配切出。
+- 对话模板：`render_inkling_chat(messages, effort)`，覆盖文本消息：每条消息 `<|message_{user,model,system,tool}|><|content_text|>…<|end_message|>`；助手消息若有思考内容先写 `<|content_thinking|>…<|end_message|>`，正文为空且有思考时不写正文段，助手消息末尾加 `<|content_model_end_sampling|>`；在第一条非 system 消息前插入 `<|message_system|><|content_text|>Thinking effort level: X<|end_message|>`（none 0、minimal 0.1、low 0.2、medium 0.7、high 0.9、xhigh/max 0.99，未指定为 0.9），全是 system 消息时放在末尾。模板没有生成提示段。工具声明与工具调用留到 T7.3。
+- `tests/check_tokenizer.py inkling`：228 段文本（含 Inkling 特殊 token、缩写，以及 2 段含 `kwargs`、`yticks`、`について` 等整词 token 的文本：关掉 ignore_merges 时这 2 段编码不同，脚本先断言这一点）编码、解码往返，14 个对话（各档思考强度、只有 system、思考无正文、空正文）渲染与 HF `apply_chat_template` 逐字一致；`tests/check_tokenizer.py`（Qwen）仍全部通过。

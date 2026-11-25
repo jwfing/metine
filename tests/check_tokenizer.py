@@ -8,7 +8,8 @@ from transformers import AutoTokenizer
 
 ROOT = Path(__file__).resolve().parent.parent
 DUMP = ROOT / "build/tokenize_dump"
-MODEL = ROOT / "models/mlx-community__Qwen3.8-27B-4bit"
+WHICH = sys.argv[1] if len(sys.argv) > 1 else "qwen"
+MODEL = ROOT / ("models/thinkingmachines__Inkling-2-Mini" if WHICH == "inkling" else "models/mlx-community__Qwen3.8-27B-4bit")
 
 
 def fuzz(rng, n):
@@ -49,6 +50,10 @@ texts = [
 ]
 texts.append((ROOT / "PRD.md").read_text())
 texts.append((MODEL / "chat_template.jinja").read_text())
+texts += ["<|message_user|><|content_text|>hi<|end_message|><|content_model_end_sampling|>", "x<|end_message|>y<|begin_of_text|>",
+          "tool_declare<|content_xml|>{\"a\":1}", "It's  DONE'S done's ABC'LL"]
+WHOLE_WORDS = ["def f(**kwargs): plt.yticks()", "kwargs Klebsiella について yticks keineswegs Gebäude szükség"]
+texts += WHOLE_WORDS
 rng = random.Random(0)
 texts += [fuzz(rng, rng.randint(1, 400)) for _ in range(200)]
 
@@ -76,22 +81,41 @@ chats = [
 ]
 for c in chats:
     c.setdefault("add_generation_prompt", True)
+if WHICH == "inkling":
+    efforts = [None, "none", "minimal", "low", "medium", "high", "xhigh", "max"]
+    chats = [{"messages": c["messages"], "reasoning_effort": efforts[i % len(efforts)]} for i, c in enumerate(chats)]
+    chats += [{"messages": [{"role": "system", "content": "only system"}], "reasoning_effort": None},
+              {"messages": [{"role": "system", "content": "s1"}, {"role": "system", "content": "s2"}, {"role": "user", "content": ""}],
+               "reasoning_effort": "high"},
+              {"messages": [{"role": "user", "content": "q"}, {"role": "assistant", "content": "", "reasoning_content": "only thinking"},
+                            {"role": "user", "content": "next"}], "reasoning_effort": "none"},
+              {"messages": [{"role": "user", "content": "q"}, {"role": "assistant", "content": ""}], "reasoning_effort": "max"}]
 
-req = {"tokenizer": str(MODEL / "tokenizer.json"), "cases": [{"text": t} for t in texts] + chats}
+req = {"tokenizer": str(MODEL / "tokenizer.json"), "template": WHICH, "cases": [{"text": t} for t in texts] + chats}
 out = subprocess.run([str(DUMP)], input=json.dumps(req).encode(), capture_output=True, check=True).stdout.decode()
 results = [json.loads(line) for line in out.split("\n") if line]
 assert len(results) == len(req["cases"])
 
 tok = AutoTokenizer.from_pretrained(str(MODEL))
+if WHICH == "inkling":
+    from tokenizers import Tokenizer as HfTokenizer
+    spec = json.loads((MODEL / "tokenizer.json").read_text())
+    spec["model"]["ignore_merges"] = False
+    plain = HfTokenizer.from_str(json.dumps(spec))
+    if all(plain.encode(t, add_special_tokens=False).ids == tok.encode(t, add_special_tokens=False) for t in WHOLE_WORDS):
+        raise SystemExit("FAIL: the ignore_merges texts encode the same without ignore_merges, the test cannot see that option")
 bad = 0
 for case, res in zip(req["cases"], results):
     if "text" in case:
         text = case["text"]
     else:
-        text = tok.apply_chat_template(case["messages"], tokenize=False,
-                                       add_generation_prompt=case["add_generation_prompt"],
-                                       enable_thinking=case["enable_thinking"],
-                                       reasoning_effort=case["reasoning_effort"])
+        if WHICH == "inkling":
+            text = tok.apply_chat_template(case["messages"], tokenize=False, reasoning_effort=case["reasoning_effort"])
+        else:
+            text = tok.apply_chat_template(case["messages"], tokenize=False,
+                                           add_generation_prompt=case["add_generation_prompt"],
+                                           enable_thinking=case["enable_thinking"],
+                                           reasoning_effort=case["reasoning_effort"])
         if res["rendered"] != text:
             print("FAIL chat render:", json.dumps(case)[:120], "\n  got", repr(res["rendered"][:200]),
                   "\n  ref", repr(text[:200]))
@@ -104,5 +128,5 @@ for case, res in zip(req["cases"], results):
     if res["decoded"] != tok.decode(ref, skip_special_tokens=False, clean_up_tokenization_spaces=False):
         print("FAIL decode round trip:", repr(text[:80]))
         bad += 1
-print(f"{'OK  ' if bad == 0 else 'FAIL'} {len(texts)} texts, {len(chats)} chats, {bad} failures")
+print(f"{'OK  ' if bad == 0 else 'FAIL'} {WHICH}: {len(texts)} texts, {len(chats)} chats, {bad} failures")
 sys.exit(0 if bad == 0 else 1)
