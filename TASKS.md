@@ -82,7 +82,8 @@
   - 未解决：未实现分块并行形式（UT 变换）。核内顺序递归 0.20 ms/token；按 fp16 simdgroup 矩阵 5.9 TFLOP/s 估算分块形式约 0.076 ms/token，可省约 0.12 ms/token（预填充时间约 4%）；跨块状态半精度操作数的误差与 fp32 simdgroup 矩阵吞吐未测（见 bench/prefill.md）。
 - [!] T4.4 批大小扫描；pp2048、pp4096 ≥ 520 tok/s。
   - 未解决：pp2048 357 tok/s、pp4096 318 tok/s（段长 1024/512），低于 520；每 token 约 2.8 ms，其中 int8 GEMM 约 2.27 ms（T4.1 只到峰值 57%）。见 bench/prefill.md。
-- [ ] T4.5 Qwen 提示缓存与状态快照，命中时首 token ≤ 200 ms。
+- [!] T4.5 Qwen 提示缓存与状态快照，命中时首 token ≤ 200 ms。
+  - 未解决：命中且剩余 ≤ 8 个 token 时首 token 93–151 ms；剩余一整段新问答（几十个 token）时 356–358 ms，超过 200 ms，时间在短段 GEMM 预填充（按 64 行分块）。见 bench/prefill.md。
 - [ ] T4.6 矩阵单元批量验证落地后复核推测解码：MTP 草稿长度（A14）与 DFlash 长块（A15），保留更快者。
 
 ## M5 Inkling 2 Mini 正确性

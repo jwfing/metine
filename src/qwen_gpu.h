@@ -3,6 +3,7 @@
 #include "qwen_ref.h"
 #include "sampler.h"
 
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -54,13 +55,19 @@ struct QwenGpu {
     const SpecResult &spec_commit(const std::vector<int32_t> &emitted, uint32_t k);
     void mark_seen(int32_t token);
     void reset();
+    void warmup();
     void prefill(const int32_t *toks, uint32_t n, const int32_t *next);
+    void snapshot(const std::vector<int32_t> &toks, bool with_mtp);
+    void write_snapshot(const std::string &path);
+    uint32_t load_state(const std::string &path, const std::vector<int32_t> &prompt, bool need_mtp);
 
 private:
     std::vector<Candidate> top_out;
     std::vector<int32_t> greedy_out;
     SpecResult spec;
+    std::vector<uint8_t> snap;
     void encode_embed(uint32_t slot, uint64_t out);
+    void state_segments(bool with_mtp, const std::function<void(uint8_t *, uint64_t)> &f);
     void encode_layer(Layer &L, uint64_t xa, uint32_t p, uint32_t nb);
     void encode_batch(const int32_t *toks, uint32_t nb);
     void encode_prefill_layer(Layer &L, uint64_t xa, uint32_t p, uint32_t rows);

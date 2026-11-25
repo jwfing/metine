@@ -3,6 +3,9 @@
 #include "log.h"
 
 #include <algorithm>
+#include <cerrno>
+#include <chrono>
+#include <cstdio>
 #include <cstring>
 #include <unordered_map>
 
@@ -228,6 +231,13 @@ void QwenGpu::reset() {
         for (GpuBuf &cb : L.conv_state) memset(cb.cpu, 0, cb.bytes);
         for (GpuBuf &sb : L.ssm) memset(sb.cpu, 0, sb.bytes);
     }
+}
+
+void QwenGpu::warmup() {
+    const auto t0 = std::chrono::steady_clock::now();
+    forward(0, nullptr, has_mtp ? 0 : -1);
+    reset();
+    M5E_LOG("qwen gpu: warmup forward %.0f ms", std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() * 1e3);
 }
 
 void QwenGpu::mark_seen(int32_t token) {
@@ -601,6 +611,16 @@ void QwenGpu::prefill(const int32_t *toks, uint32_t n, const int32_t *next) {
             t[i] = (uint32_t)toks[s0 + i];
             t[kPrefillMax + i] = next ? (uint32_t)next[s0 + i] : 0;
         }
+        if (rows <= kMaxBatch) {
+            for (uint32_t i = 0; i < rows; i++) t[rows + i] = t[kPrefillMax + i];
+            gpu.begin();
+            for (uint32_t b = 0; b < rows; b++) encode_embed(b, x.addr + b * H * 4);
+            for (Layer &L : layers) encode_layer(L, x.addr, P, rows);
+            if (next) encode_mtp(rows, P, rows, x.addr, final_norm, false);
+            gpu.end_and_wait();
+            pos = P + rows;
+            continue;
+        }
         EmbedParams ep{(uint32_t)H, 0};
         gpu.begin();
         gpu.dispatch("embed_q4", ((uint32_t)H / 8 + 255) / 256, rows, 256, {gpu.addr(*embed.w), gpu.addr(*embed.sb), pf_x.addr, tokens.addr},
@@ -622,4 +642,80 @@ void QwenGpu::prefill(const int32_t *toks, uint32_t n, const int32_t *next) {
         gpu.end_and_wait();
         pos = P + rows;
     }
+}
+
+void QwenGpu::state_segments(bool with_mtp, const std::function<void(uint8_t *, uint64_t)> &f) {
+    const uint64_t row = (uint64_t)cfg.head_dim * 2;
+    auto kv = [&](Layer &L) {
+        for (int h = 0; h < cfg.kv_heads; h++) {
+            f(L.kcache.cpu + (uint64_t)h * max_ctx * row, (uint64_t)pos * row);
+            f(L.vcache.cpu + (uint64_t)h * max_ctx * row, (uint64_t)pos * row);
+        }
+    };
+    for (Layer &L : layers) {
+        if (L.linear) {
+            f((uint8_t *)&L.cur, sizeof(L.cur));
+            f(L.conv_state[L.cur].cpu, L.conv_state[L.cur].bytes);
+            f(L.ssm[L.cur].cpu, L.ssm[L.cur].bytes);
+        } else {
+            kv(L);
+        }
+    }
+    if (with_mtp) kv(mtp);
+}
+
+void QwenGpu::snapshot(const std::vector<int32_t> &toks, bool with_mtp) {
+    if (toks.size() != pos) M5E_FAIL("qwen gpu: state covers %u tokens but %zu were given", pos, toks.size());
+    if (with_mtp && !has_mtp) M5E_FAIL("qwen gpu: cannot save mtp state without mtp weights");
+    const uint64_t ident = wf.files[0]->size;
+    uint32_t hdr[6] = {0x5345354d, pos, (uint32_t)toks.size(), with_mtp, (uint32_t)ident, (uint32_t)(ident >> 32)};
+    snap.assign((const uint8_t *)hdr, (const uint8_t *)hdr + sizeof(hdr));
+    snap.insert(snap.end(), (const uint8_t *)toks.data(), (const uint8_t *)(toks.data() + toks.size()));
+    state_segments(with_mtp, [&](uint8_t *p, uint64_t n) { snap.insert(snap.end(), p, p + n); });
+}
+
+void QwenGpu::write_snapshot(const std::string &path) {
+    if (snap.empty()) M5E_FAIL("qwen gpu: no snapshot to write");
+    FILE *f = fopen(path.c_str(), "wb");
+    if (!f) M5E_FAIL("qwen gpu: cannot create %s: %s", path.c_str(), strerror(errno));
+    bool ok = fwrite(snap.data(), 1, snap.size(), f) == snap.size();
+    if (fclose(f) != 0 || !ok) M5E_FAIL("qwen gpu: write %s failed", path.c_str());
+    M5E_LOG("prompt cache: saved %u tokens to %s", ((const uint32_t *)snap.data())[1], path.c_str());
+}
+
+uint32_t QwenGpu::load_state(const std::string &path, const std::vector<int32_t> &prompt, bool need_mtp) {
+    FILE *f = fopen(path.c_str(), "rb");
+    if (!f && errno == ENOENT) {
+        M5E_LOG("prompt cache: %s not found, miss", path.c_str());
+        return 0;
+    }
+    if (!f) M5E_FAIL("qwen gpu: cannot open %s: %s", path.c_str(), strerror(errno));
+    uint32_t hdr[6];
+    const uint64_t ident = wf.files[0]->size;
+    if (fread(hdr, 4, 6, f) != 6 || hdr[0] != 0x5345354d || hdr[1] != hdr[2] || hdr[1] > max_ctx)
+        M5E_FAIL("qwen gpu: %s is not an m5e state file for this context size", path.c_str());
+    if (hdr[4] != (uint32_t)ident || hdr[5] != (uint32_t)(ident >> 32))
+        M5E_FAIL("qwen gpu: %s was saved for a different model file", path.c_str());
+    std::vector<int32_t> toks(hdr[2]);
+    if (fread(toks.data(), 4, toks.size(), f) != toks.size()) M5E_FAIL("qwen gpu: %s is truncated", path.c_str());
+    const bool prefix = toks.size() <= prompt.size() && std::equal(toks.begin(), toks.end(), prompt.begin());
+    if (!prefix || (need_mtp && !hdr[3]) || toks.empty()) {
+        fclose(f);
+        M5E_LOG("prompt cache: %s holds %zu tokens that are not a usable prefix, miss", path.c_str(), toks.size());
+        return 0;
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    reset();
+    pos = hdr[1];
+    bool ok = true;
+    state_segments(hdr[3] && has_mtp, [&](uint8_t *p, uint64_t n) { ok = ok && fread(p, 1, n, f) == n; });
+    uint8_t extra;
+    ok = ok && fread(&extra, 1, 1, f) == 0;
+    fclose(f);
+    if (!ok) M5E_FAIL("qwen gpu: %s does not match this model's state layout", path.c_str());
+    for (Layer &L : layers)
+        if (L.linear && L.cur > 1) M5E_FAIL("qwen gpu: %s has a bad state slot", path.c_str());
+    M5E_LOG("prompt cache: hit, restored %u tokens from %s in %.0f ms", pos, path.c_str(),
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() * 1e3);
+    return pos;
 }

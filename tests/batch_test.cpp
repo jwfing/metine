@@ -54,7 +54,7 @@ int main(int argc, char **argv) {
                    ok ? "OK  " : "FAIL", mode ? "verify       " : "forward_batch", nb, worst, scale, arg_ok ? "equal" : "DIFFERS");
         }
     }
-    for (uint32_t chunk : {16u, 512u}) {
+    for (uint32_t chunk : {5u, 16u, 512u}) {
         m.reset();
         m.prefill_chunk = chunk;
         m.prefill(seq.data(), 39, nullptr);
@@ -66,8 +66,8 @@ int main(int argc, char **argv) {
         }
         bool ok = argmax(l, V) == argmax(ref[39].data(), V) && err <= 0.05 * scale;
         fails += !ok;
-        printf("%s prefill (int8 GEMM path, chunk %u) of 39 tokens then 1 step vs token-by-token: max_abs_diff=%.3g (range %.3g), argmax %s\n",
-               ok ? "OK  " : "FAIL", chunk, err, scale, argmax(l, V) == argmax(ref[39].data(), V) ? "equal" : "DIFFERS");
+        printf("%s prefill (%s, chunk %u) of 39 tokens then 1 step vs token-by-token: max_abs_diff=%.3g (range %.3g), argmax %s\n",
+               ok ? "OK  " : "FAIL", chunk <= 8 ? "batched GEMV path" : "int8 GEMM path", chunk, err, scale, argmax(l, V) == argmax(ref[39].data(), V) ? "equal" : "DIFFERS");
     }
     m.prefill_chunk = 512;
     {

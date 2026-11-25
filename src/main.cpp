@@ -145,7 +145,7 @@ size_t complete_utf8(const std::string &s) {
 int cmd_run(int argc, char **argv) {
     Args a = parse(argc, argv, {"--raw", "--no-think"},
                    {"-m", "-p", "-n", "--effort", "--temp", "--top-k", "--top-p", "--min-p", "--presence", "--repeat",
-                    "--seed", "--ctx", "--spec", "--prefill-chunk"});
+                    "--seed", "--ctx", "--spec", "--prefill-chunk", "--prompt-cache"});
     std::string dir = a.get("-m", "");
     if (dir.empty() || !a.kv.count("-p")) M5E_FAIL("run needs -m <model_dir> and -p <prompt>");
     check_qwen(dir);
@@ -172,6 +172,7 @@ int cmd_run(int argc, char **argv) {
     if (prompt.empty()) M5E_FAIL("empty prompt");
     std::set<int32_t> eos = eos_ids(dir);
     QwenGpu model(dir, (uint32_t)integer(a, "--ctx", "32768", 256, 262144));
+    model.warmup();
     Sampler sampler(sp);
     const bool greedy = sp.temperature == 0, gpu_top = !greedy && sp.top_k >= 1 && sp.top_k <= 32;
     const int spec_k = (int)integer(a, "--spec", model.has_mtp ? "2" : "0", 0, 7);
@@ -185,10 +186,18 @@ int cmd_run(int argc, char **argv) {
     std::vector<float> logits(model.cfg.vocab);
     std::vector<Candidate> top;
     model.prefill_chunk = (uint32_t)integer(a, "--prefill-chunk", "512", 0, 1024);
-    if (model.prefill_chunk)
-        model.prefill(prompt.data(), (uint32_t)prompt.size() - 1, spec_k ? prompt.data() + 1 : nullptr);
+    const std::string cache = a.get("--prompt-cache", "");
+    const std::vector<int32_t> head(prompt.begin(), prompt.end() - 1);
+    const uint32_t cached = cache.empty() ? 0 : model.load_state(cache, head, spec_k != 0);
+    const bool fused_start = spec_k && cached > 0 && prompt.size() - cached <= 8;
+    if (fused_start)
+        M5E_LOG("prompt cache: %zu remaining prompt tokens verified in one batch with the first token", prompt.size() - cached);
+    else if (model.prefill_chunk)
+        model.prefill(head.data() + cached, (uint32_t)head.size() - cached, spec_k ? prompt.data() + 1 + cached : nullptr);
     else
-        for (size_t i = 0; i + 1 < prompt.size(); i++) model.forward(prompt[i], nullptr, spec_k ? prompt[i + 1] : -1);
+        for (size_t i = cached; i < head.size(); i++) model.forward(prompt[i], nullptr, spec_k ? prompt[i + 1] : -1);
+    const bool save = !cache.empty() && cached < head.size() && !fused_start;
+    if (save) model.snapshot(head, spec_k != 0);
     auto step = [&](int32_t t) {
         if (gpu_top) {
             top = model.forward_top(t, (uint32_t)sp.top_k, sp.presence_penalty, sp.repetition_penalty);
@@ -211,7 +220,16 @@ int cmd_run(int argc, char **argv) {
     while ((int)out.size() < n_max) {
         int32_t id;
         if (spec_k) {
-            if (pending.empty() && spec_fast && spec_in.empty()) {
+            if (pending.empty() && fused_start && spec_in.empty()) {
+                const std::vector<int32_t> rest(prompt.begin() + cached, prompt.end());
+                const float *l = model.forward_batch(rest.data(), (uint32_t)rest.size());
+                std::vector<int32_t> e(rest.begin() + 1, rest.end());
+                e.push_back(sampler.speculate(l + (rest.size() - 1) * V, V, {last})[0]);
+                const QwenGpu::SpecResult &r = model.spec_commit(e, (uint32_t)spec_k);
+                pending.assign(1, e.back());
+                spec_in.assign(1, e.back());
+                spec_in.insert(spec_in.end(), r.drafts.begin(), r.drafts.end());
+            } else if (pending.empty() && spec_fast && spec_in.empty()) {
                 spec_in = model.greedy_draft(last, (uint32_t)spec_k);
                 pending.assign(1, spec_in[0]);
             } else if (pending.empty()) {
@@ -244,6 +262,7 @@ int cmd_run(int argc, char **argv) {
             if (gpu_top) model.mark_seen(id);
         }
         if (eos.count(id)) break;
+        if (out.empty()) M5E_LOG("first token %.0f ms after start of prompt processing", (now() - t0) * 1e3);
         out.push_back(id);
         last = id;
         tok.decode_append(id, shown);
@@ -254,6 +273,7 @@ int cmd_run(int argc, char **argv) {
         if (!greedy && !spec_k && (int)out.size() < n_max) step(id);
     }
     double t2 = now();
+    if (save) model.write_snapshot(cache);
     fwrite(shown.data() + printed, 1, shown.size() - printed, stdout);
     printf("\n");
     size_t prefilled = greedy || spec_k ? prompt.size() - 1 : prompt.size();
@@ -271,6 +291,7 @@ int cmd_bench(int argc, char **argv) {
     check_qwen(dir);
     int np = (int)integer(a, "-p", "512", 2, 1 << 20), ng = (int)integer(a, "-n", "128", 1, 1 << 20);
     QwenGpu model(dir, (uint32_t)((np + ng + 255) / 256 * 256));
+    model.warmup();
     uint64_t bytes = 0;
     for (const Tensor &t : model.wf.tensors)
         if (t.name.rfind("embed.", 0) != 0) bytes += t.bytes;
@@ -304,6 +325,7 @@ void usage() {
                     "  m5e info <model.gguf | model.safetensors | model_dir>\n"
                     "  m5e run -m <m5w_dir> -p <prompt> [--raw] [--no-think] [--effort xhigh|medium|low] [-n N] [--ctx N]\n"
                     "          [--temp T] [--top-k K] [--top-p P] [--min-p P] [--presence X] [--repeat X] [--seed S] [--spec K] [--prefill-chunk N]\n"
+                    "          [--prompt-cache FILE]\n"
                     "  m5e bench -m <m5w_dir> [-p N] [-n N] [--prefill-chunk N]\n"
                     "  m5e convert <mlx_model_dir> <out_dir> [mlx_mtp_dir]\n"
                     "  m5e convert <model.gguf> <out_dir> <hf_config_dir>\n");
