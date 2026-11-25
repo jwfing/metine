@@ -137,7 +137,7 @@ MTP 草稿取 argmax，是确定的（草稿分布为单点）。标准推测采
 
 ## DFlash 与 MTP：在 llama.cpp 上对比
 
-DFlash 草稿（`ggml-org/Qwen3.8-27B-GGUF` 的 `dflash-Qwen3.8-27B-Q8_0.gguf`，1.9B Q8_0，5 层块扩散，读主模型第 6/20/34/48 层隐状态，块长上限 15）是另一种架构，在 m5e 里要整套新前向。先在同一个 llama.cpp（abca692）、同一主模型（`lmstudio-community` Q4_K_M，带 MTP 层）、同一提示上对两种草稿扫描草稿长度（`--spec-draft-n-max`，默认 3），再按 m5e 的验证成本估算。
+DFlash 草稿（`ggml-org/Qwen3.8-27B-GGUF` 的 `dflash-Qwen3.8-27B-Q8_0.gguf`，1.9B Q8_0，5 层块扩散，读主模型第 6/20/34/48/62 层输入（GGUF `dflash.target_layers`），块长 8（GGUF `dflash.block_size`，一块最多 7 个草稿））是另一种架构，在 m5e 里要整套新前向。先在同一个 llama.cpp（abca692）、同一主模型（`lmstudio-community` Q4_K_M，带 MTP 层）、同一提示上对两种草稿扫描草稿长度（`--spec-draft-n-max`，默认 3），再按 m5e 的验证成本估算。
 
 `llama-cli -st -n 256 --temp 0 -ngl 99 --reasoning off -lv 5`，提示“Write a Python function that parses an ISO 8601 date string …”；“每次验证 token”取 llama.cpp 统计行的 `#mean acc len`：
 
@@ -204,4 +204,4 @@ DFlash 重估（每次验证的产出取 T3.5 在 llama.cpp 上测的 DFlash2 7 
 - 现有标量验证（nb = 8 为 235 ms）：约 6.1 / 0.249 s ≈ 24.5 tok/s，低于 MTP k = 2 的 30.4。
 - 若验证改走 GEMM（8 行按不超过 16 行一块的 154 ms 估，不含 8 行的 lm_head 与逐位置状态保存，偏乐观）：约 6.1 / 0.168 s ≈ 36 tok/s，高于 MTP。
 
-结论：DFlash 只有在验证改用矩阵单元后才可能更快，而 DFlash 草稿模型（5 层块扩散，读主模型第 6/20/34/48 层隐状态）与矩阵单元验证（逐行 logits、按位置的 DeltaNet 回滚）都没有实现。保留 MTP k = 2；T4.6 标 [!]。
+结论：DFlash 只有在验证改用矩阵单元后才可能更快，而 DFlash 草稿模型（5 层块扩散，读主模型第 6/20/34/48/62 层输入（GGUF `dflash.target_layers`））与矩阵单元验证（逐行 logits、按位置的 DeltaNet 回滚）都没有实现。保留 MTP k = 2；T4.6 标 [!]。
