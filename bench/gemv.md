@@ -32,3 +32,14 @@
 | gate_up_swiglu | 17408 | 5120 | 64 | 100.3 | 342.1 | 293.1 |
 
 结论：融合内核读同样的 100.3 MB，带宽与普通 GEMV 相同；每层省一次调度和一次 17408 元素 SiLU 乘法内核，以及 34816 个中间值的写回与回读。
+
+## 融合 RMSNorm 与残差（T2.6）
+
+T2.6 把输入 RMSNorm 并入 GEMV（每个线程组先自算 Σx²，点积用 x⊙w，结果乘 1/rms），把残差加并入 GEMV 输出（`y += Wx`）。`gemv_q4_swiglu` 由带归一化的 `gemv_q4_swiglu_norm` 取代。同一次 `build/gemv_bench models/qwen3.8-27b-m5w 2`：
+
+| matrix | rows | k | instances | MB each | us each | GB/s |
+|---|---|---|---|---|---|---|
+| gate_up（不带归一化） | 34816 | 5120 | 64 | 100.3 | 342.5 | 292.7 |
+| gate_up_swiglu_norm | 17408 | 5120 | 64 | 100.3 | 346.0 | 289.8 |
+
+融合归一化使该矩阵慢约 1%，换来每层少两次调度（独立 RMSNorm）与少一次 5120 元素的写回读回。

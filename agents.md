@@ -12,6 +12,7 @@
 - CMake 构建；着色器构建时用 `xcrun metal` 编译成 metallib。
 - Objective-C++ 文件用 `-fobjc-arc`；头文件只暴露 C++ 类型（Metal 对象以 `void *` 持有）。
 - GPU 运行时（`src/gpu.mm`）：Metal 4 命令队列、驻留集、参数表按 GPU 地址绑定；缓冲区须在 `begin()` 之前分配。
+- 推理后端：`QwenGpu`（`src/qwen_gpu.cpp`，读 `m5e convert` 生成的 m5w 目录）；`QwenRef`（`src/qwen_ref.cpp`，CPU 浮点参考，只用于对照测试）。内核在 `src/kernels/*.metal`，编译成 `build/m5e.metallib`。
 - 除系统框架（Metal、Foundation、Accelerate）外无第三方运行时依赖。
 - 参考与基线：Qwen 主路径（MLX 4-bit 权重）对照 `.venv` 中的 mlx-lm；GGUF 路径对照项目内构建的 llama.cpp（`third_party/`，不进 commit）。
 - Inkling 原生权重对照 transformers：Python 3.12 与依赖装在 `.venv/`，用 `uv` 安装，设 `UV_PYTHON_INSTALL_DIR=third_party/uv-python`、`UV_CACHE_DIR=.tmp/uv-cache`。

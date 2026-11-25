@@ -1,0 +1,33 @@
+#pragma once
+#include "gpu.h"
+#include "qwen_ref.h"
+
+#include <string>
+#include <vector>
+
+struct QwenGpu {
+    QwenConfig cfg;
+    WeightFile wf;
+    Gpu gpu;
+    uint32_t max_ctx;
+    struct QMat {
+        const Tensor *w = nullptr, *sb = nullptr;
+        uint32_t rows = 0, k = 0;
+    };
+    struct Layer {
+        bool linear = false;
+        const Tensor *in_norm = nullptr, *post_norm = nullptr;
+        QMat proj_in, proj_out, gate_up, down;
+        const Tensor *conv = nullptr, *a_log = nullptr, *dt_bias = nullptr, *gnorm = nullptr;
+        const Tensor *q_norm = nullptr, *k_norm = nullptr;
+        GpuBuf conv_state[2], ssm, kcache, vcache;
+    };
+    std::vector<Layer> layers;
+    QMat embed, lm_head;
+    const Tensor *final_norm = nullptr;
+    GpuBuf x, proj, lin_y, ffn, q, part, att, logits;
+    uint32_t pos = 0;
+
+    QwenGpu(const std::string &m5w_dir, uint32_t max_ctx);
+    const float *forward(int32_t token, std::vector<float> *layer_out = nullptr);
+};

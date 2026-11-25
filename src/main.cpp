@@ -2,7 +2,7 @@
 #include "convert.h"
 #include "json.h"
 #include "log.h"
-#include "qwen_ref.h"
+#include "qwen_gpu.h"
 #include "sampler.h"
 #include "tokenizer.h"
 #include "weights.h"
@@ -145,7 +145,7 @@ size_t complete_utf8(const std::string &s) {
 int cmd_run(int argc, char **argv) {
     Args a = parse(argc, argv, {"--raw", "--no-think"},
                    {"-m", "-p", "-n", "--effort", "--temp", "--top-k", "--top-p", "--min-p", "--presence", "--repeat",
-                    "--seed"});
+                    "--seed", "--ctx"});
     std::string dir = a.get("-m", "");
     if (dir.empty() || !a.kv.count("-p")) M5E_FAIL("run needs -m <model_dir> and -p <prompt>");
     check_qwen(dir);
@@ -171,11 +171,16 @@ int cmd_run(int argc, char **argv) {
     std::vector<int32_t> prompt = tok.encode(text);
     if (prompt.empty()) M5E_FAIL("empty prompt");
     std::set<int32_t> eos = eos_ids(dir);
-    QwenRef model(dir);
+    QwenGpu model(dir, (uint32_t)integer(a, "--ctx", "32768", 256, 262144));
+    if (prompt.size() + (size_t)n_max > model.max_ctx) M5E_FAIL("prompt plus -n exceeds --ctx %u", model.max_ctx);
     Sampler sampler(sp);
     double t0 = now();
-    std::vector<float> logits;
-    for (int32_t t : prompt) logits = model.forward(t);
+    std::vector<float> logits(model.cfg.vocab);
+    auto step = [&](int32_t t) {
+        const float *l = model.forward(t);
+        std::copy(l, l + model.cfg.vocab, logits.begin());
+    };
+    for (int32_t t : prompt) step(t);
     double t1 = now();
     std::vector<int32_t> out;
     size_t printed = 0, forwards = 0;
@@ -189,7 +194,7 @@ int cmd_run(int argc, char **argv) {
         fflush(stdout);
         printed = done;
         if ((int)out.size() < n_max) {
-            logits = model.forward(id);
+            step(id);
             forwards++;
         }
     }
@@ -208,17 +213,16 @@ int cmd_bench(int argc, char **argv) {
     if (dir.empty()) M5E_FAIL("bench needs -m <model_dir>");
     check_qwen(dir);
     int np = (int)integer(a, "-p", "512", 1, 1 << 20), ng = (int)integer(a, "-n", "128", 1, 1 << 20);
-    QwenRef model(dir);
+    QwenGpu model(dir, (uint32_t)((np + ng + 255) / 256 * 256));
     uint64_t bytes = 0;
     for (const Tensor &t : model.wf.tensors)
-        if (t.name.find("embed_tokens") == std::string::npos && t.name.find("vision_tower") == std::string::npos)
-            bytes += t.bytes;
+        if (t.name.rfind("embed.", 0) != 0) bytes += t.bytes;
     double t0 = now();
-    std::vector<float> logits;
+    const float *logits = nullptr;
     for (int i = 0; i < np; i++) logits = model.forward(1000 + i % 1000);
     double t1 = now();
     for (int i = 0; i < ng; i++)
-        logits = model.forward((int32_t)(std::max_element(logits.begin(), logits.end()) - logits.begin()));
+        logits = model.forward((int32_t)(std::max_element(logits, logits + model.cfg.vocab) - logits));
     double t2 = now();
     double tg = ng / (t2 - t1), gbs = (double)bytes * tg / 1e9;
     printf("pp%d\t%.2f tok/s\n", np, np / (t1 - t0));
@@ -231,9 +235,9 @@ int cmd_bench(int argc, char **argv) {
 void usage() {
     fprintf(stderr, "usage:\n"
                     "  m5e info <model.gguf | model.safetensors | model_dir>\n"
-                    "  m5e run -m <model_dir> -p <prompt> [--raw] [--no-think] [--effort xhigh|medium|low] [-n N]\n"
+                    "  m5e run -m <m5w_dir> -p <prompt> [--raw] [--no-think] [--effort xhigh|medium|low] [-n N] [--ctx N]\n"
                     "          [--temp T] [--top-k K] [--top-p P] [--min-p P] [--presence X] [--repeat X] [--seed S]\n"
-                    "  m5e bench -m <model_dir> [-p N] [-n N]\n"
+                    "  m5e bench -m <m5w_dir> [-p N] [-n N]\n"
                     "  m5e convert <mlx_model_dir> <out_dir>\n");
     exit(1);
 }

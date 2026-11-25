@@ -16,6 +16,8 @@ MODEL = ROOT / "models/mlx-community__Qwen3.8-27B-4bit"
 REF = ROOT / ".tmp/layers_ref.bin"
 MLX = ROOT / ".tmp/layers_mlx.bin"
 TOL = 2e-3
+BACKEND = sys.argv[1] if len(sys.argv) > 1 else "ref"
+WEIGHTS = MODEL if BACKEND == "ref" else ROOT / "models/qwen3.8-27b-m5w"
 
 model, tok = load(str(MODEL))
 model.set_dtype(mx.float32)
@@ -30,11 +32,12 @@ rows = []
 for layer, c in zip(lm.layers, cache):
     h = layer(h, mask=ssm_mask if layer.is_linear else fa_mask, cache=c)
     rows.append(np.array(h[0, -1].astype(mx.float32)))
-rows.append(np.array(lm.norm(h)[0, -1].astype(mx.float32)))
+if BACKEND == "ref":
+    rows.append(np.array(lm.norm(h)[0, -1].astype(mx.float32)))
 REF.parent.mkdir(exist_ok=True)
 write_dump(MLX, rows)
 
-subprocess.run([str(ROOT / "build/qwen_ref_dump"), str(MODEL), str(ROOT / ".tmp/layers_logits.bin"), "0", str(REF)],
+subprocess.run([str(ROOT / "build/qwen_dump"), BACKEND, str(WEIGHTS), str(ROOT / ".tmp/layers_logits.bin"), "0", str(REF)],
                input=" ".join(map(str, prompt)).encode(), check=True, capture_output=True)
 ref, ml = read_dump(REF), read_dump(MLX)
 bad = compare(ref, ml, TOL)
@@ -48,6 +51,6 @@ nan_detected = compare(nan_dump, ml, TOL)
 for p in (REF, MLX, ROOT / ".tmp/layers_logits.bin"):
     p.unlink()
 ok = bad is None and detected == 30 and nan_detected == 40
-print(f"{'OK' if ok else 'FAIL'}: reference vs mlx first bad row={bad}; injected error at row 30 detected at "
+print(f"{'OK' if ok else 'FAIL'}: {BACKEND} vs mlx first bad row={bad}; injected error at row 30 detected at "
       f"row={detected}; injected NaN at row 40 detected at row={nan_detected}")
 sys.exit(0 if ok else 1)

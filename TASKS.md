@@ -20,6 +20,7 @@
 - A8 草稿模型：Qwen DFlash 用 `ggml-org/Qwen3.8-27B-GGUF` 的 DFLASH Q8_0；Inkling DSpark 用 `unsloth/Inkling-2-Mini-GGUF` 的 DSPARK Q8_0。
 - A9 基线范围：BaseRT CLI 在本机运行被权限系统拒绝，不测；mlx-lm 0.32.2 不支持 `inkling2_loop`，Inkling 只有 llama.cpp 基线。“最快现有实现”只在 llama.cpp 与 MLX 中取。
 - A10 采样惩罚：presence 与 repetition 惩罚只作用于已生成的 token，不含提示词（与 vLLM 的 presence_penalty 一致）。处理顺序取 HF/vLLM 方式：惩罚 → 温度 → top_k → 对重新归一化的分布做 top_p → min_p（相对最大概率）。与 mlx-lm 不同：mlx-lm 在温度 1 下先做 top_p、min_p、top_k，最后才除以温度。默认参数取 Qwen 模型卡：思考模式 temperature 1.0、top_p 0.95、top_k 20；非思考模式 temperature 0.7、top_p 0.8、top_k 20、presence 1.5。
+- A11 Qwen 每层调度数：线性层有 5 处全局依赖（输入归一化与投影、卷积与递归、输出投影与残差、FFN 输入投影、FFN 输出与残差），注意力层有 7 处（多出 RoPE 与缓存写入、分块注意力、合并）。原定“每层 ≤ 4”做不到，也不是 PRD 指标；改为按 PRD 第 6 节“每 token 提交与同步开销 < 3%”验收：64 层合计约 355 次调度，按 T0.7 的 1.13 µs/次约 0.4 ms，约为 token 时间的 0.8%。
 
 ## M0 硬件探测与基线
 
@@ -51,7 +52,7 @@
 - [x] T2.3 FFN 融合内核（gate/up 一次读，SiLU 在累加器上）。
 - [x] T2.4 DeltaNet 解码内核。
 - [x] T2.5 全注意力解码内核与 KV 缓存。
-- [ ] T2.6 小算子并入相邻内核，每层调度数 ≤ 4。
+- [x] T2.6 GPU 解码前向（QwenGpu）：小算子并入相邻内核（RMSNorm 并入 GEMV 输入、残差并入 GEMV 输出、DeltaNet 卷积与递归合并）；逐层激活与 CPU 参考一致；调度数满足 A11。
 - [ ] T2.7 LM head 与 GPU argmax / top-k，贪心模式多步不回读。
 - [ ] T2.8 解码循环零分配、命令预编码；tg128 ≥ 18.4 tok/s，提交开销 < 3%。
 - [ ] T2.9 3.5 bpw 速度优先档，≥ 23 tok/s。

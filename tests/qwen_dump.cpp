@@ -1,0 +1,57 @@
+#include "../src/log.h"
+#include "../src/qwen_gpu.h"
+#include "../src/qwen_ref.h"
+
+#include <algorithm>
+#include <cstdio>
+#include <cstring>
+#include <iostream>
+#include <memory>
+
+static void write_layer_dump(const char *path, const std::vector<float> &v, uint32_t width) {
+    uint32_t hdr[3] = {0x444c354d, (uint32_t)(v.size() / width), width};
+    FILE *f = fopen(path, "wb");
+    if (!f || fwrite(hdr, 4, 3, f) != 3 || fwrite(v.data(), 4, v.size(), f) != v.size() || fclose(f) != 0)
+        M5E_FAIL("cannot write %s", path);
+}
+
+template <typename Model, typename Fwd> static int run(Model &m, Fwd fwd, int argc, char **argv) {
+    std::vector<int32_t> prompt;
+    int32_t id;
+    while (std::cin >> id) prompt.push_back(id);
+    if (prompt.empty()) M5E_FAIL("empty prompt");
+    std::vector<float> logits, layers;
+    for (size_t k = 0; k < prompt.size(); k++) {
+        layers.clear();
+        logits = fwd(m, prompt[k], k + 1 == prompt.size() && argc == 6 ? &layers : nullptr);
+    }
+    if (argc == 6) write_layer_dump(argv[5], layers, (uint32_t)m.cfg.hidden);
+    FILE *f = fopen(argv[3], "wb");
+    if (!f || fwrite(logits.data(), 4, logits.size(), f) != logits.size() || fclose(f) != 0)
+        M5E_FAIL("cannot write %s", argv[3]);
+    int n_gen = atoi(argv[4]);
+    for (int i = 0; i < n_gen; i++) {
+        int32_t next = (int32_t)(std::max_element(logits.begin(), logits.end()) - logits.begin());
+        printf("%d\n", next);
+        fflush(stdout);
+        if (i + 1 < n_gen) logits = fwd(m, next, nullptr);
+    }
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    if (argc != 5 && argc != 6)
+        M5E_FAIL("usage: qwen_dump <ref|gpu> <model_dir> <logits_out> <n_gen> [layers_out]  (stdin: prompt ids)");
+    if (strcmp(argv[1], "ref") == 0) {
+        QwenRef m(argv[2]);
+        return run(m, [](QwenRef &mm, int32_t t, std::vector<float> *l) { return mm.forward(t, l); }, argc, argv);
+    }
+    if (strcmp(argv[1], "gpu") == 0) {
+        auto m = std::make_unique<QwenGpu>(argv[2], 4096);
+        return run(*m, [](QwenGpu &mm, int32_t t, std::vector<float> *l) {
+            const float *p = mm.forward(t, l);
+            return std::vector<float>(p, p + mm.cfg.vocab);
+        }, argc, argv);
+    }
+    M5E_FAIL("backend must be ref or gpu");
+}

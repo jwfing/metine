@@ -9,9 +9,11 @@ from mlx_lm.models.cache import make_prompt_cache
 
 ROOT = Path(__file__).resolve().parent.parent
 MODEL = ROOT / "models/mlx-community__Qwen3.8-27B-4bit"
-DUMP = ROOT / "build/qwen_ref_dump"
-LOGITS = ROOT / ".tmp/qwen_ref_logits.bin"
-N_GEN = int(sys.argv[1]) if len(sys.argv) > 1 else 256
+DUMP = ROOT / "build/qwen_dump"
+LOGITS = ROOT / ".tmp/qwen_logits.bin"
+BACKEND = sys.argv[1] if len(sys.argv) > 1 else "ref"
+N_GEN = int(sys.argv[2]) if len(sys.argv) > 2 else 256
+WEIGHTS = MODEL if BACKEND == "ref" else ROOT / "models/qwen3.8-27b-m5w"
 
 model, tok = load(str(MODEL))
 model.set_dtype(mx.float32)
@@ -32,7 +34,7 @@ for _ in range(N_GEN):
     mx.eval(logits)
 
 LOGITS.parent.mkdir(exist_ok=True)
-proc = subprocess.run([str(DUMP), str(MODEL), str(LOGITS), str(N_GEN)], input=" ".join(map(str, prompt)).encode(),
+proc = subprocess.run([str(DUMP), BACKEND, str(WEIGHTS), str(LOGITS), str(N_GEN)], input=" ".join(map(str, prompt)).encode(),
                       capture_output=True, check=True)
 got_ids = [int(x) for x in proc.stdout.decode().split()]
 got_first = np.fromfile(LOGITS, dtype=np.float32)
