@@ -94,6 +94,52 @@ double test_gemv_q4(Gpu &gpu, uint32_t rows, uint32_t k, bool swiglu) {
     return max_rel_err((const float *)y.cpu, ref);
 }
 
+double test_deltanet(Gpu &gpu, int steps) {
+    const int C = 10240, K = 4, Hk = 16, Hv = 48, Dk = 128, Dv = 128, P = 16480;
+    struct {
+        uint32_t channels, hk, hv, z_off, b_off, a_off;
+        float eps;
+    } p{(uint32_t)C, Hk, Hv, 10240, 16384, 16432, 1e-6f};
+    std::mt19937 rng(11);
+    std::normal_distribution<float> nd(0.f, 1.f);
+    GpuBuf proj = gpu.alloc_buffer(P * 4), cw = gpu.alloc_buffer(C * K * 2), alog = gpu.alloc_buffer(Hv * 2),
+           dtb = gpu.alloc_buffer(Hv * 2), gw = gpu.alloc_buffer(Dv * 2), cstate = gpu.alloc_buffer(3 * C * 4),
+           sstate = gpu.alloc_buffer((uint64_t)Hv * Dk * Dv * 4), conv = gpu.alloc_buffer(C * 4),
+           y = gpu.alloc_buffer(Hv * Dv * 4);
+    std::vector<float> cwf(C * K), alogf(Hv), dtbf(Hv), gwf(Dv);
+    auto fill = [&](GpuBuf &b, std::vector<float> &f, float mean, float sd) {
+        for (size_t i = 0; i < f.size(); i++) f[i] = from_bf16(((uint16_t *)b.cpu)[i] = to_bf16(mean + sd * nd(rng)));
+    };
+    fill(cw, cwf, 0.f, 0.3f);
+    fill(alog, alogf, 0.5f, 1.f);
+    fill(dtb, dtbf, 0.f, 1.f);
+    fill(gw, gwf, 1.f, 0.1f);
+    memset(cstate.cpu, 0, cstate.bytes);
+    memset(sstate.cpu, 0, sstate.bytes);
+    std::vector<float> ref_cs(3 * C, 0.f), ref_ss((size_t)Hv * Dv * Dk, 0.f), ref_y(Hv * Dv);
+    DeltaNetDims dims{C, K, Hk, Hv, Dk, Dv, p.eps};
+    double worst = 0;
+    for (int st = 0; st < steps; st++) {
+        float *pf = (float *)proj.cpu;
+        for (int i = 0; i < P; i++) pf[i] = nd(rng);
+        deltanet_step(dims, pf, pf + 10240, pf + 16432, pf + 16384, cwf.data(), alogf.data(), dtbf.data(), gwf.data(),
+                      ref_cs.data(), ref_ss.data(), ref_y.data());
+        gpu.begin();
+        gpu.dispatch("deltanet_conv", (C + 255) / 256, 1, 256, {proj.addr, cw.addr, cstate.addr, conv.addr}, &p, sizeof(p));
+        gpu.barrier();
+        gpu.dispatch("deltanet_step", Hv, 1, Dv,
+                     {conv.addr, proj.addr, alog.addr, dtb.addr, gw.addr, sstate.addr, y.addr}, &p, sizeof(p));
+        gpu.end_and_wait();
+        worst = std::max(worst, max_rel_err((const float *)y.cpu, ref_y));
+    }
+    std::vector<float> st_t(ref_ss.size());
+    const float *gs = (const float *)sstate.cpu;
+    for (int h = 0; h < Hv; h++)
+        for (int dv = 0; dv < Dv; dv++)
+            for (int dk = 0; dk < Dk; dk++) st_t[((size_t)h * Dv + dv) * Dk + dk] = gs[((size_t)h * Dk + dk) * Dv + dv];
+    return std::max(worst, max_rel_err(st_t.data(), ref_ss));
+}
+
 struct Case {
     const char *name;
     double tol;
@@ -114,6 +160,7 @@ int main(int argc, char **argv) {
         {"gemv_q4 7x320 (short k)", 1e-5, [](Gpu &g) { return test_gemv_q4(g, 7, 320, false); }},
         {"gemv_q4_swiglu 34816x5120", 1e-5, [](Gpu &g) { return test_gemv_q4(g, 34816, 5120, true); }},
         {"gemv_q4_swiglu 106x5184 (partial tile)", 1e-5, [](Gpu &g) { return test_gemv_q4(g, 106, 5184, true); }},
+        {"deltanet conv+step x6", 1e-5, [](Gpu &g) { return test_deltanet(g, 6); }},
     };
     int fails = 0, ran = 0;
     for (const Case &c : cases) {

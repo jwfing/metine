@@ -12,10 +12,6 @@
 
 namespace {
 
-float silu(float x) { return x / (1.0f + std::exp(-x)); }
-float sigmoid(float x) { return 1.0f / (1.0f + std::exp(-x)); }
-float softplus(float x) { return std::max(x, 0.0f) + std::log1p(std::exp(-std::fabs(x))); }
-
 std::vector<float> to_f32(const Tensor *t) {
     std::vector<float> v((size_t)(tensor_rows(*t) * tensor_cols(*t)));
     for (int64_t r = 0; r < tensor_rows(*t); r++) dequant_row(*t, r, v.data() + r * tensor_cols(*t));
@@ -127,51 +123,16 @@ std::vector<float> QwenRef::forward(int32_t token, std::vector<float> *layer_out
         if (L.linear) {
             const int C = (int)L.qkv.out, K = c.conv_kernel, Hk = c.lin_k_heads, Hv = c.lin_v_heads;
             const int Dk = c.lin_k_dim, Dv = c.lin_v_dim;
-            std::vector<float> qkv(C), z(L.z.out), a(Hv), b(Hv), conv(C);
+            std::vector<float> qkv(C), z(L.z.out), a(Hv), b(Hv);
             matvec(L.qkv, h.data(), qkv.data());
             matvec(L.z, h.data(), z.data());
             matvec(L.a, h.data(), a.data());
             matvec(L.b, h.data(), b.data());
-            std::vector<float> cw = to_f32(L.conv), alog = to_f32(L.a_log), dtb = to_f32(L.dt_bias);
-            for (int ch = 0; ch < C; ch++) {
-                float s = cw[(size_t)ch * K + (K - 1)] * qkv[ch];
-                for (int k = 0; k < K - 1; k++) s += cw[(size_t)ch * K + k] * L.conv_state[(size_t)k * C + ch];
-                conv[ch] = silu(s);
-            }
-            for (int k = 0; k + 1 < K - 1; k++)
-                std::copy(L.conv_state.begin() + (size_t)(k + 1) * C, L.conv_state.begin() + (size_t)(k + 2) * C,
-                          L.conv_state.begin() + (size_t)k * C);
-            std::copy(qkv.begin(), qkv.end(), L.conv_state.begin() + (size_t)(K - 2) * C);
-            float *q = conv.data(), *kk = conv.data() + Hk * Dk, *v = conv.data() + 2 * Hk * Dk;
-            const float inv2 = 1.0f / (float)Dk, inv = 1.0f / std::sqrt((float)Dk), eps2 = 1e-6f * inv2;
-            for (int hh = 0; hh < Hk; hh++) {
-                rms_norm(q + hh * Dk, nullptr, Dk, eps2, q + hh * Dk);
-                rms_norm(kk + hh * Dk, nullptr, Dk, eps2, kk + hh * Dk);
-                for (int d = 0; d < Dk; d++) {
-                    q[hh * Dk + d] *= inv2;
-                    kk[hh * Dk + d] *= inv;
-                }
-            }
-            std::vector<float> y((size_t)Hv * Dv), gw = to_f32(L.gnorm);
-            for (int hv = 0; hv < Hv; hv++) {
-                const float *qh = q + (hv / (Hv / Hk)) * Dk, *kh = kk + (hv / (Hv / Hk)) * Dk, *vh = v + hv * Dv;
-                float g = std::exp(-std::exp(alog[hv]) * softplus(a[hv] + dtb[hv])), beta = sigmoid(b[hv]);
-                float *S = L.ssm_state.data() + (size_t)hv * Dv * Dk;
-                for (int i = 0; i < Dv * Dk; i++) S[i] *= g;
-                for (int dv = 0; dv < Dv; dv++) {
-                    float mem = 0;
-                    for (int dk = 0; dk < Dk; dk++) mem += S[dv * Dk + dk] * kh[dk];
-                    float delta = (vh[dv] - mem) * beta;
-                    float yy = 0;
-                    for (int dk = 0; dk < Dk; dk++) {
-                        S[dv * Dk + dk] += kh[dk] * delta;
-                        yy += S[dv * Dk + dk] * qh[dk];
-                    }
-                    y[(size_t)hv * Dv + dv] = yy;
-                }
-                rms_norm(y.data() + hv * Dv, gw.data(), Dv, c.eps, y.data() + hv * Dv);
-                for (int dv = 0; dv < Dv; dv++) y[(size_t)hv * Dv + dv] *= silu(z[(size_t)hv * Dv + dv]);
-            }
+            std::vector<float> cw = to_f32(L.conv), alog = to_f32(L.a_log), dtb = to_f32(L.dt_bias), gw = to_f32(L.gnorm);
+            std::vector<float> y((size_t)Hv * Dv);
+            DeltaNetDims dims{C, K, Hk, Hv, Dk, Dv, c.eps};
+            deltanet_step(dims, qkv.data(), z.data(), a.data(), b.data(), cw.data(), alog.data(), dtb.data(), gw.data(),
+                          L.conv_state.data(), L.ssm_state.data(), y.data());
             matvec(L.out, y.data(), tmp.data());
         } else {
             const int Hq = c.heads, Hkv = c.kv_heads, D = c.head_dim, R = c.rope_dims;
