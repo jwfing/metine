@@ -25,7 +25,7 @@
 - A13 IQ3_S 文件的格式：该文件是逐张量混合量化（IQ3_S、IQ3_XXS、IQ4_XS、Q4_K、Q2_K、IQ2_S、IQ2_XS、IQ2_XXS、IQ1_M、BF16 共 10 种）。`m5e convert <gguf> <out> <hf_dir>` 原样保留每个量化张量的字节，配置与分词器取同一模型的 HF 目录，转换时核对 GGUF 超参数与词表。llama.cpp 转换把 DeltaNet 的 V 头改成平铺顺序（V 头 h 用 K 头 h % 16），`ssm_a` 存 −exp(A_log)，归一化权重已含 +1；m5w 用元数据 `v_heads` 记录头顺序，小张量统一存 F32，两条路径共用内核。
 - A14 MTP 草稿长度：默认 k = 2。T3.1 按“每多验证一个 token 约 3 ms”的估计取 4；T3.2 实测标量批量 GEMV 下 nb = 3 每多一个 token 11.5 ms、nb ≥ 4 约为 17–26 ms，按实测重算后 k = 2 最快（见 bench/mtp.md）。T4.1 的矩阵单元 GEMM 落地后复核。MTP 的 RoPE 位置取 q（输入 token x_{q+1} 配主模型 h_q，与 vLLM 一致）。
 - A15 DFlash：T3.5 在 llama.cpp（同一 Q4_K_M 主模型、同一提示）上扫描草稿长度，DFlash2 长块（8 个草稿）49.9 tok/s，MTP 最好（6 个）42.6 tok/s。按 m5e 现有批量验证成本（nb = 8 为 236 ms）估算，DFlash2 约 24 tok/s，低于 MTP k = 2 的约 32 tok/s，所以本条保留 MTP；T4.6 在矩阵单元验证落地后重新评估 DFlash。
-- A16 DeltaNet 预填充：T4.3 未实现分块并行形式，预填充暂用核内顺序递归（实测 0.20 ms/token，48 层）。
+- A16 DeltaNet 预填充：用核内顺序递归（实测 0.20 ms/token，48 层）；分块并行形式后来实现并实测，慢于顺序递归，未采用（T4.3）。
 - A17 预填充精度：预填充走 int8 激活 GEMM（T4.4），logits 与逐 token fp32 路径相差约 1%，贪心输出在部分提示上于 256 个 token 内分叉。`m5e run` 默认 `--prefill-chunk 512` 取速度；“贪心输出与参考一致（前 256 个 token）”的验收用 `--prefill-chunk 0`（逐 token 提示）核对。
 - A18 Inkling 对照：原生权重反量化到 bf16 约 52 GB，超过 48 GB 内存，transformers 整模型前向不可行。专家与层级对照需把 PyTorch 装进 `.venv`。对照改为：专家反量化对照 transformers 的 `Inkling2LoopDequantizeExperts`；层级对照 transformers 层类（每次载一层）；端到端在同一份 GGUF（IQ4_NL）上对照 llama.cpp（logits 与贪心 256 token）。见 docs/inkling.md。
 - A19 Inkling 权重路径：专家直接读原生 NVFP4 / MXFP8 字节，在 GEMV 内核里解码；稠密矩阵转换时重量化成 Q8_0（稠密部分每 token 由 bf16 约 3.5 GB 降到约 1.9 GB；专家约 1.8 GB；合计约 3.7 GB/token，bf16 稠密时约 5.4 GB）。理由与实测见 docs/inkling.md “权重路径（T6.1）”。
@@ -82,8 +82,8 @@
   - 未解决：吞吐为同形状 int8×int4 峰值的 55%–58%（21–24 TOPS），低于 80%。正确性已过。分段不读中间结果时为 79%；MLX 按组（64）变化的尺度与偏置要求每 64 个 K 读出部分和并施加，张量单元与向量单元串行，即使只剩一次乘加也只有 65%（见 bench/prefill.md “差距分析”）。review 第 1 轮仅吞吐一项不过，无新的可行方案。
 - [x] T4.2 全注意力预填充（分块在线 softmax）。
 - [!] T4.3 DeltaNet 分块并行预填充。
-  - 未解决：未实现分块并行形式（UT 变换）。核内顺序递归 0.20 ms/token；按 fp16 simdgroup 矩阵 5.9 TFLOP/s 估算分块形式约 0.076 ms/token，可省约 0.12 ms/token（预填充时间约 4%）；跨块状态半精度操作数的误差与 fp32 simdgroup 矩阵吞吐未测（见 bench/prefill.md）。
-  - 复做（T6.6 续之后）：实现了块长 64 的分块并行形式（与顺序递归误差 ≤ 1.8e-6），每层 512 / 2048 token 为 2.59 / 9.32 ms，慢于顺序递归的 2.26 / 8.55 ms，未采用，内核已删除；见 bench/prefill.md “分块并行形式（T4.3 复做，未采用）”。
+  - 未解决：T4.3 当时未实现分块并行形式（UT 变换），后来复做实测慢于顺序递归（见下条）。核内顺序递归 0.20 ms/token；按 fp16 simdgroup 矩阵 5.9 TFLOP/s 估算分块形式约 0.076 ms/token，可省约 0.12 ms/token（预填充时间约 4%）；跨块状态半精度操作数的误差与单独的 fp32 simdgroup 矩阵吞吐未测；全 fp32 的分块内核实测见下条（见 bench/prefill.md）。
+  - 复做（T6.6 续之后）：实现了块长 64 的分块并行形式（与顺序递归误差 ≤ 1.8e-6），每层 512 / 2048 token 为 2.59 / 9.32 ms，慢于顺序递归的 2.26 / 8.55 ms，未采用，内核已删除；见 bench/prefill.md “分块并行形式：复做实测（T6.6 续之后，未采用）”。
 - [!] T4.4 批大小扫描；pp2048、pp4096 ≥ 520 tok/s。
   - 未解决：pp2048 357 tok/s、pp4096 318 tok/s（段长 1024/512），低于 520；每 token 约 2.8 ms，其中 int8 GEMM 约 2.27 ms（T4.1 只到峰值 57%）。见 bench/prefill.md。
 - [!] T4.5 Qwen 提示缓存与状态快照，命中时首 token ≤ 200 ms。
