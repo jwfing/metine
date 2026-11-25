@@ -427,6 +427,36 @@ static std::vector<float> control(const std::vector<float> (&ctrl)[3], const flo
     return out;
 }
 
+void InklingRef::moe(const Layer &L, const float *mn, float *f) const {
+    const InklingConfig &c = cfg;
+    const int H = c.hidden;
+    std::vector<float> logits((size_t)c.experts);
+    std::fill_n(f, H, 0.0f);
+    for (int e = 0; e < c.experts; e++) vDSP_dotpr(L.router.data() + (size_t)e * H, 1, mn, 1, &logits[e], (vDSP_Length)H);
+    std::vector<float> s((size_t)c.experts);
+    for (int e = 0; e < c.experts; e++) s[e] = sigmoid(logits[e]);
+    std::vector<int> order((size_t)c.experts);
+    std::iota(order.begin(), order.end(), 0);
+    std::partial_sort(order.begin(), order.begin() + c.top_k, order.end(), [&](int a, int b) {
+        const float sa = s[a] + L.router_bias[a], sb = s[b] + L.router_bias[b];
+        return sa > sb || (sa == sb && a < b);
+    });
+    double wsum = 0;
+    for (int j = 0; j < c.top_k; j++) wsum += s[order[j]];
+    for (int j = 0; j < c.top_k; j++) {
+        const int e = order[j];
+        const float w = (float)(s[e] / (wsum + 1e-20) * c.route_scale);
+        std::vector<float> gu((size_t)(2 * c.ffn)), act((size_t)c.ffn), y((size_t)H);
+        matvec(L.w13, (int64_t)e * 2 * c.ffn, 2 * c.ffn, mn, gu.data());
+        for (int i = 0; i < c.ffn; i++) {
+            const float gv = L.interleaved ? gu[(size_t)(2 * i)] : gu[(size_t)i], uv = L.interleaved ? gu[(size_t)(2 * i + 1)] : gu[(size_t)(c.ffn + i)];
+            act[i] = softcap(gv, c.gate_softcap) * sigmoid(gv) * softcap(uv, c.up_softcap);
+        }
+        matvec(L.w2, (int64_t)e * H, H, act.data(), y.data());
+        for (int i = 0; i < H; i++) f[i] += w * y[i];
+    }
+}
+
 std::vector<float> InklingRef::visit(int li, int vi, const std::vector<float> &h, std::vector<std::vector<float>> &blocks,
                                      const float *msgs) {
     const InklingConfig &c = cfg;
@@ -517,31 +547,9 @@ std::vector<float> InklingRef::visit(int li, int vi, const std::vector<float> &h
     }
     std::vector<float> m = mix(blocks, res, L.ffn_query.data(), 1, H);
     if (msgs) m = control(L.ctrl[3], m.data(), msgs + (size_t)3 * H, H, c.gate_rank);
-    std::vector<float> mn((size_t)H), logits((size_t)c.experts), f((size_t)H, 0.0f);
+    std::vector<float> mn((size_t)H), f((size_t)H);
     rms(m.data(), L.ffn_norm.data(), H, c.eps, mn.data());
-    for (int e = 0; e < c.experts; e++) vDSP_dotpr(L.router.data() + (size_t)e * H, 1, mn.data(), 1, &logits[e], (vDSP_Length)H);
-    std::vector<float> s((size_t)c.experts);
-    for (int e = 0; e < c.experts; e++) s[e] = sigmoid(logits[e]);
-    std::vector<int> order((size_t)c.experts);
-    std::iota(order.begin(), order.end(), 0);
-    std::partial_sort(order.begin(), order.begin() + c.top_k, order.end(), [&](int a, int b) {
-        const float sa = s[a] + L.router_bias[a], sb = s[b] + L.router_bias[b];
-        return sa > sb || (sa == sb && a < b);
-    });
-    double wsum = 0;
-    for (int j = 0; j < c.top_k; j++) wsum += s[order[j]];
-    for (int j = 0; j < c.top_k; j++) {
-        const int e = order[j];
-        const float w = (float)(s[e] / (wsum + 1e-20) * c.route_scale);
-        std::vector<float> gu((size_t)(2 * c.ffn)), act((size_t)c.ffn), y((size_t)H);
-        matvec(L.w13, (int64_t)e * 2 * c.ffn, 2 * c.ffn, mn.data(), gu.data());
-        for (int i = 0; i < c.ffn; i++) {
-            const float gv = L.interleaved ? gu[(size_t)(2 * i)] : gu[(size_t)i], uv = L.interleaved ? gu[(size_t)(2 * i + 1)] : gu[(size_t)(c.ffn + i)];
-            act[i] = softcap(gv, c.gate_softcap) * sigmoid(gv) * softcap(uv, c.up_softcap);
-        }
-        matvec(L.w2, (int64_t)e * H, H, act.data(), y.data());
-        for (int i = 0; i < H; i++) f[i] += w * y[i];
-    }
+    moe(L, mn.data(), f.data());
     conv_step(L.ffn_conv, V.hist[3], nullptr, 1, c.conv, f.data(), H);
     for (int i = 0; i < H; i++) res[i] += f[i];
     return res;

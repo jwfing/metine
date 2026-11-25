@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cstring>
 #include <functional>
+#include <numeric>
 #include <random>
 #include <vector>
 
@@ -296,7 +297,7 @@ double test_moe(Gpu &gpu, bool mx) {
                 if ((b.cpu[i] & 0x7f) == 0x7f) b.cpu[i] ^= 1;
     };
     auto fill_scales = [&](GpuBuf &b) {
-        for (uint64_t i = 0; i < b.bytes; i++) b.cpu[i] = mx ? (uint8_t)(120 + rng() % 8) : (uint8_t)(0x30 + rng() % 0x18);
+        for (uint64_t i = 0; i < b.bytes; i++) b.cpu[i] = mx ? (uint8_t)(112 + rng() % 8) : (uint8_t)(0x30 + rng() % 0x18);
     };
     const uint64_t gu_wb = mx ? Hd : Hd / 2, gu_sb = mx ? Hd / 32 : Hd / 16, dn_wb = mx ? F : F / 2, dn_sb = mx ? F / 32 : F / 16;
     GpuBuf w13 = gpu.alloc_buffer((uint64_t)E * 2 * F * gu_wb), s13 = gpu.alloc_buffer((uint64_t)E * 2 * F * gu_sb),
@@ -353,6 +354,54 @@ double test_moe(Gpu &gpu, bool mx) {
     gpu.dispatch("moe_down", (Hd + 7) / 8, 1, 64, {w2.addr, s2.addr, fac.addr, ids.addr, wts.addr, act.addr, y.addr}, &pd, sizeof(pd));
     gpu.end_and_wait();
     return std::max(max_rel_err((const float *)act.cpu, ref_act), max_rel_err((const float *)y.cpu, ref_y));
+}
+
+double test_moe_route(Gpu &gpu) {
+    const uint32_t E = 128, K = 64, top = 8;
+    std::mt19937 rng(41);
+    std::normal_distribution<float> nd(0.f, 1.f);
+    GpuBuf router = gpu.alloc_buffer(E * K * 4), bias = gpu.alloc_buffer(E * 4), x = gpu.alloc_buffer(K * 4), scores = gpu.alloc_buffer(E * 4),
+           counter = gpu.alloc_buffer(4), ids = gpu.alloc_buffer(2 * top * 4), wts = gpu.alloc_buffer(2 * top * 4);
+    float *r = (float *)router.cpu, *b = (float *)bias.cpu, *xv = (float *)x.cpu;
+    for (uint32_t i = 0; i < K; i++) xv[i] = nd(rng);
+    for (uint32_t e = 0; e < E; e++) {
+        for (uint32_t i = 0; i < K; i++) r[e * K + i] = e % 16 == 9 ? r[(e - 8) * K + i] : 0.3f * nd(rng);
+        b[e] = e % 16 == 9 ? b[e - 8] : e % 16 == 1 && e < 32 ? 1.0f : 0.05f * nd(rng);
+    }
+    std::vector<double> s(E), v(E);
+    for (uint32_t e = 0; e < E; e++) {
+        float d = 0;
+        for (uint32_t i = 0; i < K; i++) d += r[e * K + i] * xv[i];
+        s[e] = 1.0f / (1.0f + std::exp(-d));
+    }
+    std::vector<int> order(E);
+    std::iota(order.begin(), order.end(), 0);
+    std::stable_sort(order.begin(), order.end(), [&](int a, int c) { return (float)s[a] + b[a] > (float)s[c] + b[c]; });
+    bool tie_in_top = false;
+    for (uint32_t t = 0; t + 1 < top; t++) tie_in_top = tie_in_top || ((float)s[order[t]] + b[order[t]] == (float)s[order[t + 1]] + b[order[t + 1]]);
+    if (!tie_in_top) M5E_FAIL("moe_route test: no tie among the selected experts; change the seed");
+    double wsum = 0;
+    for (uint32_t t = 0; t < top; t++) wsum += s[order[t]];
+    memset(counter.cpu, 0, 4);
+    struct {
+        uint32_t experts, k, top_k;
+        float scale;
+    } p{E, K, top, 8.0f};
+    gpu.begin();
+    for (uint32_t rep = 0; rep < 2; rep++) {
+        gpu.dispatch("moe_route", E / 8, 1, 256, {router.addr, bias.addr, x.addr, scores.addr, counter.addr, ids.addr + rep * top * 4, wts.addr + rep * top * 4}, &p,
+                     sizeof(p));
+        gpu.barrier();
+    }
+    gpu.end_and_wait();
+    double err = 0;
+    for (uint32_t rep = 0; rep < 2; rep++)
+        for (uint32_t t = 0; t < top; t++) {
+            if (((uint32_t *)ids.cpu)[rep * top + t] != (uint32_t)order[t]) return 1.0;
+            const double want = s[order[t]] / wsum * 8.0;
+            err = std::max(err, std::fabs(((float *)wts.cpu)[rep * top + t] - want) / want);
+        }
+    return *(uint32_t *)counter.cpu == 0 ? err : 1.0;
 }
 
 double test_deltanet(Gpu &gpu, int steps, bool tiled, uint32_t nb = 1) {
@@ -571,6 +620,7 @@ int main(int argc, char **argv) {
         {"gemm_q4 vs float act 96x320x5120 norm", 2e-2, [](Gpu &g) { return test_gemm_q4(g, 96, 320, 5120, true, false, false); }},
         {"moe NVFP4 gate_up+down, 8 of 16 experts", 1e-5, [](Gpu &g) { return test_moe(g, false); }},
         {"moe MXFP8 gate_up+down, 8 of 16 experts", 1e-5, [](Gpu &g) { return test_moe(g, true); }},
+        {"moe_route 8 of 128 with ties, twice", 1e-6, [](Gpu &g) { return test_moe_route(g); }},
         {"swiglu 17408 (partial group)", 1e-6, [](Gpu &g) { return test_swiglu(g, 17408 + 77); }},
         {"mtp_prep 5120", 1e-5, [](Gpu &g) { return test_mtp_prep(g, 5120); }},
         {"mtp_prep 3000 (strided tail)", 1e-5, [](Gpu &g) { return test_mtp_prep(g, 3000); }},

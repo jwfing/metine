@@ -43,36 +43,42 @@ constant float kE4M3[256] = {
 
 inline float e4m3(uint v) { return kE4M3[v]; }
 
-constant float kE2M1[16] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f, -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f};
+inline float4 fp4x4(uint v) {
+    const uint lo = (v & 0xfu) | (v & 0xf0u) << 12, hi = (v >> 8 & 0xfu) | (v >> 8 & 0xf0u) << 12;
+    const uint a = (lo & 0x70007u) << 9 | (lo & 0x80008u) << 12, b = (hi & 0x70007u) << 9 | (hi & 0x80008u) << 12;
+    return float4(float2(as_type<half2>(a)), float2(as_type<half2>(b)));
+}
+
+inline float4 fp8x4(uint v) {
+    const uint lo = (v & 0xffu) | (v & 0xff00u) << 8, hi = (v >> 16 & 0xffu) | (v >> 16 & 0xff00u) << 8;
+    const uint a = (lo & 0x7f007fu) << 7 | (lo & 0x800080u) << 8, b = (hi & 0x7f007fu) << 7 | (hi & 0x800080u) << 8;
+    return float4(float2(as_type<half2>(a)), float2(as_type<half2>(b)));
+}
 
 inline float block_dot(device const uchar *w, device const uchar *s, uint blk, bool mx, thread const float4 *x) {
     float d = 0;
     if (mx) {
-        device const uchar4 *q = (device const uchar4 *)(w + blk * 16);
-        for (uint i = 0; i < 4; i++) {
-            uchar4 v = q[i];
-            d += dot(float4(e4m3(v.x), e4m3(v.y), e4m3(v.z), e4m3(v.w)), x[i]);
-        }
-        return d * ldexp(1.0f, int(s[blk / 2]) - 127);
+        const uint4 q = *(device const uint4 *)(w + blk * 16);
+        for (uint i = 0; i < 4; i++) d += dot(fp8x4(q[i]), x[i]);
+        return d * 256.0f * ldexp(1.0f, int(s[blk / 2]) - 127);
     }
-    uint2 q = *(device const uint2 *)(w + blk * 8);
-    for (uint i = 0; i < 4; i++) {
-        uint v = (i < 2 ? q.x : q.y) >> (16 * (i % 2));
-        d += dot(float4(kE2M1[v & 15], kE2M1[(v >> 4) & 15], kE2M1[(v >> 8) & 15], kE2M1[(v >> 12) & 15]), x[i]);
-    }
-    return d * e4m3(s[blk]);
+    const uint2 q = *(device const uint2 *)(w + blk * 8);
+    for (uint i = 0; i < 4; i++) d += dot(fp4x4((i < 2 ? q.x : q.y) >> (16 * (i % 2))), x[i]);
+    return d * e4m3(s[blk]) * 16384.0f;
 }
 
-inline float row_dot(device const uchar *w, device const uchar *s, ulong row, constant MoeParams &p, device const float *x, uint lane) {
+inline float lane_dot(device const uchar *w, device const uchar *s, ulong row, constant MoeParams &p, device const float *x, uint li) {
     const uint blocks = p.k / 16, wbytes = p.mx ? p.k : p.k / 2, sbytes = p.mx ? p.k / 32 : p.k / 16;
     device const uchar *wr = w + row * wbytes, *sr = s + row * sbytes;
     float acc = 0;
-    for (uint b = lane; b < blocks; b += 32) {
+    for (uint b = li; b < blocks; b += 8) {
         float4 xv[4];
         for (uint i = 0; i < 4; i++) xv[i] = ((device const float4 *)(x + b * 16))[i];
         acc += block_dot(wr, sr, b, p.mx, xv);
     }
-    return acc;
+    acc += simd_shuffle_xor(acc, 4);
+    acc += simd_shuffle_xor(acc, 2);
+    return acc + simd_shuffle_xor(acc, 1);
 }
 
 inline float softcap(float v, float c) { return precise::tanh(v / c) * c; }
@@ -85,12 +91,8 @@ kernel void moe_gate_up(device const uchar *w [[buffer(0)]], device const uchar 
     const uint j0 = (tg.x * nsg + sg) * 2, slot = tg.y;
     if (j0 >= p.rows) return;
     const uint e = ids[slot];
-    const float f = p.mx ? 1.0f : factor[e];
-    for (uint j = j0; j < min(j0 + 2, p.rows); j++) {
-        const ulong base = (ulong)e * p.expert_rows + 2 * j;
-        float g = simd_sum(row_dot(w, s, base, p, x, lane)) * f, u = simd_sum(row_dot(w, s, base + 1, p, x, lane)) * f;
-        if (lane == 0) act[slot * p.rows + j] = softcap(g, p.gate_cap) / (1.0f + exp(-g)) * softcap(u, p.up_cap);
-    }
+    const float v = lane_dot(w, s, (ulong)e * p.expert_rows + 2 * j0 + lane / 8, p, x, lane % 8) * (p.mx ? 1.0f : factor[e]), u = simd_shuffle_down(v, 8);
+    if (lane % 16 == 0) act[slot * p.rows + j0 + lane / 16] = softcap(v, p.gate_cap) / (1.0f + exp(-v)) * softcap(u, p.up_cap);
 }
 
 kernel void moe_down(device const uchar *w [[buffer(0)]], device const uchar *s [[buffer(1)]], device const float *factor [[buffer(2)]],
@@ -99,13 +101,63 @@ kernel void moe_down(device const uchar *w [[buffer(0)]], device const uchar *s 
                      uint sg [[simdgroup_index_in_threadgroup]], uint nsg [[simdgroups_per_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
     const uint r0 = (tg * nsg + sg) * 4;
     if (r0 >= p.rows) return;
-    for (uint r = r0; r < min(r0 + 4, p.rows); r++) {
-        float acc = 0;
-        for (uint slot = 0; slot < p.top_k; slot++) {
-            const uint e = ids[slot];
-            acc += weights[slot] * (p.mx ? 1.0f : factor[e]) * row_dot(w, s, (ulong)e * p.expert_rows + r, p, act + slot * p.k, lane);
-        }
-        acc = simd_sum(acc);
-        if (lane == 0) y[r] = acc;
+    float acc = 0;
+    for (uint slot = 0; slot < p.top_k; slot++) {
+        const uint e = ids[slot];
+        acc += weights[slot] * (p.mx ? 1.0f : factor[e]) * lane_dot(w, s, (ulong)e * p.expert_rows + r0 + lane / 8, p, act + slot * p.k, lane % 8);
     }
+    if (lane % 8 == 0) y[r0 + lane / 8] = acc;
+}
+
+struct RouteParams {
+    uint experts, k, top_k;
+    float scale;
+};
+
+kernel void moe_route(device const float *router [[buffer(0)]], device const float *bias [[buffer(1)]], device const float *x [[buffer(2)]],
+                      device atomic_uint *scores [[buffer(3)]], device atomic_uint *counter [[buffer(4)]], device uint *ids [[buffer(5)]],
+                      device float *weights [[buffer(6)]], constant RouteParams &p [[buffer(7)]], uint tg [[threadgroup_position_in_grid]],
+                      uint ntg [[threadgroups_per_grid]], uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+                      uint nsg [[simdgroups_per_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    const uint e = tg * nsg + sg;
+    if (e < p.experts) {
+        device const float4 *w = (device const float4 *)(router + (ulong)e * p.k), *xv = (device const float4 *)x;
+        float acc = 0;
+        for (uint i = lane; i < p.k / 4; i += 32) acc += dot(w[i], xv[i]);
+        acc = simd_sum(acc);
+        if (lane == 0) atomic_store_explicit(scores + e, as_type<uint>(1.0f / (1.0f + exp(-acc))), memory_order_relaxed);
+    }
+    threadgroup bool last[1];
+    threadgroup_barrier(mem_flags::mem_device);
+    if (tid == 0) {
+        atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+        last[0] = atomic_fetch_add_explicit(counter, 1, memory_order_relaxed) == ntg - 1;
+        atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (!last[0] || sg != 0) return;
+    float s[8], v[8];
+    for (uint j = 0; j < 8; j++) {
+        const uint i = lane + 32 * j;
+        s[j] = i < p.experts ? as_type<float>(atomic_load_explicit(scores + i, memory_order_relaxed)) : 0.0f;
+        v[j] = i < p.experts ? s[j] + bias[i] : -INFINITY;
+    }
+    float wsum = 0, picked = 0;
+    for (uint t = 0; t < p.top_k; t++) {
+        float best = -INFINITY;
+        uint bi = 0xffffffffu;
+        for (uint j = 0; j < 8; j++)
+            if (v[j] > best) best = v[j], bi = lane + 32 * j;
+        const float m = simd_max(best);
+        const uint sel = simd_min(best == m ? bi : 0xffffffffu);
+        float sv = 0;
+        for (uint j = 0; j < 8; j++)
+            if (lane + 32 * j == sel) sv = s[j], v[j] = -INFINITY;
+        sv = simd_sum(sv);
+        wsum += sv;
+        if (lane == t) picked = sv;
+        if (lane == 0) ids[t] = sel;
+    }
+    if (lane < p.top_k) weights[lane] = picked / (wsum + 1e-20f) * p.scale;
+    if (lane == 0) atomic_store_explicit(counter, 0u, memory_order_relaxed);
 }

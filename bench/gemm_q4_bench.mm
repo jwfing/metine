@@ -62,28 +62,35 @@ int main() {
         }
         printf("| from position 0 | %u | %.2f | %.3f |\n", M, best * 1e3, best * 16e3 / M);
     }
-    printf("\n| moe decode (8 of 128 experts) | format | gate_up us | down us | GB/s |\n|---|---|---|---|---|\n");
+    printf("\n| moe decode (8 of 128 experts, 20 calls cycling over all 128, barrier between calls) | format | gate_up us | down us | GB/s |\n|---|---|---|---|---|\n");
     for (uint32_t mx : {0u, 1u}) {
         const uint32_t E = 128, F = 1152, Hd = 2304, top = 8;
         const uint64_t gu_wb = mx ? Hd : Hd / 2, gu_sb = mx ? Hd / 32 : Hd / 16, dn_wb = mx ? F : F / 2, dn_sb = mx ? F / 32 : F / 16;
         GpuBuf w13 = gpu.alloc_buffer((uint64_t)E * 2 * F * gu_wb), s13 = gpu.alloc_buffer((uint64_t)E * 2 * F * gu_sb),
                w2 = gpu.alloc_buffer((uint64_t)E * Hd * dn_wb), s2 = gpu.alloc_buffer((uint64_t)E * Hd * dn_sb), fac = gpu.alloc_buffer(E * 4),
-               ids = gpu.alloc_buffer(top * 4), wts = gpu.alloc_buffer(top * 4), x = gpu.alloc_buffer(Hd * 4), act = gpu.alloc_buffer(top * F * 4),
+               ids = gpu.alloc_buffer(20 * top * 4), wts = gpu.alloc_buffer(top * 4), x = gpu.alloc_buffer(Hd * 4), act = gpu.alloc_buffer(top * F * 4),
                y = gpu.alloc_buffer(Hd * 4);
         for (GpuBuf *b : {&w13, &w2}) for (uint64_t i = 0; i < b->bytes; i++) b->cpu[i] = (uint8_t)(rng() & 0x77);
         for (GpuBuf *b : {&s13, &s2}) for (uint64_t i = 0; i < b->bytes; i++) b->cpu[i] = mx ? 124 : 0x38;
         for (uint32_t i = 0; i < E; i++) ((float *)fac.cpu)[i] = 0.01f;
-        for (uint32_t t = 0; t < top; t++) { ((uint32_t *)ids.cpu)[t] = t * 13 % E; ((float *)wts.cpu)[t] = 1.0f; }
+        for (uint32_t t = 0; t < 20 * top; t++) ((uint32_t *)ids.cpu)[t] = t * 13 % E;
+        for (uint32_t t = 0; t < top; t++) ((float *)wts.cpu)[t] = 1.0f;
         for (uint32_t i = 0; i < Hd; i++) ((float *)x.cpu)[i] = 0.01f * (float)(i % 97);
         struct { uint32_t rows, k, top_k, expert_rows; float gate_cap, up_cap; uint32_t mx; } pg{F, Hd, top, 2 * F, 4.0f, 25.0f, mx},
             pd{Hd, F, top, Hd, 4.0f, 25.0f, mx};
         double tg = 1e30, td = 1e30;
         for (int r = 0; r < 5; r++) {
             gpu.begin();
-            for (int i = 0; i < 20; i++) gpu.dispatch("moe_gate_up", (F + 3) / 4, top, 64, {w13.addr, s13.addr, fac.addr, ids.addr, x.addr, act.addr}, &pg, sizeof(pg));
+            for (int i = 0; i < 20; i++) {
+                gpu.dispatch("moe_gate_up", (F + 3) / 4, top, 64, {w13.addr, s13.addr, fac.addr, ids.addr + i * top * 4, x.addr, act.addr}, &pg, sizeof(pg));
+                gpu.barrier();
+            }
             tg = std::min(tg, gpu.end_and_wait() / 20);
             gpu.begin();
-            for (int i = 0; i < 20; i++) gpu.dispatch("moe_down", (Hd + 7) / 8, 1, 64, {w2.addr, s2.addr, fac.addr, ids.addr, wts.addr, act.addr, y.addr}, &pd, sizeof(pd));
+            for (int i = 0; i < 20; i++) {
+                gpu.dispatch("moe_down", (Hd + 7) / 8, 1, 64, {w2.addr, s2.addr, fac.addr, ids.addr + i * top * 4, wts.addr, act.addr, y.addr}, &pd, sizeof(pd));
+                gpu.barrier();
+            }
             td = std::min(td, gpu.end_and_wait() / 20);
         }
         double bytes = (double)top * (2 * F * (gu_wb + gu_sb) + Hd * (dn_wb + dn_sb));

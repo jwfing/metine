@@ -40,6 +40,7 @@ struct InklingRef {
 
     explicit InklingRef(const std::string &path);
     std::vector<float> forward(int32_t token, std::vector<float> *visit_out = nullptr);
+    void moe(const Layer &L, const float *mn, float *f) const;
     std::vector<float> visit(int li, int vi, const std::vector<float> &h, std::vector<std::vector<float>> &blocks,
                              const float *msgs);
 };
