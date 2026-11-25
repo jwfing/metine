@@ -339,7 +339,8 @@ double test_attention(Gpu &gpu, int steps) {
     struct {
         uint32_t hq, hkv, rope_dims, pos, max_ctx, n_chunks;
         float eps, theta, scale;
-    } p{Hq, Hkv, R, 0, MAXC, MAXC / CH, 1e-6f, 1e7f, 1.0f / 16.0f};
+        uint32_t stride, rows;
+    } p{Hq, Hkv, R, 0, MAXC, MAXC / CH, 1e-6f, 1e7f, 1.0f / 16.0f, 0, 0};
     std::mt19937 rng(5);
     std::normal_distribution<float> nd(0.f, 1.f);
     GpuBuf in = gpu.alloc_buffer(IN * 4), qn = gpu.alloc_buffer(D * 4), kn = gpu.alloc_buffer(D * 4),
@@ -369,6 +370,47 @@ double test_attention(Gpu &gpu, int steps) {
         worst = std::max(worst, max_rel_err((const float *)out.cpu, ref));
     }
     return worst;
+}
+
+double test_attn_prefill(Gpu &gpu, int prior, uint32_t M) {
+    const int Hq = 24, Hkv = 4, D = 256, R = 64, IN = Hq * 2 * D + 2 * Hkv * D, MAXC = 1024, CH = 256;
+    struct {
+        uint32_t hq, hkv, rope_dims, pos, max_ctx, n_chunks;
+        float eps, theta, scale;
+        uint32_t stride, rows;
+    } p{Hq, Hkv, R, 0, MAXC, MAXC / CH, 1e-6f, 1e7f, 1.0f / 16.0f, (uint32_t)IN, M};
+    std::mt19937 rng(31);
+    std::normal_distribution<float> nd(0.f, 1.f);
+    const int T = prior + (int)M;
+    GpuBuf in = gpu.alloc_buffer((uint64_t)T * IN * 4), qn = gpu.alloc_buffer(D * 4), kn = gpu.alloc_buffer(D * 4),
+           q = gpu.alloc_buffer((uint64_t)M * Hq * D * 4), kc = gpu.alloc_buffer((uint64_t)Hkv * MAXC * D * 2),
+           vc = gpu.alloc_buffer((uint64_t)Hkv * MAXC * D * 2), out = gpu.alloc_buffer((uint64_t)M * Hq * D * 4);
+    float *f = (float *)in.cpu;
+    for (uint64_t i = 0; i < (uint64_t)T * IN; i++) f[i] = 2.0f * nd(rng);
+    std::vector<float> qnf(D), knf(D), ref((size_t)M * Hq * D), rk, rv, tmp((size_t)Hq * D);
+    for (int i = 0; i < D; i++) {
+        qnf[i] = ((float *)qn.cpu)[i] = 1.0f + 0.2f * nd(rng);
+        knf[i] = ((float *)kn.cpu)[i] = 1.0f + 0.2f * nd(rng);
+    }
+    AttnDims dims{Hq, Hkv, D, R, p.eps, p.theta};
+    for (int t = 0; t < T; t++) {
+        attention_step(dims, f + (size_t)t * IN, qnf.data(), knf.data(), rk, rv, t, tmp.data());
+        if (t >= prior) std::copy(tmp.begin(), tmp.end(), ref.begin() + (size_t)(t - prior) * Hq * D);
+    }
+    gpu.begin();
+    if (prior > 0) {
+        p.pos = 0;
+        gpu.dispatch("attn_prep", Hq + Hkv, (uint32_t)prior, D, {in.addr, qn.addr, kn.addr, q.addr, kc.addr, vc.addr}, &p, sizeof(p));
+        gpu.barrier();
+    }
+    p.pos = (uint32_t)prior;
+    gpu.dispatch("attn_prep", Hq + Hkv, M, D, {in.addr + (uint64_t)prior * IN * 4, qn.addr, kn.addr, q.addr, kc.addr, vc.addr}, &p,
+                 sizeof(p));
+    gpu.barrier();
+    gpu.dispatch("attn_prefill", Hq, (M + 15) / 16, 128, {q.addr, kc.addr, vc.addr, in.addr + (uint64_t)prior * IN * 4, out.addr}, &p,
+                 sizeof(p));
+    gpu.end_and_wait();
+    return max_rel_err((const float *)out.cpu, ref);
 }
 
 double test_topk(Gpu &gpu, uint32_t k, float presence, float repetition) {
@@ -461,6 +503,8 @@ int main(int argc, char **argv) {
         {"deltanet_fused 8 tokens/call x2 tiled", 1e-5, [](Gpu &g) { return test_deltanet(g, 2, true, 8); }},
         {"deltanet_fused x6 tiled heads", 1e-5, [](Gpu &g) { return test_deltanet(g, 6, true); }},
         {"attention prep+partial+combine x300", 2e-3, [](Gpu &g) { return test_attention(g, 300); }},
+        {"attn_prefill 37 rows from position 0", 2e-3, [](Gpu &g) { return test_attn_prefill(g, 0, 37); }},
+        {"attn_prefill 300 rows after 290 cached", 2e-3, [](Gpu &g) { return test_attn_prefill(g, 290, 300); }},
         {"penalty+topk k=20 (ties, seen)", 0, [](Gpu &g) { return test_topk(g, 20, 1.5f, 1.1f); }},
         {"penalty+topk k=32 no penalty", 0, [](Gpu &g) { return test_topk(g, 32, 0.0f, 1.0f); }},
         {"penalty+topk+argmax k=1", 0, [](Gpu &g) { return test_topk(g, 1, 1.5f, 1.0f); }},

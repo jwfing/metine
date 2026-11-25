@@ -39,5 +39,28 @@ int main() {
         double tops = 2.0 * s.m * s.n * (double)s.k / best / 1e12;
         printf("| %s | %d | %d | %d | %.1f | %.1f | %.0f%% |\n", s.name, s.m, s.n, s.k, tops, s.peak, 100 * tops / s.peak);
     }
+    printf("\n| attention prefill | rows | ms per layer | ms per token (16 layers) |\n|---|---|---|---|\n");
+    for (uint32_t M : {512u, 2048u}) {
+        const uint32_t Hq = 24, Hkv = 4, D = 256, IN = Hq * 2 * D + 2 * Hkv * D, MAXC = 4096;
+        GpuBuf in = gpu.alloc_buffer((uint64_t)M * IN * 4), nw = gpu.alloc_buffer(D * 4), q = gpu.alloc_buffer((uint64_t)M * Hq * D * 4),
+               kc = gpu.alloc_buffer((uint64_t)Hkv * MAXC * D * 2), vc = gpu.alloc_buffer((uint64_t)Hkv * MAXC * D * 2),
+               out = gpu.alloc_buffer((uint64_t)M * Hq * D * 4);
+        for (uint64_t i = 0; i < (uint64_t)M * IN; i++) ((float *)in.cpu)[i] = (float)(rng() % 2001) / 1000.0f - 1.0f;
+        for (uint32_t i = 0; i < D; i++) ((float *)nw.cpu)[i] = 1.0f;
+        struct {
+            uint32_t hq, hkv, rope_dims, pos, max_ctx, n_chunks;
+            float eps, theta, scale;
+            uint32_t stride, rows;
+        } p{Hq, Hkv, 64, 0, MAXC, MAXC / 256, 1e-6f, 1e7f, 1.0f / 16.0f, IN, M};
+        double best = 1e30;
+        for (int r = 0; r < 3; r++) {
+            gpu.begin();
+            gpu.dispatch("attn_prep", Hq + Hkv, M, D, {in.addr, nw.addr, nw.addr, q.addr, kc.addr, vc.addr}, &p, sizeof(p));
+            gpu.barrier();
+            gpu.dispatch("attn_prefill", Hq, (M + 15) / 16, 128, {q.addr, kc.addr, vc.addr, in.addr, out.addr}, &p, sizeof(p));
+            best = std::min(best, gpu.end_and_wait());
+        }
+        printf("| from position 0 | %u | %.2f | %.3f |\n", M, best * 1e3, best * 16e3 / M);
+    }
     return 0;
 }

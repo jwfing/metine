@@ -28,6 +28,7 @@ struct DeltaNetParams {
 struct AttnParams {
     uint32_t hq, hkv, rope_dims, pos, max_ctx, n_chunks;
     float eps, theta, scale;
+    uint32_t stride, rows;
 };
 
 struct EmbedParams {
@@ -282,7 +283,7 @@ void QwenGpu::encode_layer(Layer &L, uint64_t xa, uint32_t p, uint32_t nb) {
         const uint64_t qs = (uint64_t)c.heads * c.head_dim * 4, ps = (uint64_t)c.heads * (max_ctx / kChunk) * (c.head_dim + 2) * 4;
         for (uint32_t b = 0; b < nb; b++) {
             AttnParams ap{(uint32_t)c.heads, (uint32_t)c.kv_heads, (uint32_t)c.rope_dims, p + b, max_ctx,
-                          max_ctx / kChunk, c.eps, c.rope_theta, 1.0f / std::sqrt((float)c.head_dim)};
+                          max_ctx / kChunk, c.eps, c.rope_theta, 1.0f / std::sqrt((float)c.head_dim), 0, 0};
             gpu.dispatch("attn_prep", c.heads + c.kv_heads, 1, c.head_dim,
                          {proj.addr + (uint64_t)b * stride * 4, gpu.addr(*L.q_norm), gpu.addr(*L.k_norm), q.addr + b * qs,
                           L.kcache.addr, L.vcache.addr},
@@ -291,14 +292,14 @@ void QwenGpu::encode_layer(Layer &L, uint64_t xa, uint32_t p, uint32_t nb) {
         gpu.barrier();
         for (uint32_t b = 0; b < nb; b++) {
             AttnParams ap{(uint32_t)c.heads, (uint32_t)c.kv_heads, (uint32_t)c.rope_dims, p + b, max_ctx,
-                          max_ctx / kChunk, c.eps, c.rope_theta, 1.0f / std::sqrt((float)c.head_dim)};
+                          max_ctx / kChunk, c.eps, c.rope_theta, 1.0f / std::sqrt((float)c.head_dim), 0, 0};
             gpu.dispatch("attn_partial", c.kv_heads, (p + b + kChunk) / kChunk, 128,
                          {q.addr + b * qs, L.kcache.addr, L.vcache.addr, part.addr + b * ps}, &ap, sizeof(ap));
         }
         gpu.barrier();
         for (uint32_t b = 0; b < nb; b++) {
             AttnParams ap{(uint32_t)c.heads, (uint32_t)c.kv_heads, (uint32_t)c.rope_dims, p + b, max_ctx,
-                          max_ctx / kChunk, c.eps, c.rope_theta, 1.0f / std::sqrt((float)c.head_dim)};
+                          max_ctx / kChunk, c.eps, c.rope_theta, 1.0f / std::sqrt((float)c.head_dim), 0, 0};
             gpu.dispatch("attn_combine", c.heads, 1, c.head_dim,
                          {part.addr + b * ps, proj.addr + (uint64_t)b * stride * 4, att.addr + b * qs}, &ap, sizeof(ap));
         }
