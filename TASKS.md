@@ -46,7 +46,7 @@
 
 ## M2 Qwen 解码（GPU）
 
-- [ ] T2.1 `.m5w` 权重格式与 `m5e convert`，转换后输出与 T1.4 一致。
+- [x] T2.1 `.m5w` 权重格式与 `m5e convert`，转换后输出与 T1.4 一致。
 - [ ] T2.2 4-bit GEMV 内核，带宽利用率 ≥ T0.5 峰值 90%。
 - [ ] T2.3 FFN 融合内核（gate/up 一次读，SiLU 在累加器上）。
 - [ ] T2.4 DeltaNet 解码内核。

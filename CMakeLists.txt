@@ -52,7 +52,7 @@ target_compile_definitions(dispatch_bench PRIVATE DISPATCH_METALLIB="${CMAKE_BIN
 target_link_libraries(dispatch_bench "-framework Metal" "-framework Foundation")
 
 add_executable(m5e src/main.cpp src/json.cpp src/weights.cpp src/dequant.cpp src/tokenizer.mm src/chat.cpp
-  src/qwen_ref.cpp src/sampler.cpp)
+  src/qwen_ref.cpp src/sampler.cpp src/convert.cpp)
 set_source_files_properties(src/tokenizer.mm PROPERTIES COMPILE_OPTIONS -fobjc-arc)
 target_link_libraries(m5e "-framework Foundation" "-framework Accelerate")
 add_executable(dequant_dump tests/dequant_dump.cpp src/json.cpp src/weights.cpp src/dequant.cpp)

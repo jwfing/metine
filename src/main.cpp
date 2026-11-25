@@ -1,4 +1,5 @@
 #include "chat.h"
+#include "convert.h"
 #include "json.h"
 #include "log.h"
 #include "qwen_ref.h"
@@ -232,7 +233,8 @@ void usage() {
                     "  m5e info <model.gguf | model.safetensors | model_dir>\n"
                     "  m5e run -m <model_dir> -p <prompt> [--raw] [--no-think] [--effort xhigh|medium|low] [-n N]\n"
                     "          [--temp T] [--top-k K] [--top-p P] [--min-p P] [--presence X] [--repeat X] [--seed S]\n"
-                    "  m5e bench -m <model_dir> [-p N] [-n N]\n");
+                    "  m5e bench -m <model_dir> [-p N] [-n N]\n"
+                    "  m5e convert <mlx_model_dir> <out_dir>\n");
     exit(1);
 }
 
@@ -243,6 +245,10 @@ int main(int argc, char **argv) {
     std::string cmd = argv[1];
     if (cmd == "info" && argc == 3) return cmd_info(argv[2]);
     if (cmd == "run") return cmd_run(argc, argv);
+    if (cmd == "convert" && argc == 4) {
+        convert_qwen(argv[2], argv[3]);
+        return 0;
+    }
     if (cmd == "bench") return cmd_bench(argc, argv);
     usage();
 }
