@@ -2,6 +2,9 @@
 
 #include "log.h"
 
+#include <algorithm>
+#include <charconv>
+#include <cmath>
 #include <cstdlib>
 #include <fstream>
 #include <sstream>
@@ -226,4 +229,69 @@ Json json_parse_file(const std::string &path) {
     std::stringstream ss;
     ss << f.rdbuf();
     return json_parse(ss.str());
+}
+
+std::string json_dump(const Json &j, bool compact, bool sort_keys) {
+    const char *item = compact ? "," : ", ", *kv = compact ? ":" : ": ";
+    switch (j.kind) {
+    case Json::Null: return "null";
+    case Json::Bool: return j.b ? "true" : "false";
+    case Json::Number: {
+        if (j.is_int) return std::to_string(j.i);
+        if (j.d != j.d) return "NaN";
+        if (j.d == INFINITY || j.d == -INFINITY) return j.d > 0 ? "Infinity" : "-Infinity";
+        char buf[64];
+        const auto r = std::to_chars(buf, buf + sizeof(buf), j.d, std::chars_format::scientific);
+        const std::string sci(buf, r.ptr);
+        const size_t epos = sci.find('e');
+        const int exp = std::stoi(sci.substr(epos + 1));
+        if (exp < -4 || exp >= 16) return sci;
+        const bool neg = sci[0] == '-';
+        std::string digits;
+        for (size_t k = neg; k < epos; k++)
+            if (sci[k] != '.') digits += sci[k];
+        std::string out;
+        if (exp < 0) out = "0." + std::string((size_t)(-exp - 1), '0') + digits;
+        else if (digits.size() <= (size_t)exp + 1) out = digits + std::string((size_t)exp + 1 - digits.size(), '0') + ".0";
+        else out = digits.substr(0, (size_t)exp + 1) + "." + digits.substr((size_t)exp + 1);
+        return (neg ? "-" : "") + out;
+    }
+    case Json::String: {
+        std::string o = "\"";
+        for (unsigned char c : j.s) {
+            if (c == '"') o += "\\\"";
+            else if (c == '\\') o += "\\\\";
+            else if (c == '\n') o += "\\n";
+            else if (c == '\r') o += "\\r";
+            else if (c == '\t') o += "\\t";
+            else if (c == '\b') o += "\\b";
+            else if (c == '\f') o += "\\f";
+            else if (c < 0x20) {
+                char b[8];
+                snprintf(b, sizeof(b), "\\u%04x", c);
+                o += b;
+            } else o += (char)c;
+        }
+        return o + "\"";
+    }
+    case Json::Array: {
+        std::string o = "[";
+        for (size_t k = 0; k < j.arr.size(); k++) o += (k ? item : "") + json_dump(j.arr[k], compact, sort_keys);
+        return o + "]";
+    }
+    case Json::Object: {
+        std::vector<const std::pair<std::string, Json> *> kvs;
+        for (const auto &e : j.obj) kvs.push_back(&e);
+        if (sort_keys) std::stable_sort(kvs.begin(), kvs.end(), [](auto a, auto b) { return a->first < b->first; });
+        std::string o = "{";
+        for (size_t k = 0; k < kvs.size(); k++) {
+            Json key;
+            key.kind = Json::String;
+            key.s = kvs[k]->first;
+            o += (k ? item : "") + json_dump(key, compact, sort_keys) + kv + json_dump(kvs[k]->second, compact, sort_keys);
+        }
+        return o + "}";
+    }
+    }
+    M5E_FAIL("json: bad kind");
 }

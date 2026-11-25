@@ -154,7 +154,7 @@ int run_inkling(const Args &a, const std::string &dir) {
     const int n_max = (int)integer(a, "-n", "512", 1, 1 << 30);
     Tokenizer tok(dir + "/tokenizer.json");
     std::string text = a.get("-p", "");
-    if (!a.flags.count("--raw")) text = render_inkling_chat({{"user", text, ""}}, a.flags.count("--no-think") ? "none" : a.get("--effort", ""));
+    if (!a.flags.count("--raw")) text = render_inkling_chat({{"user", text, "", "", "", Json()}}, a.flags.count("--no-think") ? "none" : a.get("--effort", ""), Json());
     const std::vector<int32_t> prompt = tok.encode(text);
     if (prompt.empty()) M5E_FAIL("empty prompt");
     const std::set<int32_t> eos = eos_ids(dir);
@@ -224,7 +224,7 @@ int cmd_run(int argc, char **argv) {
         ChatOptions opt;
         opt.enable_thinking = think;
         opt.reasoning_effort = a.get("--effort", "xhigh");
-        text = render_qwen_chat({{"user", text, ""}}, opt);
+        text = render_qwen_chat({{"user", text, "", "", "", Json()}}, opt);
     }
     std::vector<int32_t> prompt = tok.encode(text);
     if (prompt.empty()) M5E_FAIL("empty prompt");

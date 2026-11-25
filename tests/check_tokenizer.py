@@ -91,6 +91,33 @@ if WHICH == "inkling":
                             {"role": "user", "content": "next"}], "reasoning_effort": "none"},
               {"messages": [{"role": "user", "content": "q"}, {"role": "assistant", "content": ""}], "reasoning_effort": "max"}]
 
+TOOLS = [{"type": "function", "function": {"name": "get_weather", "description": "Get the weather for a city",
+                                           "parameters": {"type": "object", "properties": {"city": {"type": "string", "description": "City name"},
+                                                                                         "days": {"type": "integer"}}, "required": ["city"]}}},
+         {"type": "function", "function": {"name": "add", "description": "Add two numbers — ü", "parameters": {"type": "object", "properties": {
+             "b": {"type": "number"}, "a": {"type": "number"}}}}}]
+call1 = {"id": "c1", "type": "function", "function": {"name": "get_weather", "arguments": {"city": "Paris", "days": 3}}}
+call2 = {"id": "c2", "type": "function", "function": {"name": "add", "arguments": {"b": 2.5, "a": 1}}}
+FLOATS = [100000.0, 0.0001, 1e16, 1.5e-7, -0.0, 123456789012345.6, 0.1, 2e-5, 1e15, 3.0]
+TOOLS[1]["function"]["parameters"]["properties"]["a"].update({"minimum": 0.0001, "maximum": 100000.0, "examples": FLOATS})
+tool_chats = [
+    [{"role": "user", "content": "Weather in Paris?"}],
+    [{"role": "system", "content": "Be brief."}, {"role": "user", "content": "Weather in Paris?"}],
+    [{"role": "user", "content": "Weather in Paris?"}, {"role": "assistant", "content": "", "tool_calls": [call1]},
+     {"role": "tool", "tool_call_id": "c1", "content": "sunny, 21 C"}],
+    [{"role": "user", "content": "Weather and a sum"}, {"role": "assistant", "content": "Let me check.", "reasoning_content": "two tools", "tool_calls": [call1, call2]},
+     {"role": "tool", "tool_call_id": "c1", "name": "get_weather", "content": "rain"}, {"role": "tool", "tool_call_id": "c2", "content": "3.5"},
+     {"role": "user", "content": "thanks"}],
+    [{"role": "user", "content": "floats"}, {"role": "assistant", "content": "", "tool_calls": [
+        {"id": "c3", "type": "function", "function": {"name": "add", "arguments": {"a": FLOATS, "b": 100000.0}}}]},
+     {"role": "tool", "tool_call_id": "c3", "content": "ok"}],
+]
+for m in tool_chats:
+    if WHICH == "inkling":
+        chats.append({"messages": m, "reasoning_effort": "low", "tools": TOOLS})
+    else:
+        chats.append({"messages": m, "enable_thinking": True, "reasoning_effort": "xhigh", "add_generation_prompt": True, "tools": TOOLS})
+
 req = {"tokenizer": str(MODEL / "tokenizer.json"), "template": WHICH, "cases": [{"text": t} for t in texts] + chats}
 out = subprocess.run([str(DUMP)], input=json.dumps(req).encode(), capture_output=True, check=True).stdout.decode()
 results = [json.loads(line) for line in out.split("\n") if line]
@@ -110,12 +137,12 @@ for case, res in zip(req["cases"], results):
         text = case["text"]
     else:
         if WHICH == "inkling":
-            text = tok.apply_chat_template(case["messages"], tokenize=False, reasoning_effort=case["reasoning_effort"])
+            text = tok.apply_chat_template(case["messages"], tokenize=False, reasoning_effort=case["reasoning_effort"], tools=case.get("tools"))
         else:
             text = tok.apply_chat_template(case["messages"], tokenize=False,
                                            add_generation_prompt=case["add_generation_prompt"],
                                            enable_thinking=case["enable_thinking"],
-                                           reasoning_effort=case["reasoning_effort"])
+                                           reasoning_effort=case["reasoning_effort"], tools=case.get("tools"))
         if res["rendered"] != text:
             print("FAIL chat render:", json.dumps(case)[:120], "\n  got", repr(res["rendered"][:200]),
                   "\n  ref", repr(text[:200]))

@@ -169,20 +169,34 @@ void chat(int fd, Engine &e, const Json &req, const std::map<std::string, std::s
     }
     std::vector<ChatMessage> msgs;
     for (const Json &m : req.at("messages").arr) {
-        const Json *rc = m.find("reasoning_content");
-        msgs.push_back({m.at("role").as_string(), text_of(m.at("content")), rc && rc->kind == Json::String ? rc->s : ""});
+        const Json *rc = m.find("reasoning_content"), *nm = m.find("name"), *tid = m.find("tool_call_id"), *tcs = m.find("tool_calls");
+        Json calls;
+        if (tcs && tcs->kind == Json::Array) {
+            calls = *tcs;
+            for (Json &tc : calls.arr)
+                for (auto &kv : tc.obj)
+                    if (kv.first == "function")
+                        for (auto &f : kv.second.obj)
+                            if (f.first == "arguments" && f.second.kind == Json::String) f.second = json_parse(f.second.s);
+        }
+        const Json *ct = m.find("content");
+        msgs.push_back({m.at("role").as_string(), ct ? text_of(*ct) : "", rc && rc->kind == Json::String ? rc->s : "", nm && nm->kind == Json::String ? nm->s : "",
+                        tid && tid->kind == Json::String ? tid->s : "", calls});
     }
+    const Json *tj = req.find("tools");
+    const Json tools = tj && tj->kind == Json::Array ? *tj : Json();
     const Json *ej = req.find("reasoning_effort");
     const std::string effort = ej && ej->kind == Json::String ? ej->s : "";
     std::string text;
     bool thinking = true;
     if (e.inkling) {
-        text = render_inkling_chat(msgs, effort);
+        text = render_inkling_chat(msgs, effort, tools);
     } else {
         ChatOptions opt;
         thinking = effort != "none";
         opt.enable_thinking = thinking;
         opt.reasoning_effort = effort.empty() || effort == "none" || effort == "high" ? "xhigh" : effort;
+        opt.tools = tools;
         text = render_qwen_chat(msgs, opt);
     }
     const std::vector<int32_t> prompt = e.tok->encode(text);
@@ -238,6 +252,72 @@ void chat(int fd, Engine &e, const Json &req, const std::map<std::string, std::s
     if (stream) alive = alive && send_all(fd, chunk("\"role\":\"assistant\"", ""));
     Split sp_out;
     sp_out.reasoning = !e.inkling && thinking;
+    bool tool_mode = false, header = false;
+    std::string tool_buf;
+    std::vector<std::pair<std::string, std::string>> calls;
+    auto try_json = [](const std::string &t, Json &out) {
+        m5e_throw = true;
+        try {
+            out = json_parse(t);
+        } catch (const M5eError &) {
+            m5e_throw = false;
+            return false;
+        }
+        m5e_throw = false;
+        return true;
+    };
+    auto param_type = [&](const std::string &fn, const std::string &param) -> std::string {
+        for (const Json &t : tools.arr) {
+            const Json *f = t.find("function");
+            const Json &d = f ? *f : t;
+            const Json *n = d.find("name"), *pp = d.find("parameters");
+            if (!n || n->kind != Json::String || n->s != fn || !pp) continue;
+            const Json *props = pp->find("properties"), *pr = props ? props->find(param) : nullptr, *ty = pr ? pr->find("type") : nullptr;
+            return ty && ty->kind == Json::String ? ty->s : "";
+        }
+        return "";
+    };
+    auto end_tool = [&]() {
+        bool ok = false;
+        if (e.inkling) {
+            Json j;
+            const Json *n = nullptr, *a = nullptr;
+            if (try_json(tool_buf, j) && j.kind == Json::Object && (n = j.find("name")) && n->kind == Json::String && (a = j.find("args")) && a->kind == Json::Object) {
+                calls.emplace_back(n->s, json_dump(*a, false, false));
+                ok = true;
+            }
+        } else {
+            const size_t f = tool_buf.find("<function="), fe = f == std::string::npos ? f : tool_buf.find('>', f);
+            if (fe != std::string::npos) {
+                const std::string fn = tool_buf.substr(f + 10, fe - f - 10);
+                Json args;
+                args.kind = Json::Object;
+                ok = true;
+                for (size_t p = tool_buf.find("<parameter=", fe); p != std::string::npos; p = tool_buf.find("<parameter=", p + 1)) {
+                    const size_t pe = tool_buf.find('>', p), ve = pe == std::string::npos ? pe : tool_buf.find("</parameter>", pe);
+                    if (ve == std::string::npos) {
+                        ok = false;
+                        break;
+                    }
+                    std::string v = tool_buf.substr(pe + 1, ve - pe - 1);
+                    if (!v.empty() && v.front() == '\n') v.erase(0, 1);
+                    if (!v.empty() && v.back() == '\n') v.pop_back();
+                    const std::string name = tool_buf.substr(p + 11, pe - p - 11);
+                    Json val;
+                    if (param_type(fn, name) == "string" || !try_json(v, val)) val.kind = Json::String, val.s = v;
+                    args.obj.emplace_back(name, val);
+                }
+                if (ok) calls.emplace_back(fn, json_dump(args, false, false));
+            }
+        }
+        if (!ok) {
+            M5E_LOG("serve: unparsable tool call kept as content: %s", tool_buf.c_str());
+            sp_out.content_text += tool_buf;
+            if (stream) alive = alive && send_all(fd, chunk("\"content\":" + jstr(tool_buf), ""));
+        }
+        tool_mode = false;
+        tool_buf.clear();
+    };
     std::string bytes;
     size_t sent = 0;
     int n_out = 0;
@@ -252,6 +332,11 @@ void chat(int fd, Engine &e, const Json &req, const std::map<std::string, std::s
         if (done <= sent) return;
         std::string piece = bytes.substr(sent, done - sent);
         sent = done;
+        if (tool_mode) {
+            tool_buf += piece;
+            return;
+        }
+        if (header) return;
         std::string &dst = sp_out.reasoning ? sp_out.reasoning_text : sp_out.content_text;
         if (!sp_out.reasoning && !sp_out.content_started) {
             const size_t b = piece.find_first_not_of("\n");
@@ -299,8 +384,12 @@ void chat(int fd, Engine &e, const Json &req, const std::map<std::string, std::s
         if (mk != e.markers.end()) {
             flush_text(true);
             const std::string &m = mk->second;
-            if (m == "<think>" || m == "<|content_thinking|>") sp_out.reasoning = true;
-            else if (m == "</think>" || m == "<|content_text|>") sp_out.reasoning = false;
+            if (m == "<think>" || m == "<|content_thinking|>") sp_out.reasoning = true, header = false;
+            else if (m == "</think>" || m == "<|content_text|>") sp_out.reasoning = false, header = false;
+            else if (m == "<|message_model|>") header = true;
+            else if (m == "<tool_call>" || m == "<|content_invoke_tool_json|>") tool_mode = true, header = false, tool_buf.clear();
+            else if (tool_mode && (m == "</tool_call>" || m == "<|end_message|>")) end_tool();
+            else if (m == "<|end_message|>") header = false;
         } else {
             e.tok->decode_append(tokid, bytes);
             flush_text(false);
@@ -308,19 +397,28 @@ void chat(int fd, Engine &e, const Json &req, const std::map<std::string, std::s
         if (e.inkling && n_out < max_tokens) next = e.ink->step(tokid);
     }
     flush_text(true);
+    if (tool_mode) end_tool();
+    if (!calls.empty() && finish == "stop") finish = "tool_calls";
     const double t1 = now();
     if (!alive) finish = "client disconnected";
     M5E_LOG("serve: %s prompt %zu tokens, %d generated in %.2f s, finish %s", e.name.c_str(), prompt.size(), n_out, t1 - t0, finish.c_str());
     if (!alive) return;
     const std::string usage = "{\"prompt_tokens\":" + std::to_string(prompt.size()) + ",\"completion_tokens\":" + std::to_string(n_out) +
                               ",\"total_tokens\":" + std::to_string(prompt.size() + n_out) + "}";
+    std::string calls_json = "[";
+    for (size_t k = 0; k < calls.size(); k++)
+        calls_json += std::string(k ? "," : "") + "{" + (stream ? "\"index\":" + std::to_string(k) + "," : "") + "\"id\":\"call_" + id.substr(9) + "_" +
+                      std::to_string(k) + "\",\"type\":\"function\",\"function\":{\"name\":" + jstr(calls[k].first) + ",\"arguments\":" + jstr(calls[k].second) + "}}";
+    calls_json += "]";
     if (stream) {
+        if (!calls.empty()) send_all(fd, chunk("\"tool_calls\":" + calls_json, ""));
         send_all(fd, chunk("", finish));
         send_all(fd, "data: [DONE]\n\n");
         return;
     }
-    std::string msg = "{\"role\":\"assistant\",\"content\":" + jstr(sp_out.content_text);
+    std::string msg = "{\"role\":\"assistant\",\"content\":" + (calls.empty() || !sp_out.content_text.empty() ? jstr(sp_out.content_text) : "null");
     if (!sp_out.reasoning_text.empty()) msg += ",\"reasoning_content\":" + jstr(sp_out.reasoning_text);
+    if (!calls.empty()) msg += ",\"tool_calls\":" + calls_json;
     msg += "}";
     reply(fd, 200,
           "{\"id\":\"" + id + "\",\"object\":\"chat.completion\",\"created\":" + created + ",\"model\":" + jstr(e.name) + ",\"choices\":[{\"index\":0,\"message\":" +

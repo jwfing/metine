@@ -32,18 +32,22 @@ int main() {
         } else {
             std::vector<ChatMessage> msgs;
             for (const Json &m : c.at("messages").arr) {
-                const Json *r = m.find("reasoning_content");
-                msgs.push_back({m.at("role").as_string(), m.at("content").as_string(), r ? r->as_string() : ""});
+                const Json *r = m.find("reasoning_content"), *n = m.find("name"), *id = m.find("tool_call_id"), *tc = m.find("tool_calls");
+                const Json &ct = m.at("content");
+                msgs.push_back({m.at("role").as_string(), ct.kind == Json::Null ? "" : ct.as_string(), r ? r->as_string() : "", n ? n->as_string() : "",
+                                id ? id->as_string() : "", tc ? *tc : Json()});
             }
             const Json *tpl = req.find("template");
             if (tpl && tpl->as_string() == "inkling") {
                 const Json *e = c.find("reasoning_effort");
-                text = render_inkling_chat(msgs, e && e->kind == Json::String ? e->as_string() : "");
+                const Json *tools = c.find("tools");
+                text = render_inkling_chat(msgs, e && e->kind == Json::String ? e->as_string() : "", tools ? *tools : Json());
             } else {
                 ChatOptions opt;
                 opt.enable_thinking = c.at("enable_thinking").b;
                 opt.reasoning_effort = c.at("reasoning_effort").as_string();
                 opt.add_generation_prompt = c.at("add_generation_prompt").b;
+                if (const Json *tools = c.find("tools")) opt.tools = *tools;
                 text = render_qwen_chat(msgs, opt);
             }
         }

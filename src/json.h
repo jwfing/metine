@@ -25,3 +25,4 @@ struct Json {
 
 Json json_parse(std::string_view text);
 Json json_parse_file(const std::string &path);
+std::string json_dump(const Json &j, bool compact, bool sort_keys);

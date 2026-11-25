@@ -40,7 +40,7 @@ int main(int argc, char **argv) {
     int n_step = 0, n_draft = 0;
     for (const auto &pr : kPrompts) {
         int cls = std::string(pr[0]) == "code" ? 0 : 1;
-        std::vector<int32_t> prompt = tok.encode(render_qwen_chat({{"user", pr[1], ""}}, ChatOptions{false, "xhigh", true}));
+        std::vector<int32_t> prompt = tok.encode(render_qwen_chat({{"user", pr[1], "", "", "", Json()}}, ChatOptions{false, "xhigh", true, Json()}));
         auto m = std::make_unique<QwenGpu>(dir, 4096);
         for (size_t i = 0; i + 1 < prompt.size(); i++) m->forward(prompt[i], nullptr, prompt[i + 1]);
         std::vector<int32_t> gen;

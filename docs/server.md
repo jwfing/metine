@@ -45,3 +45,20 @@ m5e serve --models inkling=models/inkling-2-mini-m5w,qwen=models/qwen3.8-27b-m5w
 | 加载后 GPU 内存（ctx 8192） | Inkling 18.08 / 18.09 / 18.10 GB，Qwen 16.71 / 16.71 / 16.72 GB |
 
 每次切换仍多约 0.01 GB，原因未定位（推测是设备级的管线与着色器缓存），测试的门限是同一模型几次加载之间相差 < 0.05 GB、单个模型 ≤ 24 GB。
+
+## 工具调用（T7.3）
+
+请求里的 `tools`（OpenAI 格式）与消息里的 `tool_calls`（`arguments` 为 JSON 字符串，服务端解析成对象；解析失败回 400）、`role: "tool"`（`tool_call_id`、`name`）按各模型的 `chat_template.jinja` 渲染：
+
+- Qwen：工具定义按 `tojson`（默认分隔符、不排序、非 ASCII 原样）列在系统段的 `<tools>` 里，后接模板里的格式说明；助手的调用写成 `<tool_call>\n<function=名>\n<parameter=参>\n值\n</parameter>\n</function>\n</tool_call>`（值是字符串原样，否则 `tojson`）；连续的工具结果合进一条 user 消息，各自包在 `<tool_response>` 里。
+- Inkling：开头一条 `<|message_system|>tool_declare<|content_xml|>`，内容是各工具 `{description, name, parameters, type}` 的紧凑、递归排序 JSON；工具结果的头是 `<|message_tool|>` 加函数名（取 `name`，没有时按 `tool_call_id` 找助手消息里的调用）；助手的调用写成 `<|message_model|>名<|content_invoke_tool_json|>{"name":…,"args":{…}}<|end_message|>`（参数按键排序、值紧凑）。
+
+JSON 序列化用新加的 `json_dump`（紧凑或默认分隔符、可递归排序键，与 Python `json.dumps(ensure_ascii=False)` 一致）。`tests/check_tokenizer.py` 加了 4 组带工具的对话（只问、带 system、一次调用加结果、带思考与内容的两次调用加两条结果再提问），Qwen 14 组、Inkling 18 组对话与 transformers 的 `apply_chat_template(tools=…)` 逐字一致，编码逐 token 一致。
+
+输出解析：
+- Qwen：`<tool_call>` 与 `</tool_call>` 之间的文字不作正文，解析出函数名与各参数；参数在工具 schema 里声明为 string 时保留字符串，否则按 JSON 解析，解析不了按字符串。
+- Inkling：`<|message_model|>` 之后、内容标记之前的头部文字不输出；`<|content_invoke_tool_json|>` 到 `<|end_message|>` 之间按 JSON 解析出 `name` 与 `args`。
+- 解析不了的调用文字记日志并原样放回正文，不丢弃。
+- 回复：`message.tool_calls`（`id`、`type: function`、`function.name`、`function.arguments` 为 JSON 字符串），有调用且无正文时 `content` 为 null，`finish_reason` 为 `tool_calls`；流式在结束块之前发一个带全部 `tool_calls` 的增量（带 `index`）。
+
+`tests/check_server.py` 对两个模型：贪心问巴黎天气，得到 `get_weather({"city": "Paris"})`、`finish_reason: tool_calls`；流式得到同样的调用；把调用与工具结果（“Sunny, 21 degrees Celsius”）送回后，回答里含 21，`finish_reason: stop`。全部通过。

@@ -68,6 +68,28 @@ try:
         check(f"{model}: usage counts", r["usage"]["completion_tokens"] > 0 and r["usage"]["prompt_tokens"] > 0)
         c, rs, fin = stream(body)
         check(f"{model}: streamed deltas equal the non-stream message", c == msg["content"] and rs == msg.get("reasoning_content", "") and fin == "stop")
+    tools = [{"type": "function", "function": {"name": "get_weather", "description": "Get the current weather for a city",
+                                               "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}}]
+    for model in ["inkling", "qwen"]:
+        msgs = [{"role": "user", "content": "What is the weather in Paris right now? Use the tool."}]
+        body = {"model": model, "messages": msgs, "tools": tools, "temperature": 0, "max_tokens": 800, "reasoning_effort": "low"}
+        status, text = post(body)
+        r = json.loads(text)
+        ch = r["choices"][0]
+        calls = ch["message"].get("tool_calls") or []
+        args = json.loads(calls[0]["function"]["arguments"]) if calls else {}
+        check(f"{model}: tool call parsed", status == 200 and ch["finish_reason"] == "tool_calls" and calls and calls[0]["function"]["name"] == "get_weather"
+              and args.get("city") == "Paris", json.dumps(calls)[:160])
+        st = urllib.request.urlopen(urllib.request.Request(URL + "/v1/chat/completions", data=json.dumps(dict(body, stream=True)).encode(), method="POST")).read().decode()
+        streamed = [c for line in st.split("\n") if line.startswith("data: {") for c in json.loads(line[6:])["choices"][0]["delta"].get("tool_calls", [])]
+        check(f"{model}: streamed tool call equals the non-stream one", [c["function"] for c in streamed] == [c["function"] for c in calls])
+        if calls:
+            follow = msgs + [{"role": "assistant", "content": ch["message"]["content"], "tool_calls": calls},
+                             {"role": "tool", "tool_call_id": calls[0]["id"], "name": "get_weather", "content": "Sunny, 21 degrees Celsius"}]
+            status, text = post(dict(body, messages=follow))
+            r = json.loads(text)
+            check(f"{model}: answer after the tool result", status == 200 and r["choices"][0]["finish_reason"] == "stop" and "21" in (r["choices"][0]["message"]["content"] or ""),
+                  repr((r["choices"][0]["message"]["content"] or "")[:80]))
     status, text = post({"model": "qwen", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 5, "temperature": 0.7, "seed": 1})
     check("qwen: sampled request", status == 200 and json.loads(text)["usage"]["completion_tokens"] > 0)
     for name, body, raw in [("bad json", b"{bad", True), ("unknown role", {"messages": [{"role": "x", "content": "a"}]}, False),
