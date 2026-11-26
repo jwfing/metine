@@ -91,7 +91,7 @@ InklingGpu::InklingGpu(const std::string &dir, uint32_t max_ctx_)
     const InklingConfig &c = cfg;
     if (wf.format != "m5w" || std::find(wf.st_meta.begin(), wf.st_meta.end(), std::make_pair(std::string("model"), std::string("inkling2_loop"))) == wf.st_meta.end())
         M5E_FAIL("inkling gpu: %s is not an inkling m5w directory (run m5e convert)", dir.c_str());
-    if (c.head_dim != (int)kHead || c.heads != 3 * c.kv_heads || c.d_rel > 16 || c.d_rel % 8 || c.experts > 256 || c.top_k > 32 || c.hidden % 256 ||
+    if (c.head_dim != (int)kHead || c.heads != 3 * c.kv_heads || c.d_rel > 16 || c.d_rel % 8 || c.experts > 256 || c.experts % 32 || c.top_k > 32 || c.hidden % 256 ||
         c.ffn % 32 || c.gate_rank % 32 || 3 * c.hidden > 4 * 1728 || c.heads * (int)kHead > 4 * 1728 || c.layers % c.block || c.layers / c.block > 4 || c.loop_start % c.block ||
         c.loop_end - c.loop_start != 2 * c.block || c.conv < 2 || c.conv > 9 || max_ctx == 0)
         M5E_FAIL("inkling gpu: unsupported dimensions or loop structure");
@@ -573,7 +573,7 @@ void InklingGpu::encode_visit_b(int li, int vi, int msg_layer, uint32_t T) {
         ap.off_q = 0, ap.off_k = Q, ap.off_v = Q + KV, ap.off_gate = Q + 2 * KV, ap.off_r = 2 * Q + 2 * KV, ap.off_sink = 2 * Q + 2 * KV + R;
     }
     auto q8 = [&](uint64_t w, uint64_t x, uint64_t xh, uint64_t out, const Q8MParams &mp) {
-        if (m2d) gpu.dispatch("ink_q8_m2d", (mp.rows + 63) / 64, (T + 63) / 64, 128, {w, xh, out}, &mp, sizeof(mp));
+        if (m2d) gpu.dispatch("ink_q8_m2d", (mp.rows + 63) / 64, (T + 127) / 128, 128, {w, xh, out}, &mp, sizeof(mp));
         else gpu.dispatch("ink_q8_gv", (mp.rows + 7) / 8, (T + 7) / 8, 64, {w, x, out}, &mp, sizeof(mp));
     };
     for (const Seg &sg : segs) {
@@ -618,9 +618,20 @@ void InklingGpu::encode_visit_b(int li, int vi, int msg_layer, uint32_t T) {
         fin = psrc.addr;
     }
     RouteParams rt{(uint32_t)c.experts, H, (uint32_t)c.top_k, c.route_scale, 1, c.eps};
-    gpu.dispatch("moe_route", (c.experts + 7) / 8, T, 256,
-                 {gpu.addr(*L.router), gpu.addr(*L.router_bias), fin, pscores.addr, pcounter.addr, pids.addr, pwts.addr, gpu.addr(*L.ffn_norm), pxn.addr}, &rt,
-                 sizeof(rt));
+    if (T <= kInkDenseGemv) {
+        gpu.dispatch("moe_route", (c.experts + 7) / 8, T, 256,
+                     {gpu.addr(*L.router), gpu.addr(*L.router_bias), fin, pscores.addr, pcounter.addr, pids.addr, pwts.addr, gpu.addr(*L.ffn_norm), pxn.addr},
+                     &rt, sizeof(rt));
+    } else {
+        const NormBParams np{H, 1, H, c.eps};
+        const uint64_t fw = gpu.addr(*L.ffn_norm);
+        gpu.dispatch("ink_norm_b", 1, T, 256, {fin, fw, fw, fw, pxn.addr}, &np, sizeof(np));
+        gpu.barrier();
+        const GemmF32Params gp{H, H, H, (uint32_t)c.experts};
+        gpu.dispatch("ink_gemm_nt", c.experts / 32, (T + 31) / 32, 128, {pxn.addr, gpu.addr(*L.router), pscores.addr}, &gp, sizeof(gp));
+        gpu.barrier();
+        gpu.dispatch("moe_topk_b", T, 1, 32, {pscores.addr, gpu.addr(*L.router_bias), pids.addr, pwts.addr}, &rt, sizeof(rt));
+    }
     gpu.barrier();
     const uint32_t gp2[2] = {T * (uint32_t)c.top_k, (uint32_t)c.experts};
     gpu.dispatch("moe_group", 1, 1, 1024, {pids.addr, offs.addr, list.addr, chunks.addr}, gp2, sizeof(gp2));

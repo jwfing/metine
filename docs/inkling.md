@@ -497,6 +497,34 @@ KV 缓存容量向上取整到 32 的倍数，32 个 key 的块不会跨过环�
 - `check_prompt_cache.py inkling` 通过。
 - `check_dspark.py 128 2`：上海提示仍是上一节的近似并列，其余一致。这个提示与 DSpark 的验证块都不超过 48 个 token，走 GEMV 专家，不受本改动影响。
 
+### 专家块按大小选矩阵乘、稠密投影与路由
+
+按内核计时（每次调度后等 GPU 完成，临时代码不进仓库）。`m5e bench` 的提示是 1000、1001、… 连续的 token 号，不像真实文本，所以改用 README 全文（约 2900 个 token）做提示：总计 3378 ms，专家 1832 ms（gate_up 1183、down 649），`ink_q8_m2d` 489，`ink_attn_b` 344，`ink_mix` 143，`moe_route` 132，`ink_gemm_nt` 110，`ink_res_par` 93。
+
+每 1024 个 token 平均分出 200 个块（下限 128），大部分是各专家不满 64 个 token 的尾块。矩阵乘总是算满 64 行，约 1/3 的专家计算落在空行上。
+
+改动：
+
+- 专家：每块按 token 数选 16、32 或 64 行的 `matmul2d`（`moe_mm<GATE, M>`），同一线程组内分支一致。专家 1832 → 1591 ms。
+- `ink_q8_m2d`：去掉 16 KB 的 fp32 输出暂存，直接按协作张量的元素下标写回；Q8_0 解码改为 `packed_char4` 向量读、`half4` 写；每个线程组 128 个 token × 64 行（矩阵乘 128 × 64）。489 → 约 420 ms。
+- 路由：块长 > 16 时改为 `ink_norm_b`（RMS 归一乘 `ffn_norm`，写 `pxn`）→ `ink_gemm_nt`（fp32 simdgroup 矩阵乘算全部路由分数）→ `moe_topk_b`（每个 token 一个 SIMD 组做 sigmoid 与 top-8）。原 `moe_route` 每个 token 重读 1.2 MB 路由矩阵。132 → 约 37 ms。top-8 逻辑抽成 `route_topk`，与 `moe_route` 共用；块长 ≤ 16 与解码仍用 `moe_route`。
+
+试过不采用：
+
+- 专家再加 48 行一档：不变。
+- 专家块长 128，按大小选 16 / 32 / 64 / 128 行：1591 → 1720 ms。
+- 专家每个线程组 128 行权重（gate_up 64 + 64，down 128）：gate_up 1045 → 1150 ms，down 不变。
+
+实测 pp512 1022、pp2048 1056、pp4096 1021 tok/s（改前 834 / 926 / 887）；tg128 50.9。`check_prompt_cache.py inkling` 中约 3990 个 token 的提示不缓存首 token 4730 → 4138 ms。
+
+正确性：
+
+- `inkling_moe_test` OK。
+- `--prefill` 8/8，logits 误差 0.048。
+- `--prefill-vs-step` 在 N = 17、33、64、130、300、600、1024、1025、1300、2100、3075 时下一个 token 相同（logits 差 0.002–0.39）。路由的求和顺序变了，差值与改前同一量级。
+- `check_prompt_cache.py inkling` 通过。
+- `check_dspark.py 128 2` 四个提示都一致。上海提示的 25 个 token 预填充改走新的路由，近似并列落回原来一边。
+
 ## 推测解码（T6.7）
 
 DSpark 草稿模型的结构（`config.json` 的 `mtp_config`，DSPARK Q8_0 GGUF 的元数据，llama.cpp `src/models/dflash.cpp` 与 `src/models/dspark.cpp`）：

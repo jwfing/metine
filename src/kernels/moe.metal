@@ -138,6 +138,28 @@ struct RouteParams {
     float eps;
 };
 
+inline void route_topk(thread float *s, device const float *bias, device uint *ids, device float *weights, constant RouteParams &p, uint lane) {
+    float v[8];
+    for (uint j = 0; j < 8; j++) v[j] = lane + 32 * j < p.experts ? s[j] + bias[lane + 32 * j] : -INFINITY;
+    float wsum = 0, picked = 0;
+    for (uint t = 0; t < p.top_k; t++) {
+        float best = -INFINITY;
+        uint bi = 0xffffffffu;
+        for (uint j = 0; j < 8; j++)
+            if (v[j] > best) best = v[j], bi = lane + 32 * j;
+        const float m = simd_max(best);
+        const uint sel = simd_min(best == m ? bi : 0xffffffffu);
+        float sv = 0;
+        for (uint j = 0; j < 8; j++)
+            if (lane + 32 * j == sel) sv = s[j], v[j] = -INFINITY;
+        sv = simd_sum(sv);
+        wsum += sv;
+        if (lane == t) picked = sv;
+        if (lane == 0) ids[t] = sel;
+    }
+    if (lane < p.top_k) weights[lane] = picked / (wsum + 1e-20f) * p.scale;
+}
+
 kernel void moe_route(device const float *router [[buffer(0)]], device const float *bias [[buffer(1)]], device const float *x_all [[buffer(2)]],
                       device atomic_uint *scores_all [[buffer(3)]], device atomic_uint *counters [[buffer(4)]], device uint *ids_all [[buffer(5)]],
                       device float *weights_all [[buffer(6)]], device const float *nw [[buffer(7)]], device float *xn_all [[buffer(8)]],
@@ -174,30 +196,24 @@ kernel void moe_route(device const float *router [[buffer(0)]], device const flo
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (!last[0] || sg != 0) return;
-    float s[8], v[8];
+    float s[8];
     for (uint j = 0; j < 8; j++) {
         const uint i = lane + 32 * j;
         s[j] = i < p.experts ? as_type<float>(atomic_load_explicit(scores + i, memory_order_relaxed)) : 0.0f;
-        v[j] = i < p.experts ? s[j] + bias[i] : -INFINITY;
     }
-    float wsum = 0, picked = 0;
-    for (uint t = 0; t < p.top_k; t++) {
-        float best = -INFINITY;
-        uint bi = 0xffffffffu;
-        for (uint j = 0; j < 8; j++)
-            if (v[j] > best) best = v[j], bi = lane + 32 * j;
-        const float m = simd_max(best);
-        const uint sel = simd_min(best == m ? bi : 0xffffffffu);
-        float sv = 0;
-        for (uint j = 0; j < 8; j++)
-            if (lane + 32 * j == sel) sv = s[j], v[j] = -INFINITY;
-        sv = simd_sum(sv);
-        wsum += sv;
-        if (lane == t) picked = sv;
-        if (lane == 0) ids[t] = sel;
-    }
-    if (lane < p.top_k) weights[lane] = picked / (wsum + 1e-20f) * p.scale;
+    route_topk(s, bias, ids, weights, p, lane);
     if (lane == 0) atomic_store_explicit(counter, 0u, memory_order_relaxed);
+}
+
+kernel void moe_topk_b(device const float *scores [[buffer(0)]], device const float *bias [[buffer(1)]], device uint *ids [[buffer(2)]],
+                       device float *weights [[buffer(3)]], constant RouteParams &p [[buffer(4)]], uint tok [[threadgroup_position_in_grid]],
+                       uint lane [[thread_index_in_simdgroup]]) {
+    float s[8];
+    for (uint j = 0; j < 8; j++) {
+        const uint i = lane + 32 * j;
+        s[j] = i < p.experts ? 1.0f / (1.0f + exp(-scores[tok * p.experts + i])) : 0.0f;
+    }
+    route_topk(s, bias, ids + tok * p.top_k, weights + tok * p.top_k, p, lane);
 }
 
 kernel void moe_gate_up_g(device const uchar *w [[buffer(0)]], device const uchar *s [[buffer(1)]], device const float *factor [[buffer(2)]],
@@ -271,20 +287,17 @@ kernel void moe_gather_half(device const float *x [[buffer(0)]], device const ui
     ((device half4 *)(xg + (ulong)i * p.y))[q] = half4(((device const float4 *)(x + (ulong)(list[i] / p.z) * p.y))[q]);
 }
 
-template <bool GATE>
-inline void moe_mm(device const uchar *w, device const uchar *s, device const float *factor, device const uint *offs, device const uint *list,
-                   device const uint *chunks, device half *xg, device half *ag, device float *part, constant MoeParams &p, uint2 tg, uint t,
-                   threadgroup half *ws) {
+template <bool GATE, int M>
+inline void moe_mm(device const uchar *w, device const uchar *s, device const float *factor, device const uint *list, uint e, uint e0, uint n,
+                   device half *xg, device half *ag, device float *part, constant MoeParams &p, uint row0, uint t, threadgroup half *ws) {
     using ext = dextents<int32_t, 2>;
     constexpr int TR = GATE ? 32 : 64;
-    if (tg.y >= chunks[0]) return;
-    const uint e = chunks[1 + 2 * tg.y], e0 = chunks[2 + 2 * tg.y], end = offs[e + 1], n = min(64u, end - e0), row0 = tg.x * TR;
     const uint wbytes = p.mx ? p.k : p.k / 2, sbytes = p.mx ? p.k / 32 : p.k / 16;
     const float f = p.mx ? 1.0f : factor[e];
-    tensor<device half, ext, tensor_inline> A(GATE ? xg : ag, ext(p.k, int(e0 + 64)), array<int, 2>{1, int(p.k)});
+    tensor<device half, ext, tensor_inline> A(GATE ? xg : ag, ext(p.k, int(e0 + M)), array<int, 2>{1, int(p.k)});
     tensor<threadgroup half, ext, tensor_inline> W0(ws, ext(64, TR), array<int, 2>{1, 64});
     tensor<threadgroup half, ext, tensor_inline> W1(ws + 32 * 64, ext(64, TR), array<int, 2>{1, 64});
-    constexpr auto desc = matmul2d_descriptor(64, TR, 64, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    constexpr auto desc = matmul2d_descriptor(M, TR, 64, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
     matmul2d<desc, execution_simdgroups<4>> op;
     auto a0 = A.slice(0, e0);
     auto acc = op.template get_destination_cooperative_tensor<decltype(a0), decltype(W0), float>();
@@ -322,12 +335,23 @@ inline void moe_mm(device const uchar *w, device const uchar *s, device const fl
     }
 }
 
+template <bool GATE>
+inline void moe_mm_chunk(device const uchar *w, device const uchar *s, device const float *factor, device const uint *offs, device const uint *list,
+                         device const uint *chunks, device half *xg, device half *ag, device float *part, constant MoeParams &p, uint2 tg, uint t,
+                         threadgroup half *ws) {
+    if (tg.y >= chunks[0]) return;
+    const uint e = chunks[1 + 2 * tg.y], e0 = chunks[2 + 2 * tg.y], n = min(64u, offs[e + 1] - e0), row0 = tg.x * (GATE ? 32 : 64);
+    if (n <= 16) moe_mm<GATE, 16>(w, s, factor, list, e, e0, n, xg, ag, part, p, row0, t, ws);
+    else if (n <= 32) moe_mm<GATE, 32>(w, s, factor, list, e, e0, n, xg, ag, part, p, row0, t, ws);
+    else moe_mm<GATE, 64>(w, s, factor, list, e, e0, n, xg, ag, part, p, row0, t, ws);
+}
+
 kernel void moe_gate_up_mm(device const uchar *w [[buffer(0)]], device const uchar *s [[buffer(1)]], device const float *factor [[buffer(2)]],
                            device const uint *offs [[buffer(3)]], device const uint *list [[buffer(4)]], device half *xg [[buffer(5)]],
                            device half *ag [[buffer(6)]], device const uint *chunks [[buffer(7)]], constant MoeParams &p [[buffer(8)]],
                            uint2 tg [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]]) {
     threadgroup half ws[64 * 64];
-    moe_mm<true>(w, s, factor, offs, list, chunks, xg, ag, nullptr, p, tg, t, ws);
+    moe_mm_chunk<true>(w, s, factor, offs, list, chunks, xg, ag, nullptr, p, tg, t, ws);
 }
 
 kernel void moe_down_mm(device const uchar *w [[buffer(0)]], device const uchar *s [[buffer(1)]], device const float *factor [[buffer(2)]],
@@ -335,5 +359,5 @@ kernel void moe_down_mm(device const uchar *w [[buffer(0)]], device const uchar 
                         device float *part [[buffer(6)]], device const uint *chunks [[buffer(7)]], constant MoeParams &p [[buffer(8)]],
                         uint2 tg [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]]) {
     threadgroup half ws[64 * 64];
-    moe_mm<false>(w, s, factor, offs, list, chunks, nullptr, ag, part, p, tg, t, ws);
+    moe_mm_chunk<false>(w, s, factor, offs, list, chunks, nullptr, ag, part, p, tg, t, ws);
 }
