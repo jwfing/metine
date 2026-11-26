@@ -104,7 +104,7 @@ int main(int argc, char **argv) {
                         t * 1e6 / 200);
         }
         M5E_LOG("layer %d (%s): %u positions, GPU attention vs InklingRef::attend max rel err %.3g", li, L.full ? "full" : "sliding", T, worst);
-        const uint32_t TB = 1024, cap_b = ((L.full ? T : c.window + TB) + 31) / 32 * 32;
+        const uint32_t TB = 2048, cap_b = ((L.full ? T : c.window + TB) + 31) / 32 * 32;
         GpuBuf pb = gpu.alloc_buffer((uint64_t)TB * P * 4), qb = gpu.alloc_buffer((uint64_t)TB * Q * 4), rb = gpu.alloc_buffer((uint64_t)TB * R * 4),
                kcb = gpu.alloc_buffer((uint64_t)Hkv * cap_b * D * 2), vcb = gpu.alloc_buffer((uint64_t)Hkv * cap_b * D * 2), hkb = gpu.alloc_buffer(hk.bytes),
                hvb = gpu.alloc_buffer(hv.bytes), ob = gpu.alloc_buffer((uint64_t)TB * Q * 4);

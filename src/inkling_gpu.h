@@ -5,7 +5,7 @@
 #include <string>
 #include <vector>
 
-const uint32_t kInkPrefill = 1024, kInkSmallPrefill = 1, kSpecMax = 8;
+const uint32_t kInkPrefill = 2048, kInkSmallPrefill = 1, kSpecMax = 8;
 const uint32_t kRelPad = 160;
 const uint32_t kTopGroups = 128, kInkDenseGemv = 16;
 
@@ -30,7 +30,7 @@ struct InklingGpu {
     };
     struct VisitBufs {
         GpuBuf kc, vc, hist[4], hlog[4];
-        uint32_t cap = 0;
+        uint32_t cap = 0, keep = 0;
     };
     InklingConfig cfg;
     WeightFile wf;

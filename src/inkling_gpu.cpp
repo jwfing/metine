@@ -172,6 +172,7 @@ InklingGpu::InklingGpu(const std::string &dir, uint32_t max_ctx_)
         const int li = vi < c.layers ? vi : c.loop_start + (vi - c.layers) % (c.loop_end - c.loop_start);
         VisitBufs &V = visits[vi];
         V.cap = ((layers[li].full ? max_ctx : std::min<uint32_t>(max_ctx, c.window + kInkPrefill)) + 31) / 32 * 32;
+        V.keep = layers[li].full ? V.cap : (uint32_t)c.window;
         V.kc = gpu.alloc_buffer((uint64_t)c.kv_heads * V.cap * kHead * 2);
         V.vc = gpu.alloc_buffer((uint64_t)c.kv_heads * V.cap * kHead * 2);
         V.hist[0] = gpu.alloc_buffer((uint64_t)(KC - 1) * KV * 4);
@@ -711,9 +712,13 @@ void InklingGpu::encode_rollback(uint32_t keep) {
 template <typename F> void InklingGpu::state_segments(uint32_t n_pos, F &&f) {
     for (VisitBufs &V : visits) {
         for (GpuBuf &b : V.hist) f(b.cpu, b.bytes);
-        const uint64_t rows = std::min(n_pos, V.cap), head = (uint64_t)V.cap * kHead * 2;
+        const uint64_t n = std::min(n_pos, V.keep), lo = (n_pos - n) % V.cap, n1 = std::min<uint64_t>(n, V.cap - lo), row = kHead * 2;
         for (GpuBuf *c : {&V.kc, &V.vc})
-            for (int h = 0; h < cfg.kv_heads; h++) f(c->cpu + h * head, rows * kHead * 2);
+            for (int h = 0; h < cfg.kv_heads; h++) {
+                uint8_t *base = c->cpu + h * V.cap * row;
+                f(base + lo * row, n1 * row);
+                if (n > n1) f(base, (n - n1) * row);
+            }
     }
 }
 
