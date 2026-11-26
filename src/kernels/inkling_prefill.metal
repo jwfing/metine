@@ -432,9 +432,10 @@ kernel void ink_attn_b(device float *q [[buffer(0)]], device const float *r [[bu
 }
 
 kernel void moe_group(device const uint *ids [[buffer(0)]], device uint *offs [[buffer(1)]], device uint *list [[buffer(2)]],
-                      constant uint2 &p [[buffer(3)]], uint t [[thread_index_in_threadgroup]], uint nt [[threads_per_threadgroup]]) {
+                      device uint *chunks [[buffer(3)]], constant uint2 &p [[buffer(4)]], uint t [[thread_index_in_threadgroup]],
+                      uint nt [[threads_per_threadgroup]]) {
     threadgroup atomic_uint cnt[256], fill[256];
-    threadgroup uint base[257];
+    threadgroup uint base[257], cbase[257];
     const uint n = p.x, experts = p.y;
     for (uint e = t; e < experts; e += nt) atomic_store_explicit(&cnt[e], 0u, memory_order_relaxed), atomic_store_explicit(&fill[e], 0u, memory_order_relaxed);
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -442,10 +443,17 @@ kernel void moe_group(device const uint *ids [[buffer(0)]], device uint *offs [[
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (t == 0) {
         base[0] = 0;
-        for (uint e = 0; e < experts; e++) base[e + 1] = base[e] + atomic_load_explicit(&cnt[e], memory_order_relaxed);
+        cbase[0] = 0;
+        for (uint e = 0; e < experts; e++) {
+            const uint c = atomic_load_explicit(&cnt[e], memory_order_relaxed);
+            base[e + 1] = base[e] + c, cbase[e + 1] = cbase[e] + (c + 63) / 64;
+        }
+        chunks[0] = cbase[experts];
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint e = t; e <= experts; e += nt) offs[e] = base[e];
+    for (uint e = t; e < experts; e += nt)
+        for (uint c = cbase[e]; c < cbase[e + 1]; c++) chunks[1 + 2 * c] = e, chunks[2 + 2 * c] = base[e] + (c - cbase[e]) * 64;
     for (uint i = t; i < n; i += nt) {
         const uint e = ids[i];
         list[base[e] + atomic_fetch_add_explicit(&fill[e], 1u, memory_order_relaxed)] = i;

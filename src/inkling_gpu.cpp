@@ -221,6 +221,7 @@ InklingGpu::InklingGpu(const std::string &dir, uint32_t max_ctx_)
     pxn = gpu.alloc_buffer(TM * H * 4);
     offs = gpu.alloc_buffer((c.experts + 1) * 4);
     list = gpu.alloc_buffer(TM * c.top_k * 4);
+    chunks = gpu.alloc_buffer((1 + 2 * (TM * c.top_k / 64 + c.experts)) * 4);
     pact = gpu.alloc_buffer(TM * c.top_k * c.ffn * 4);
     pxg = gpu.alloc_buffer((TM * c.top_k + 64) * H * 2);
     pag = gpu.alloc_buffer((TM * c.top_k + 64) * c.ffn * 2);
@@ -622,7 +623,7 @@ void InklingGpu::encode_visit_b(int li, int vi, int msg_layer, uint32_t T) {
                  sizeof(rt));
     gpu.barrier();
     const uint32_t gp2[2] = {T * (uint32_t)c.top_k, (uint32_t)c.experts};
-    gpu.dispatch("moe_group", 1, 1, 1024, {pids.addr, offs.addr, list.addr}, gp2, sizeof(gp2));
+    gpu.dispatch("moe_group", 1, 1, 1024, {pids.addr, offs.addr, list.addr, chunks.addr}, gp2, sizeof(gp2));
     gpu.barrier();
     const uint64_t f13 = L.mx ? gpu.addr(*L.s13) : gpu.addr(*L.f13), f2 = L.mx ? gpu.addr(*L.s2) : gpu.addr(*L.f2);
     MoeParams gp{(uint32_t)c.ffn, H, (uint32_t)c.top_k, 2 * (uint32_t)c.ffn, c.gate_softcap, c.up_softcap, L.mx, 0, 0};
@@ -636,10 +637,12 @@ void InklingGpu::encode_visit_b(int li, int vi, int msg_layer, uint32_t T) {
         const uint32_t gh[3] = {T * (uint32_t)c.top_k, H, (uint32_t)c.top_k};
         gpu.dispatch("moe_gather_half", (H / 4 + 63) / 64, T * c.top_k, 64, {pxn.addr, list.addr, pxg.addr}, gh, sizeof(gh));
         gpu.barrier();
-        gpu.dispatch("moe_gate_up_mm", 2 * c.ffn / 64, c.experts, 128, {gpu.addr(*L.w13), gpu.addr(*L.s13), f13, offs.addr, list.addr, pxg.addr, pag.addr}, &gp,
-                     sizeof(gp));
+        const uint32_t nch = T * c.top_k / 64 + c.experts;
+        gpu.dispatch("moe_gate_up_mm", 2 * c.ffn / 64, nch, 128,
+                     {gpu.addr(*L.w13), gpu.addr(*L.s13), f13, offs.addr, list.addr, pxg.addr, pag.addr, chunks.addr}, &gp, sizeof(gp));
         gpu.barrier();
-        gpu.dispatch("moe_down_mm", H / 64, c.experts, 128, {gpu.addr(*L.w2), gpu.addr(*L.s2), f2, offs.addr, list.addr, pag.addr, ppart.addr}, &dp, sizeof(dp));
+        gpu.dispatch("moe_down_mm", H / 64, nch, 128, {gpu.addr(*L.w2), gpu.addr(*L.s2), f2, offs.addr, list.addr, pag.addr, ppart.addr, chunks.addr}, &dp,
+                     sizeof(dp));
     }
     gpu.barrier();
     ResParams fr{H, T, 1, (uint32_t)c.top_k, KC, 0, post_scale, feats && T <= kSpecMax};

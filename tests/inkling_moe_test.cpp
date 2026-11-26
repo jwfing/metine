@@ -111,6 +111,7 @@ int main(int argc, char **argv) {
     const uint32_t TB = 2048;
     GpuBuf bx = gpu.alloc_buffer((uint64_t)TB * H * 4), bxn = gpu.alloc_buffer((uint64_t)TB * H * 4), bsc = gpu.alloc_buffer((uint64_t)TB * E * 4),
            bcnt = gpu.alloc_buffer(TB * 4), bids = gpu.alloc_buffer(TB * K * 4), bw = gpu.alloc_buffer(TB * K * 4), offs = gpu.alloc_buffer((E + 1) * 4),
+           chunks = gpu.alloc_buffer((1 + 2 * (TB * K / 64 + E)) * 4),
            lst = gpu.alloc_buffer(TB * K * 4), bact = gpu.alloc_buffer((uint64_t)TB * K * F * 4), bpart = gpu.alloc_buffer((uint64_t)TB * K * H * 4),
            bxg = gpu.alloc_buffer(((uint64_t)TB * K + 128) * H * 2), bag = gpu.alloc_buffer(((uint64_t)TB * K + 128) * F * 2);
     memset(bcnt.cpu, 0, bcnt.bytes);
@@ -136,9 +137,11 @@ int main(int argc, char **argv) {
                     const uint32_t gh[3] = {T * K, H, K};
                     gpu.dispatch("moe_gather_half", (H / 4 + 63) / 64, T * K, 64, {bxn.addr, lst.addr, bxg.addr}, gh, sizeof(gh));
                     gpu.barrier();
-                    gpu.dispatch("moe_gate_up_mm", 2 * F / 64, E, 128, {gpu.addr(*w13), gpu.addr(*s13), f13, offs.addr, lst.addr, bxg.addr, bag.addr}, &pg, sizeof(pg));
+                    gpu.dispatch("moe_gate_up_mm", 2 * F / 64, T * K / 64 + E, 128,
+                                 {gpu.addr(*w13), gpu.addr(*s13), f13, offs.addr, lst.addr, bxg.addr, bag.addr, chunks.addr}, &pg, sizeof(pg));
                     gpu.barrier();
-                    gpu.dispatch("moe_down_mm", H / 64, E, 128, {gpu.addr(*w2), gpu.addr(*s2), f2, offs.addr, lst.addr, bag.addr, bpart.addr}, &pd, sizeof(pd));
+                    gpu.dispatch("moe_down_mm", H / 64, T * K / 64 + E, 128,
+                                 {gpu.addr(*w2), gpu.addr(*s2), f2, offs.addr, lst.addr, bag.addr, bpart.addr, chunks.addr}, &pd, sizeof(pd));
                 }
                 gpu.barrier();
             };
@@ -150,7 +153,7 @@ int main(int argc, char **argv) {
                           gpu.addr(*get(p + "ffn_norm")), bxn.addr},
                          &rp, sizeof(rp));
             gpu.barrier();
-            gpu.dispatch("moe_group", 1, 1, 1024, {bids.addr, offs.addr, lst.addr}, gp2, sizeof(gp2));
+            gpu.dispatch("moe_group", 1, 1, 1024, {bids.addr, offs.addr, lst.addr, chunks.addr}, gp2, sizeof(gp2));
             gpu.barrier();
             gpu.end_and_wait();
             gpu.begin();
