@@ -1,4 +1,5 @@
 #include "../src/gpu.h"
+#include "../src/inkling_gpu.h"
 #include "../src/inkling_ref.h"
 #include "../src/log.h"
 
@@ -103,12 +104,10 @@ int main(int argc, char **argv) {
                         t * 1e6 / 200);
         }
         M5E_LOG("layer %d (%s): %u positions, GPU attention vs InklingRef::attend max rel err %.3g", li, L.full ? "full" : "sliding", T, worst);
-        const uint32_t TB = 128, cap_b = L.full ? T : c.window + TB;
+        const uint32_t TB = 1024, cap_b = ((L.full ? T : c.window + TB) + 31) / 32 * 32;
         GpuBuf pb = gpu.alloc_buffer((uint64_t)TB * P * 4), qb = gpu.alloc_buffer((uint64_t)TB * Q * 4), rb = gpu.alloc_buffer((uint64_t)TB * R * 4),
                kcb = gpu.alloc_buffer((uint64_t)Hkv * cap_b * D * 2), vcb = gpu.alloc_buffer((uint64_t)Hkv * cap_b * D * 2), hkb = gpu.alloc_buffer(hk.bytes),
                hvb = gpu.alloc_buffer(hv.bytes), ob = gpu.alloc_buffer((uint64_t)TB * Q * 4);
-        memset(hkb.cpu, 0, hkb.bytes);
-        memset(hvb.cpu, 0, hvb.bytes);
         struct {
             uint32_t hq, hkv, pos0, T, cap, window, ext, d_rel, full, conv, in_tok, log;
             uint32_t off_q, off_k, off_v, off_gate, off_r, off_sink, off_kd, off_vd;
@@ -116,30 +115,47 @@ int main(int argc, char **argv) {
         } bp{Hq, Hkv, 0, 0, cap_b, (uint32_t)c.window, (uint32_t)(L.full ? c.rel_extent : c.window), (uint32_t)c.d_rel, L.full, KC, P, 0,
              off_q, off_k, off_v, off_gate, off_r, off_sink, off_kd, off_vd, c.log_alpha, c.log_floor, c.qk_clip, c.rel_clip, c.eps,
              1.0f / std::sqrt((float)((L.full ? 2 : 1) * KC + 1)), 1.0f / std::sqrt((float)D)};
+        const uint32_t ext = L.full ? c.rel_extent : c.window;
+        std::vector<float> rp((size_t)c.d_rel * (ext + kRelPad), 0.0f);
+        for (int d = 0; d < c.d_rel; d++) std::copy(L.rel_proj.begin() + (size_t)d * ext, L.rel_proj.begin() + (size_t)(d + 1) * ext, rp.begin() + (size_t)d * (ext + kRelPad) + 64);
+        GpuBuf relp = upload(rp);
         double worst_b = 0;
-        for (uint32_t t0 = 0; t0 < T; t0 += TB) {
-            bp.pos0 = t0, bp.T = std::min(TB, T - t0);
-            memcpy(pb.cpu, all_proj.data() + (size_t)t0 * P, (size_t)bp.T * P * 4);
-            gpu.begin();
-            gpu.dispatch("ink_attn_prep_b", Hq + Hkv, bp.T, D, {pb.addr, qs.addr, rs.addr, kw.addr, vw.addr, hkb.addr, hvb.addr, qb.addr, rb.addr, kcb.addr, vcb.addr,
-                                                            hkb.addr, hvb.addr},
-                         &bp, sizeof(bp));
-            gpu.barrier();
-            gpu.dispatch("ink_attn_hist_b", (Hkv * D + 255) / 256, 1, 256, {pb.addr, hkb.addr, hvb.addr, hkb.addr, hvb.addr}, &bp, sizeof(bp));
-            gpu.dispatch("ink_attn_b", Hkv, bp.T, 128, {qb.addr, rb.addr, rel.addr, kcb.addr, vcb.addr, pb.addr, ob.addr}, &bp, sizeof(bp));
-            gpu.end_and_wait();
-            for (uint32_t t = 0; t < bp.T; t++) {
-                double num = 0, den = 0;
-                for (uint32_t i = 0; i < Q; i++) {
-                    const float want = all_want[(size_t)(t0 + t) * Q + i];
-                    num = std::max(num, (double)std::fabs(((float *)ob.cpu)[(size_t)t * Q + i] - want));
-                    den = std::max(den, (double)std::fabs(want));
+        for (const uint32_t tb : {TB, 16u}) {
+            const bool small = tb <= 16;
+            memset(hkb.cpu, 0, hkb.bytes), memset(hvb.cpu, 0, hvb.bytes), memset(kcb.cpu, 0, kcb.bytes), memset(vcb.cpu, 0, vcb.bytes);
+            double worst_k = 0;
+            for (uint32_t t0 = 0; t0 < T; t0 += tb) {
+                bp.pos0 = t0, bp.T = std::min(tb, T - t0);
+                memcpy(pb.cpu, all_proj.data() + (size_t)t0 * P, (size_t)bp.T * P * 4);
+                gpu.begin();
+                gpu.dispatch("ink_attn_prep_b", Hq + Hkv, bp.T, D,
+                             {pb.addr, qs.addr, rs.addr, kw.addr, vw.addr, hkb.addr, hvb.addr, qb.addr, rb.addr, kcb.addr, vcb.addr, hkb.addr, hvb.addr}, &bp, sizeof(bp));
+                gpu.barrier();
+                gpu.dispatch("ink_attn_hist_b", (Hkv * D + 255) / 256, 1, 256, {pb.addr, hkb.addr, hvb.addr, hkb.addr, hvb.addr}, &bp, sizeof(bp));
+                if (small) gpu.dispatch("ink_attn_bs", Hkv, bp.T, 128, {qb.addr, rb.addr, rel.addr, kcb.addr, vcb.addr, pb.addr, ob.addr}, &bp, sizeof(bp));
+                else gpu.dispatch("ink_attn_b", Hq, (bp.T + 31) / 32, 128, {qb.addr, rb.addr, relp.addr, kcb.addr, vcb.addr, pb.addr, ob.addr}, &bp, sizeof(bp));
+                gpu.end_and_wait();
+                for (uint32_t t = 0; t < bp.T; t++) {
+                    double num = 0, den = 0;
+                    for (uint32_t i = 0; i < Q; i++) {
+                        const float want = all_want[(size_t)(t0 + t) * Q + i];
+                        num = std::max(num, (double)std::fabs(((float *)ob.cpu)[(size_t)t * Q + i] - want));
+                        den = std::max(den, (double)std::fabs(want));
+                    }
+                    worst_k = std::max(worst_k, num / den);
                 }
-                worst_b = std::max(worst_b, num / den);
             }
+            if (!small) {
+                gpu.begin();
+                for (int n = 0; n < 10; n++)
+                    gpu.dispatch("ink_attn_b", Hq, (bp.T + 31) / 32, 128, {qb.addr, rb.addr, relp.addr, kcb.addr, vcb.addr, pb.addr, ob.addr}, &bp, sizeof(bp));
+                M5E_LOG("layer %d: batched attention, %u queries at positions %u-%u: %.2f ms (GPU time)", li, bp.T, bp.pos0, bp.pos0 + bp.T - 1,
+                        gpu.end_and_wait() * 1e3 / 10);
+            }
+            M5E_LOG("layer %d (%s): %u positions in chunks of %u (%s), batched GPU attention vs InklingRef::attend max rel err %.3g", li, L.full ? "full" : "sliding",
+                    T, tb, small ? "ink_attn_bs" : "ink_attn_b", worst_k);
+            worst_b = std::max(worst_b, worst_k);
         }
-        M5E_LOG("layer %d (%s): %u positions in chunks of %u, batched GPU attention vs InklingRef::attend max rel err %.3g", li, L.full ? "full" : "sliding", T,
-                TB, worst_b);
         ok = ok && worst < 2e-3 && worst_b < 2e-3;
     }
     printf("%s\n", ok ? "OK" : "FAIL");

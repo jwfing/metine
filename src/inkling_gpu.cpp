@@ -91,7 +91,7 @@ InklingGpu::InklingGpu(const std::string &dir, uint32_t max_ctx_)
     const InklingConfig &c = cfg;
     if (wf.format != "m5w" || std::find(wf.st_meta.begin(), wf.st_meta.end(), std::make_pair(std::string("model"), std::string("inkling2_loop"))) == wf.st_meta.end())
         M5E_FAIL("inkling gpu: %s is not an inkling m5w directory (run m5e convert)", dir.c_str());
-    if (c.head_dim != (int)kHead || c.heads != 3 * c.kv_heads || c.d_rel > 32 || c.experts > 256 || c.top_k > 32 || c.hidden % 256 ||
+    if (c.head_dim != (int)kHead || c.heads != 3 * c.kv_heads || c.d_rel > 16 || c.d_rel % 8 || c.experts > 256 || c.top_k > 32 || c.hidden % 256 ||
         c.ffn % 32 || c.gate_rank % 32 || 3 * c.hidden > 4 * 1728 || c.heads * (int)kHead > 4 * 1728 || c.layers % c.block || c.layers / c.block > 4 || c.loop_start % c.block ||
         c.loop_end - c.loop_start != 2 * c.block || c.conv < 2 || c.conv > 9 || max_ctx == 0)
         M5E_FAIL("inkling gpu: unsupported dimensions or loop structure");
@@ -134,6 +134,10 @@ InklingGpu::InklingGpu(const std::string &dir, uint32_t max_ctx_)
         L.q_scale = vec(p + "q_scale", Q);
         L.rel_scale = vec(p + "rel_scale", R);
         L.rel_proj = vec(p + "rel_proj", (int64_t)c.d_rel * (L.full ? c.rel_extent : c.window));
+        const uint32_t ext = L.full ? c.rel_extent : c.window;
+        L.rel_pad = gpu.alloc_buffer((uint64_t)c.d_rel * (ext + kRelPad) * 4);
+        memset(L.rel_pad.cpu, 0, L.rel_pad.bytes);
+        for (int d = 0; d < c.d_rel; d++) memcpy((float *)L.rel_pad.cpu + d * (ext + kRelPad) + 64, (const float *)L.rel_proj->data + (size_t)d * ext, ext * 4);
         L.k_conv = vec(p + "k_conv", (int64_t)KV * KC);
         L.v_conv = vec(p + "v_conv", (int64_t)KV * KC);
         L.attn_conv = vec(p + "attn_conv", (int64_t)H * KC);
@@ -167,7 +171,7 @@ InklingGpu::InklingGpu(const std::string &dir, uint32_t max_ctx_)
     for (int vi = 0; vi < c.visits(); vi++) {
         const int li = vi < c.layers ? vi : c.loop_start + (vi - c.layers) % (c.loop_end - c.loop_start);
         VisitBufs &V = visits[vi];
-        V.cap = layers[li].full ? max_ctx : std::min<uint32_t>(max_ctx, c.window + kInkPrefill);
+        V.cap = ((layers[li].full ? max_ctx : std::min<uint32_t>(max_ctx, c.window + kInkPrefill)) + 31) / 32 * 32;
         V.kc = gpu.alloc_buffer((uint64_t)c.kv_heads * V.cap * kHead * 2);
         V.vc = gpu.alloc_buffer((uint64_t)c.kv_heads * V.cap * kHead * 2);
         V.hist[0] = gpu.alloc_buffer((uint64_t)(KC - 1) * KV * 4);
@@ -586,7 +590,10 @@ void InklingGpu::encode_visit_b(int li, int vi, int msg_layer, uint32_t T) {
                  &ap, sizeof(ap));
     gpu.barrier();
     gpu.dispatch("ink_attn_hist_b", (KV + 255) / 256, 1, 256, {pproj.addr, V.hist[0].addr, V.hist[1].addr, V.hlog[0].addr, V.hlog[1].addr}, &ap, sizeof(ap));
-    gpu.dispatch("ink_attn_b", c.kv_heads, T, 128, {pq.addr, pr.addr, gpu.addr(*L.rel_proj), V.kc.addr, V.vc.addr, pproj.addr, patt.addr}, &ap, sizeof(ap));
+    if (T <= kInkDenseGemv)
+        gpu.dispatch("ink_attn_bs", c.kv_heads, T, 128, {pq.addr, pr.addr, gpu.addr(*L.rel_proj), V.kc.addr, V.vc.addr, pproj.addr, patt.addr}, &ap, sizeof(ap));
+    else
+        gpu.dispatch("ink_attn_b", c.heads, (T + 31) / 32, 128, {pq.addr, pr.addr, L.rel_pad.addr, V.kc.addr, V.vc.addr, pproj.addr, patt.addr}, &ap, sizeof(ap));
     gpu.barrier();
     const float post_scale = 1.0f / std::sqrt((float)(KC + 1));
     const uint64_t ao = gpu.addr(*L.attn_out);

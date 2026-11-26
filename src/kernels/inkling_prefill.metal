@@ -291,10 +291,10 @@ kernel void ink_attn_hist_b(device const float *proj [[buffer(0)]], device float
     }
 }
 
-kernel void ink_attn_b(device const float *q [[buffer(0)]], device const float *r [[buffer(1)]], device const float *rel [[buffer(2)]],
-                       device const half *kcache [[buffer(3)]], device const half *vcache [[buffer(4)]], device const float *proj [[buffer(5)]],
-                       device float *out [[buffer(6)]], constant InkAttnBParams &p [[buffer(7)]], uint2 tg [[threadgroup_position_in_grid]],
-                       uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+kernel void ink_attn_bs(device const float *q [[buffer(0)]], device const float *r [[buffer(1)]], device const float *rel [[buffer(2)]],
+                        device const half *kcache [[buffer(3)]], device const half *vcache [[buffer(4)]], device const float *proj [[buffer(5)]],
+                        device float *out [[buffer(6)]], constant InkAttnBParams &p [[buffer(7)]], uint2 tg [[threadgroup_position_in_grid]],
+                        uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
     threadgroup float sm[4][3], sl[4][3];
     threadgroup float4 so[4][3][32];
     const uint kvh = tg.x, tok = tg.y, pos = p.pos0 + tok, lo = p.full || pos + 1 <= p.window ? 0 : pos + 1 - p.window;
@@ -340,6 +340,95 @@ kernel void ink_attn_b(device const float *q [[buffer(0)]], device const float *
     }
     const float4 g = ((device const float4 *)(pj + p.off_gate + h * 128))[lane];
     ((device float4 *)(out + ((ulong)tok * p.hq + h) * 128))[lane] = acc / ll / (1.0f + exp(-g));
+}
+
+constant constexpr uint kAttnBQ = 32, kRelPad = 160;
+
+kernel void ink_attn_b(device float *q [[buffer(0)]], device const float *r [[buffer(1)]], device const float *rel [[buffer(2)]],
+                       device half *kcache [[buffer(3)]], device half *vcache [[buffer(4)]], device const float *proj [[buffer(5)]],
+                       device float *out [[buffer(6)]], constant InkAttnBParams &p [[buffer(7)]], uint2 tg [[threadgroup_position_in_grid]],
+                       uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    using ext = dextents<int32_t, 2>;
+    constexpr uint BQ = kAttnBQ, RT = BQ / 32, TPR = 128 / BQ, CPT = 32 / TPR;
+    threadgroup float ss[BQ * 33], gb[BQ * 40], ms[BQ], ls[BQ], cs[BQ];
+    threadgroup half ps[BQ * 40];
+    const uint h = tg.x, t0 = tg.y * BQ, kvh = h / 3, n = min(BQ, p.T - t0), pos_lo = p.pos0 + t0, pos_hi = pos_lo + n - 1;
+    const uint k_lo = (p.full || pos_lo + 1 <= p.window ? 0 : pos_lo + 1 - p.window) / 32 * 32;
+    simdgroup_float8x8 rq[RT][2], x;
+    for (uint a = 0; a < RT; a++)
+        for (uint k = 0; k < p.d_rel / 8; k++) simdgroup_load(rq[a][k], r + ((ulong)(t0 + (sg * RT + a) * 8) * p.hq + h) * p.d_rel + k * 8, p.hq * p.d_rel);
+    if (tid < BQ) ms[tid] = tid < n ? proj[(ulong)(t0 + tid) * p.in_tok + p.off_sink + h] : 0.0f, ls[tid] = 1.0f;
+    tensor<device float, ext, tensor_inline> Q(q + h * 128, ext(128, int(t0 + BQ)), array<int, 2>{1, int(p.hq * 128)});
+    tensor<device half, ext, tensor_inline> K(kcache + (ulong)kvh * p.cap * 128, ext(128, int(p.cap)), array<int, 2>{1, 128});
+    tensor<device half, ext, tensor_inline> V(vcache + (ulong)kvh * p.cap * 128, ext(128, int(p.cap)), array<int, 2>{1, 128});
+    tensor<threadgroup half, ext, tensor_inline> P(ps, ext(32, int(BQ)), array<int, 2>{1, 40});
+    constexpr auto d1 = matmul2d_descriptor(BQ, 32, 128, false, true, false, matmul2d_descriptor::mode::multiply);
+    constexpr auto d2 = matmul2d_descriptor(BQ, 128, 32, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<d1, execution_simdgroups<4>> op1;
+    matmul2d<d2, execution_simdgroups<4>> op2;
+    auto qa = Q.slice(0, t0);
+    auto v0 = V.slice(0, 0);
+    auto o = op2.template get_destination_cooperative_tensor<decltype(P), decltype(v0), float>();
+#pragma unroll
+    for (uint16_t i = 0; i < o.get_capacity(); ++i)
+        if (o.is_valid_element(i)) o[i] = 0;
+    for (uint kb = k_lo; kb <= pos_hi; kb += 32) {
+        const uint slot = kb % p.cap;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const int d0 = int(pos_lo) - int(kb) - 31;
+        if (d0 < int(p.ext))
+            for (uint a = 0; a < RT; a++)
+                for (uint e = 0; e < 5; e++) {
+                    simdgroup_float8x8 g = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+                    for (uint k = 0; k < p.d_rel / 8; k++) {
+                        simdgroup_load(x, rel + k * 8 * (p.ext + kRelPad) + 64 + d0 + (sg * RT + a) * 8 + e * 8, p.ext + kRelPad);
+                        simdgroup_multiply_accumulate(g, rq[a][k], x, g);
+                    }
+                    simdgroup_store(g, gb + (sg * RT + a) * 320 + e * 8, 40);
+                }
+        auto kt = K.slice(0, slot);
+        auto sc = op1.template get_destination_cooperative_tensor<decltype(qa), decltype(kt), float>();
+        op1.run(qa, kt, sc);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+#pragma unroll
+        for (uint16_t i = 0; i < sc.get_capacity(); ++i) {
+            if (!sc.is_valid_element(i)) continue;
+            const auto idx = sc.get_multidimensional_index(i);
+            const uint c = idx[0], row = idx[1], t = kb + c, pos = pos_lo + row, lo = p.full || pos + 1 <= p.window ? 0 : pos + 1 - p.window;
+            ss[row * 33 + c] = row >= n || t < lo || t > pos ? -INFINITY : sc[i] * p.scale + (pos - t < p.ext ? gb[row / 8 * 320 + row % 8 * 41 + 31 - c] : 0.0f);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        {
+            const uint row = tid / TPR, c0 = tid % TPR * CPT;
+            float v[CPT], mx = -INFINITY, sum = 0;
+            for (uint j = 0; j < CPT; j++) v[j] = ss[row * 33 + c0 + j], mx = max(mx, v[j]);
+            for (uint s = 1; s < TPR; s *= 2) mx = max(mx, simd_shuffle_xor(mx, s));
+            const float m = ms[row], mn = max(m, mx);
+            for (uint j = 0; j < CPT; j++) v[j] = exp(v[j] - mn), sum += v[j];
+            for (uint j = 0; j < CPT; j += 4) *(threadgroup half4 *)(ps + row * 40 + c0 + j) = half4(v[j], v[j + 1], v[j + 2], v[j + 3]);
+            for (uint s = 1; s < TPR; s *= 2) sum += simd_shuffle_xor(sum, s);
+            if (c0 == 0) {
+                const float c = exp(m - mn);
+                cs[row] = c, ls[row] = ls[row] * c + sum, ms[row] = mn;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+#pragma unroll
+        for (uint16_t i = 0; i < o.get_capacity(); ++i)
+            if (o.is_valid_element(i)) o[i] *= cs[o.get_multidimensional_index(i)[1]];
+        auto vt = V.slice(0, slot);
+        op2.run(P, vt, o);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+#pragma unroll
+    for (uint16_t i = 0; i < o.get_capacity(); ++i) {
+        if (!o.is_valid_element(i)) continue;
+        const auto idx = o.get_multidimensional_index(i);
+        const uint col = idx[0], row = idx[1];
+        if (row >= n) continue;
+        device const float *pj = proj + (ulong)(t0 + row) * p.in_tok;
+        out[((ulong)(t0 + row) * p.hq + h) * 128 + col] = o[i] / ls[row] / (1.0f + exp(-pj[p.off_gate + h * 128 + col]));
+    }
 }
 
 kernel void moe_group(device const uint *ids [[buffer(0)]], device uint *offs [[buffer(1)]], device uint *list [[buffer(2)]],

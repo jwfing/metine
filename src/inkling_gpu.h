@@ -6,6 +6,7 @@
 #include <vector>
 
 const uint32_t kInkPrefill = 1024, kInkSmallPrefill = 1, kSpecMax = 8;
+const uint32_t kRelPad = 160;
 const uint32_t kTopGroups = 128, kInkDenseGemv = 16;
 
 struct SampleParams {
@@ -25,6 +26,7 @@ struct InklingGpu {
                      *ffn_conv = nullptr;
         const Tensor *attn_query = nullptr, *ffn_query = nullptr, *router = nullptr, *router_bias = nullptr;
         const Tensor *w13 = nullptr, *s13 = nullptr, *f13 = nullptr, *w2 = nullptr, *s2 = nullptr, *f2 = nullptr, *ctrl[4][3] = {};
+        GpuBuf rel_pad;
     };
     struct VisitBufs {
         GpuBuf kc, vc, hist[4], hlog[4];

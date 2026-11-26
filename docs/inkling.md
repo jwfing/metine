@@ -413,6 +413,55 @@ DSpark 最长草稿 7 个，验证块最长 8 个 token（pp8 111.7 tok/s，约 
 
 正确性：`inkling_attn_test 1300`（`inkling_attn_test` 加了 `ink_attn_hist_b` 调度）最大相对误差 9.9e-4；`inkling_moe_test` OK；`--prefill` 8/8；`--prefill-vs-step` 在 N = 3、17、33、130、600、1024、1025、1026、1028、1029、1030、1100、2049、2051、2100、3075 时下一个 token 相同。N = 1027 时不同（200008 对 200004，块长 1024 时这一项原来相同）。logits 差 0.196，改前是 0.219，同一量级；跨块边界的相邻长度都相同。所以按 N = 200 的先例判为路由近似并列。256 个位置 280/282；`check_prompt_cache.py inkling` 与 `check_dspark.py 128 2` 通过（61.6 / 43.3 / 56.1 / 63.3 tok/s）。
 
+### 预填充注意力改用 matmul2d
+
+原来的 `ink_attn_b` 每个线程组处理一个 token 与一个 KV 头，每次只取一个 key，用 `simd_sum` 求点积。按 `inkling_attn_test` 计时，1024 个查询（位置 1024–2047）每层约 12 ms（滑动窗口）与 18 ms（全局）；整段 2048 个 token 约 673 ms。
+
+新内核（块长 > 16 时使用）：
+
+- 线程组为一个查询头 × 32 个 token，128 线程。
+- 每次取 32 个 key，直接从 KV 缓存读。
+- S = Q·Kᵀ 与 O += P·V 用 `matmul2d`；Q 用 fp32，K、V、P 用 fp16，累加为 fp32。
+- 相对位置偏置：r·rel[:, pos − t] 不能写成矩阵乘。对每个 8 行的块，只需要 40 个连续的距离，所以用 8 × 8 simdgroup 矩阵算出 G = R·Rel 的一条带，每个分数只查一次表。
+  - `rel_proj` 在加载时复制成两端补零的 `rel_pad`（前 64、后 96 列），带的读取不越界。
+  - 距离 ≥ ext 的偏置取 0。
+- 在线 softmax 中，每行由 4 个线程同时处理，m、l 与缩放系数放在线程组内存。O 是协作张量，按行乘缩放系数。
+
+KV 缓存容量向上取整到 32 的倍数，32 个 key 的块不会跨过环形缓冲区的末尾。
+
+调优过程（同一测试，滑动窗口层）：
+
+| 版本 | 每层耗时 |
+|---|---|
+| fp32 simdgroup 8 × 8 分块 | 12.1 ms |
+| matmul2d，64 行，偏置逐元素算 | 4.9 ms |
+| 偏置改用 G 带 | 4.6 ms |
+| softmax 每行多线程并行 | 4.1 ms |
+| 32 行（线程组内存减半，一个核能放下多个线程组） | 3.4 ms |
+| 偏置从 `rel_pad` 直接读，去掉每块的拷贝与一次屏障 | 2.7 ms |
+
+只算两次 matmul2d、不算 softmax 与偏置时为 0.6 ms，剩下的是标量部分。
+
+其他结果：
+
+- 改用 fp16 Q 后，误差 2.8e-3 超过测试的 2e-3，所以 Q 保留 fp32。
+- P 改用 fp32 后，慢 33%，误差几乎不变，所以 P 用 fp16。
+
+块长 ≤ 16（DSpark 验证、小块）仍用原来逐 token 的内核，改名为 `ink_attn_bs`。用新内核时，DSpark 在 1547 个 token 的提示上从 55.7 降到 51.2 tok/s。
+
+实测 pp512 776、pp2048 829、pp4096 805 tok/s；tg128 49.6。
+
+正确性：
+
+- `inkling_attn_test` 在 77、897、1300、2048、2600 个位置通过（2600 时滑动窗口的环形缓冲区会回绕）。测试现在同时跑 1024 块的 `ink_attn_b` 与 16 块的 `ink_attn_bs`。2048 时 `ink_attn_b` 误差 7.6e-4 与 8.2e-4，与原来相同。
+- `--prefill-vs-step` 在 N = 3、17、33、600、897、1000、1024、1025、1056、2100 时下一个 token 相同。用的提示换成了 PRD 与 README 的分词。
+- `--prefill` 8/8：logits 误差 0.123，同一提示下改前是 0.093。
+- `inkling_moe_test` 与 `check_prompt_cache.py inkling` 通过。
+- `check_dspark.py`：代码提示与两个长提示在 k = 1、2、3、7 下都逐字相同。“用三段话介绍上海的历史。”在 4 个 k 下都不同。
+  - 逐 token 贪心输出与改前逐字相同。分歧在第 105 个生成 token：逐 token 路径的前两名是“苏”与“南”，logits 只差 0.113。
+  - DSpark 一次预填充全部 25 个提示 token，逐 token 贪心先预填充 24 个、最后一个走解码，两条路径数值本来就不同。
+  - 这一处在改前落在同一边，改后落在另一边，判为近似并列。P 改为 fp32 也一样。
+
 ## 推测解码（T6.7）
 
 DSpark 草稿模型的结构（`config.json` 的 `mtp_config`，DSPARK Q8_0 GGUF 的元数据，llama.cpp `src/models/dflash.cpp` 与 `src/models/dspark.cpp`）：
