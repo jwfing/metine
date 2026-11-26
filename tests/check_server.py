@@ -24,16 +24,20 @@ def post(body, raw=False):
 
 def stream(body):
     status, text = post(dict(body, stream=True))
-    content, reasoning, finish = "", "", None
+    content, reasoning, finish, usage = "", "", None, None
     assert status == 200 and text.rstrip().endswith("data: [DONE]"), text[-300:]
     for line in text.split("\n"):
         if not line.startswith("data: ") or line == "data: [DONE]":
             continue
-        ch = json.loads(line[6:])["choices"][0]
+        ev = json.loads(line[6:])
+        usage = ev.get("usage") or usage
+        if not ev["choices"]:
+            continue
+        ch = ev["choices"][0]
         content += ch["delta"].get("content", "")
         reasoning += ch["delta"].get("reasoning_content", "")
         finish = ch["finish_reason"] or finish
-    return content, reasoning, finish
+    return content, reasoning, finish, usage
 
 
 LOG.parent.mkdir(exist_ok=True)
@@ -66,8 +70,11 @@ try:
               repr(msg["content"][:80]))
         check(f"{model}: reasoning in its own field", len(msg.get("reasoning_content", "")) > 0 and "<" not in msg["content"])
         check(f"{model}: usage counts", r["usage"]["completion_tokens"] > 0 and r["usage"]["prompt_tokens"] > 0)
-        c, rs, fin = stream(body)
+        c, rs, fin, su = stream(body)
         check(f"{model}: streamed deltas equal the non-stream message", c == msg["content"] and rs == msg.get("reasoning_content", "") and fin == "stop")
+        check(f"{model}: no streamed usage unless asked", su is None)
+        su = stream(dict(body, stream_options={"include_usage": True}))[3]
+        check(f"{model}: streamed usage equals the non-stream usage", su == r["usage"], f"{su} vs {r['usage']}")
     tools = [{"type": "function", "function": {"name": "get_weather", "description": "Get the current weather for a city",
                                                "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}}]
     for model in ["inkling", "qwen"]:

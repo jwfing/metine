@@ -220,6 +220,8 @@ void chat(int fd, Engine &e, const Json &req, const std::map<std::string, std::s
     if (sp.temperature < 0 || (sp.temperature > 0 && sp.temperature < 1e-3f)) throw std::runtime_error("temperature must be 0 or >= 0.001");
     const Json *sj = req.find("stream");
     const bool stream = sj && sj->kind == Json::Bool && sj->b;
+    const Json *so = req.find("stream_options"), *iu = so && so->kind == Json::Object ? so->find("include_usage") : nullptr;
+    const bool stream_usage = stream && iu && iu->kind == Json::Bool && iu->b;
     Sampler sampler(sp);
     m5e_throw = false;
     const bool greedy = sp.temperature == 0;
@@ -413,6 +415,9 @@ void chat(int fd, Engine &e, const Json &req, const std::map<std::string, std::s
     if (stream) {
         if (!calls.empty()) send_all(fd, chunk("\"tool_calls\":" + calls_json, ""));
         send_all(fd, chunk("", finish));
+        if (stream_usage)
+            send_all(fd, "data: {\"id\":\"" + id + "\",\"object\":\"chat.completion.chunk\",\"created\":" + created + ",\"model\":" + jstr(e.name) +
+                             ",\"choices\":[],\"usage\":" + usage + "}\n\n");
         send_all(fd, "data: [DONE]\n\n");
         return;
     }

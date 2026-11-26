@@ -11,11 +11,11 @@ m5e serve --models inkling=models/inkling-2-mini-m5w,qwen=models/qwen3.8-27b-m5w
 - `GET /health`：`{"status":"ok","model":<当前模型>}`。
 - `GET /v1/models`：列出 `--models` 里的名字。
 - `POST /v1/chat/completions`：
-  - 读取：`model`、`messages`（`role`、`content` 为字符串或文本片段数组、助手消息可带 `reasoning_content`）、`stream`、`max_tokens` / `max_completion_tokens`（默认 2048）、`temperature`、`top_p`、`top_k`、`min_p`、`presence_penalty`、`repetition_penalty`、`seed`、`reasoning_effort`。
+  - 读取：`model`、`messages`（`role`、`content` 为字符串或文本片段数组、助手消息可带 `reasoning_content`）、`stream`、`stream_options.include_usage`、`max_tokens` / `max_completion_tokens`（默认 2048）、`temperature`、`top_p`、`top_k`、`min_p`、`presence_penalty`、`repetition_penalty`、`seed`、`reasoning_effort`。
   - `reasoning_effort`：Inkling 取 none、minimal、low、medium、high、xhigh、max（不给时 0.9）；Qwen 的 none 关闭思考，low、medium、xhigh 原样，high 与不给时按 xhigh。
   - 默认采样：Inkling temperature 1、top_p 1；Qwen 思考时 1.0 / 0.95 / top_k 20，不思考时 0.7 / 0.8 / presence 1.5（同 `m5e run`）。
   - 回复：`choices[0].message.content` 与 `reasoning_content` 分开；`finish_reason` 为 stop（遇到 EOS）或 length；`usage`。
-  - `stream: true`：SSE，先发 `role`，再逐段发 `reasoning_content` 或 `content` 增量，最后一块带 `finish_reason`，以 `data: [DONE]` 结束。
+  - `stream: true`：SSE，先发 `role`，再逐段发 `reasoning_content` 或 `content` 增量，最后一块带 `finish_reason`，以 `data: [DONE]` 结束。`stream_options.include_usage` 为 true 时，`[DONE]` 前多发一块，`choices` 为空，带 `usage`。
 
 流式时发送失败（客户端断开）就停止生成，日志记 `finish client disconnected`。生成在多字节字符中间停下（达到 max_tokens 或遇到特殊 token）时，不完整的尾部字节丢弃并记日志，不进 JSON。`max_tokens` 须在 1 到上下文长度之间，`seed` 须是非负整数，采样参数越界（如 top_p > 1）回 400。
 
