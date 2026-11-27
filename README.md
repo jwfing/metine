@@ -1,6 +1,6 @@
 # m5e
 
-只面向一台 Apple M5 Pro（16 核 GPU，48 GB 统一内存）的大模型推理引擎。支持 Qwen3.8-27B 与 Inkling 2 Mini。GPU（Metal 4）做全部前向；CPU 只做分词、采样与调度。除系统框架（Metal、Foundation、Accelerate）外没有第三方运行时依赖。
+以 Apple M5 Pro（16 核 GPU，48 GB 统一内存）为主的大模型推理引擎，其他有 Metal 4 的 Apple 芯片也能运行（见下文“其他芯片”）。支持 Qwen3.8-27B 与 Inkling 2 Mini。GPU（Metal 4）做全部前向；CPU 只做分词、采样与调度。除系统框架（Metal、Foundation、Accelerate）外没有第三方运行时依赖。
 
 需求见 [PRD.md](./PRD.md)，任务与结论见 [TASKS.md](./TASKS.md)，开发约定见 [agents.md](./agents.md)。
 
@@ -43,6 +43,8 @@ m5e run -m models/inkling-2-mini-m5w -p "..." --temp 0 --dspark models/unsloth__
 m5e bench -m <m5w 目录> -p 512 -n 128
 m5e serve --models inkling=models/inkling-2-mini-m5w,qwen=models/qwen3.8-27b-m5w --port 8080
 m5e info <gguf | safetensors | 目录>
+m5e device
+m5e tune -m models/inkling-2-mini-m5w
 ```
 
 - `run`：按模型的对话模板包装提示（`--raw` 跳过）。Qwen 有 MTP 头时默认 `--spec 2` 推测解码；`--prompt-cache` 保存或复用提示的模型状态：完全命中时首 token 约 0.05–0.1 s；命中后还剩新 token 时，Inkling 在 4 个新 token 时约 0.13–0.18 s，Qwen 剩 ≤ 8 个时约 0.15 s，更多时要先预填充剩余部分（Qwen 几十个 token 约 0.36 s，见 T4.5）。
@@ -57,10 +59,20 @@ m5e info <gguf | safetensors | 目录>
 | Qwen 4-bit 预填充 pp512 / pp2048 | 402 / 363 tok/s | 309 / 307 | 392 / 411 | 1.03 / 0.88 |
 | Qwen IQ3_S 解码 tg128 | 15.7 tok/s | 18.2 | | 0.87 |
 | Inkling 解码 tg128 | 49.0 tok/s（提交开销 1.6%） | 35.3（IQ4_NL） | 不支持 | 1.39 |
-| Inkling DSpark 推测解码，代码提示（草稿长度 2） | 55.4 tok/s | | 不支持 | 1.57 |
-| Inkling 预填充 pp512 / pp2048 | 1027 / 1130 tok/s | 435 / 373 | 不支持 | 2.36 / 3.03 |
+| Inkling DSpark 推测解码，代码提示（草稿长度 2） | 57.3 tok/s | | 不支持 | 1.62 |
+| Inkling 预填充 pp512 / pp2048 | 1020 / 1130 tok/s | 435 / 373 | 不支持 | 2.34 / 3.03 |
+| Inkling 短提示预填充 pp16 / pp48（专家阈值 4，T9.4） | 169 / 346 tok/s | | 不支持 | |
 
 `python bench/regression.py [--llama]` 重跑 m5e 的全部基准（llama.cpp 只在加 `--llama` 时重跑，否则取 T0.9 的数；MLX 不重跑），写入 `bench/regression.md` 与 `.json`，与上次结果比较：吞吐下降超过 5% 或提交开销升高超过 1 个百分点时退出码为 1。
+
+## 其他芯片
+
+- M4、M4 Pro、M5 等有 Metal 4 的芯片复用同一套内核，只在本机（M5 Pro）实测过；其他芯片能否跑满、参数是否最优未验证。构建用了 `-mcpu=native`，请在目标机器上自己构建。
+- `m5e device` 打印 GPU 家族、是否有神经加速器、核数、内存、推荐工作集上限，以及 `matmul2d` 内核能否建管线。
+- 内存：加载时估算 GPU 内存，超过推荐工作集上限就报错退出；Inkling 预填充块长按剩余内存在 2048 / 1024 / 512 中选。Inkling 上下文 32768 时约 21.2 GB、Qwen 4-bit 约 18.4 GB，24 GB 及以下的机器放不下。
+- `matmul2d` 内核建不了管线时自动回退到不用张量运算的内核，预填充慢得多（本机 Inkling pp2048 约 150 tok/s）。
+- `m5e tune -m <inkling m5w 目录>`：在当前机器上实测 Inkling 预填充的切换阈值、稠密内核与块长（约 1 分钟），写入模型目录下的 `tune-<设备>-<核数>c.txt`，之后加载时自动使用。
+- 细节与本机数据见 [docs/chips.md](./docs/chips.md)。
 
 ## 正确性测试
 
@@ -91,4 +103,4 @@ PRD 第 6 节的原目标中，Qwen 逐 token 解码（含“不低于最快现�
 
 - `src/`：引擎（`qwen_gpu`、`inkling_gpu`、`gpu.mm` 运行时、`convert`、`server`、分词与模板、CPU 参考 `qwen_ref`、`inkling_ref`）；`src/kernels/*.metal`：GPU 内核。
 - `bench/`：基准工具与结果文档（`baseline.md`、`decode.md`、`mtp.md`、`prefill.md`、`regression.md`；与 oMLX 的对比见 `omlx.md`，与 Atomic Engine、ollama、oMLX 的对比见 `engines.md`）。
-- `tests/`：单测与对照脚本。`docs/`：Inkling 实现说明、服务说明。
+- `tests/`：单测与对照脚本。`docs/`：Inkling 实现说明、服务说明、多芯片支持（`chips.md`）。

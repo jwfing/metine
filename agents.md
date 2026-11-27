@@ -2,7 +2,7 @@
 
 ## 项目
 
-`m5e`：只面向本机 Apple M5 Pro（16 核 GPU，48 GB）的推理引擎。支持 Qwen3.8-27B 与 Inkling 2 Mini。GPU 为主，CPU 做分词、采样、调度。
+`m5e`：以本机 Apple M5 Pro（16 核 GPU，48 GB）为主的推理引擎，其他有 Metal 4 的 Apple 芯片也能运行（PRD 5.6）。支持 Qwen3.8-27B 与 Inkling 2 Mini。GPU 为主，CPU 做分词、采样、调度。
 
 需求见 [PRD.md](./PRD.md)，执行清单见 [TASKS.md](./TASKS.md)。
 
@@ -13,6 +13,7 @@
 - Objective-C++ 文件用 `-fobjc-arc`；头文件只暴露 C++ 类型（Metal 对象以 `void *` 持有）。
 - GPU 运行时（`src/gpu.mm`）：Metal 4 命令队列、驻留集、参数表按 GPU 地址绑定；缓冲区须在 `begin()` 之前分配。
 - Inkling：`m5e convert <inkling_dir> <out_dir>` 把原生权重转成 m5w（稠密 Q8_0，专家原生 NVFP4/MXFP8）；`InklingRef`（`src/inkling_ref.cpp`，CPU 参考）读原生、GGUF 或 m5w。`InklingGpu`（`src/inkling_gpu.cpp`）读 m5w 在 GPU 上解码，内核在 `src/kernels/inkling*.metal`、`moe.metal`。DSpark 推测解码：`DsparkGpu`（`src/dspark_gpu.cpp`，内核 `dspark.metal`）直接读 DSPARK Q8_0 GGUF 草稿，与 `InklingGpu` 共用 `Gpu`、嵌入与 unembed，只做贪心。
+- 多芯片（docs/chips.md）：`Gpu::device` 是设备档案（`src/gpu.mm`）；加载时检查内存预算；Inkling 预填充参数在 `InkTune`，`m5e tune`（`src/tune.cpp`）写模型目录下的调参文件；`matmul2d` 内核建不了管线时回退。测试用环境变量 `M5E_WORKING_SET_GB`、`M5E_NO_TENSOR=1`、`M5E_INK_TUNE`。
 - 服务：`m5e serve`（`src/server.cpp`），OpenAI 兼容 `/v1/chat/completions`，单模型驻留，按请求的 `model` 切换。请求解析阶段 `M5E_FAIL` 抛 `M5eError`（`m5e_throw`），回 400；生成与 GPU 错误仍直接退出。
 - 推理后端：`QwenGpu`（`src/qwen_gpu.cpp`，读 `m5e convert` 生成的 m5w 目录；源可以是 MLX 4-bit 目录，也可以是 GGUF 加 HF 配置目录）；`QwenRef`（`src/qwen_ref.cpp`，CPU 浮点参考，只用于对照测试）。内核在 `src/kernels/*.metal`，编译成 `build/m5e.metallib`。
 - 除系统框架（Metal、Foundation、Accelerate）外无第三方运行时依赖。

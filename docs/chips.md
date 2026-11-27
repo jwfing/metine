@@ -51,3 +51,9 @@
 | 调参文件（`attn_scalar=32,expert_gemv=4`，注意力按位置 0 测的版本） | 123.6 | 167.1–169.3 | 257.7–259.9 | 345.3–346.2 | 1022.2 | 1128.5–1132.9 |
 
 - 正确性（默认专家阈值 4）：`--prefill-vs-step` N = 5、9、16、33、48、600 下一个 token 相同；`--prefill` 8/8；`check_prompt_cache.py inkling`、`check_dspark.py 128 2`、`inkling_moe_test` 全部通过。
+
+## 收尾（T9.5）
+
+- README（“其他芯片”一节）、agents.md 写明支持范围、`m5e device`、`m5e tune` 与测试用环境变量。
+- 回归（`python bench/regression.py`，提交 509e081）：全部指标与上次持平或更高，退出码 0。Inkling pp512 / pp2048 1020.0 / 1130.0，tg128 49.19，DSpark 代码提示 57.25；Qwen 4-bit pp512 / pp2048 401.4 / 362.7，tg128 17.56，MTP 30.48；IQ3_S tg128 15.85。`check_server.py` 全部通过。
+- 没有其他芯片的真机，其他芯片上的速度与参数是否最优未验证（PRD 6.2 不设目标）。
