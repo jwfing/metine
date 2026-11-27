@@ -19,12 +19,13 @@ struct Q8MParams {
 };
 
 struct InkTune {
-    uint32_t chunk = kInkPrefillMax, dense_gemv = kInkDenseGemv, attn_scalar = kInkDenseGemv, expert_gemv = 48;
+    uint32_t chunk = kInkPrefillMax, dense_gemv = kInkDenseGemv, attn_scalar = kInkDenseGemv, expert_gemv = 4;
     bool dense_mm = false;
 
     static InkTune defaults(bool tensor);
     void apply(const std::string &spec);
-    std::string describe() const;
+    std::string spec() const;
+    static std::string path(const std::string &dir, const Device &d, bool tensor);
 };
 
 struct InklingGpu {
@@ -46,6 +47,7 @@ struct InklingGpu {
     Gpu gpu;
     uint32_t max_ctx, chunk = 0;
     InkTune tune;
+    bool tensor = true;
     std::vector<LayerW> layers;
     std::vector<VisitBufs> visits;
     const Tensor *embed = nullptr, *unembed = nullptr, *embed_norm = nullptr, *final_norm = nullptr, *out_query = nullptr;
@@ -58,7 +60,7 @@ struct InklingGpu {
     float presence = 0.0f, repetition = 1.0f;
     std::vector<uint8_t> snap;
 
-    InklingGpu(const std::string &dir, uint32_t max_ctx);
+    InklingGpu(const std::string &dir, uint32_t max_ctx, bool tune_file = true);
     int32_t step(int32_t token);
     int32_t prefill(const int32_t *toks, uint32_t n);
     void snapshot(const std::vector<int32_t> &toks);

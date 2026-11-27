@@ -9,6 +9,8 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <unordered_map>
 
 namespace {
@@ -114,13 +116,19 @@ void InkTune::apply(const std::string &spec) {
     }
 }
 
-std::string InkTune::describe() const {
+std::string InkTune::spec() const {
     auto n = [](uint32_t v) { return v == UINT32_MAX ? std::string("all") : std::to_string(v); };
-    return "chunk " + std::to_string(chunk) + ", dense GEMV <= " + n(dense_gemv) + " tokens, dense matmul " + (dense_mm ? "simdgroup" : "matmul2d") +
-           ", scalar attention <= " + n(attn_scalar) + ", expert GEMV <= " + n(expert_gemv);
+    return "chunk=" + std::to_string(chunk) + ",dense_gemv=" + n(dense_gemv) + ",attn_scalar=" + n(attn_scalar) + ",expert_gemv=" + n(expert_gemv) +
+           ",dense_mm=" + (dense_mm ? "1" : "0");
 }
 
-InklingGpu::InklingGpu(const std::string &dir, uint32_t max_ctx_)
+std::string InkTune::path(const std::string &dir, const Device &d, bool tensor) {
+    std::string name;
+    for (char ch : d.name) name += isalnum((unsigned char)ch) ? ch : '-';
+    return dir + "/tune-" + name + "-" + std::to_string(d.cores) + "c" + (tensor ? "" : "-fallback") + ".txt";
+}
+
+InklingGpu::InklingGpu(const std::string &dir, uint32_t max_ctx_, bool tune_file)
     : cfg(load_inkling_config(dir)), wf(load_weights(dir)), gpu(M5E_METALLIB), max_ctx(max_ctx_) {
     const InklingConfig &c = cfg;
     if (wf.format != "m5w" || std::find(wf.st_meta.begin(), wf.st_meta.end(), std::make_pair(std::string("model"), std::string("inkling2_loop"))) == wf.st_meta.end())
@@ -260,13 +268,20 @@ InklingGpu::InklingGpu(const std::string &dir, uint32_t max_ctx_)
             if (!full(vi)) b += 2ull * c.kv_heads * cap(vi, TM) * kHead * 2;
         return b;
     };
-    bool tensor = gpu.device.tensor;
+    tensor = gpu.device.tensor;
     for (const char *k : {"ink_q8_m2d", "ink_attn_b", "moe_gate_up_mm", "moe_down_mm"}) tensor = tensor && gpu.has_pipeline(k);
     if (!tensor) M5E_LOG("inkling gpu: matmul2d kernels unavailable, prefill uses the simdgroup / GEMV fallback (slower)");
     tune = InkTune::defaults(tensor);
+    if (const std::string tp = InkTune::path(dir, gpu.device, tensor); tune_file && std::filesystem::exists(tp)) {
+        std::ifstream f(tp);
+        std::string line;
+        if (!std::getline(f, line)) M5E_FAIL("inkling gpu: cannot read %s", tp.c_str());
+        tune.apply(line);
+        M5E_LOG("inkling gpu: tuning from %s", tp.c_str());
+    }
     if (const char *e = getenv("M5E_INK_TUNE")) tune.apply(e);
     if (!tensor && (tune.attn_scalar != UINT32_MAX || tune.expert_gemv != UINT32_MAX || (!tune.dense_mm && tune.dense_gemv != UINT32_MAX)))
-        M5E_FAIL("inkling gpu: tuning '%s' needs matmul2d kernels, which are unavailable", tune.describe().c_str());
+        M5E_FAIL("inkling gpu: tuning '%s' needs matmul2d kernels, which are unavailable", tune.spec().c_str());
     const uint64_t base = gpu.allocated(), limit = gpu.device.working_set;
     chunk = 0;
     for (uint32_t TM = tune.chunk; TM >= kInkPrefillMax / 4; TM /= 2)
@@ -299,7 +314,7 @@ InklingGpu::InklingGpu(const std::string &dir, uint32_t max_ctx_)
     reset();
     gpu.check_budget("inkling gpu");
     tune.chunk = chunk;
-    M5E_LOG("inkling gpu: prefill %s", tune.describe().c_str());
+    M5E_LOG("inkling gpu: prefill tuning %s", tune.spec().c_str());
     M5E_LOG("inkling gpu: prefill chunk %u, GPU memory %.2f GB (estimated %.2f GB), working set %.2f GB", chunk,
             gpu.allocated() / 1e9, estimate / 1e9, limit / 1e9);
     M5E_LOG("inkling gpu: %d visits, ctx %u, KV caches %.2f GB", c.visits(), max_ctx, kv_bytes / 1e9);
