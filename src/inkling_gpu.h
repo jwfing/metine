@@ -18,6 +18,15 @@ struct Q8MParams {
     uint32_t k, rows, T, in_tok, out_tok, row_out0;
 };
 
+struct InkTune {
+    uint32_t chunk = kInkPrefillMax, dense_gemv = kInkDenseGemv, attn_scalar = kInkDenseGemv, expert_gemv = 48;
+    bool dense_mm = false;
+
+    static InkTune defaults(bool tensor);
+    void apply(const std::string &spec);
+    std::string describe() const;
+};
+
 struct InklingGpu {
     struct LayerW {
         bool full = false, mx = false;
@@ -36,6 +45,7 @@ struct InklingGpu {
     WeightFile wf;
     Gpu gpu;
     uint32_t max_ctx, chunk = 0;
+    InkTune tune;
     std::vector<LayerW> layers;
     std::vector<VisitBufs> visits;
     const Tensor *embed = nullptr, *unembed = nullptr, *embed_norm = nullptr, *final_norm = nullptr, *out_query = nullptr;

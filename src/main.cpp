@@ -56,8 +56,10 @@ std::string shape_str(const std::vector<int64_t> &shape) {
 int cmd_device() {
     Gpu gpu(M5E_METALLIB);
     const Device &d = gpu.device;
-    printf("name\t%s\nfamily\tApple%u\ngpu_cores\t%u\nneural_accelerators\t%d\nmemory_gb\t%.2f\nworking_set_gb\t%.2f\noverrides\t%s\n",
-           d.name.c_str(), d.family, d.cores, d.neural, d.memory / 1e9, d.working_set / 1e9, d.overrides.empty() ? "-" : d.overrides.c_str() + 1);
+    bool tensor = d.tensor;
+    for (const char *k : {"ink_q8_m2d", "ink_attn_b", "moe_gate_up_mm", "moe_down_mm", "gemm_q4"}) tensor = tensor && gpu.has_pipeline(k);
+    printf("name\t%s\nfamily\tApple%u\ngpu_cores\t%u\nneural_accelerators\t%d\ntensor_kernels\t%d\nmemory_gb\t%.2f\nworking_set_gb\t%.2f\noverrides\t%s\n",
+           d.name.c_str(), d.family, d.cores, d.neural, tensor, d.memory / 1e9, d.working_set / 1e9, d.overrides.empty() ? "-" : d.overrides.c_str() + 1);
     return 0;
 }
 

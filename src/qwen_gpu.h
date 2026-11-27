@@ -40,6 +40,7 @@ struct QwenGpu {
     GpuBuf e, cat, mtp_x, mtp_logits, scratch_seen;
     GpuBuf pf_x, pf_a, pf_as, pf_proj, pf_y, pf_q, pf_ffn;
     uint32_t prefill_chunk = 512;
+    bool tensor = true;
 
     QwenGpu(const std::string &m5w_dir, uint32_t max_ctx);
     const float *forward(int32_t token, std::vector<float> *layer_out = nullptr, int32_t next = -1);

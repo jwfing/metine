@@ -16,7 +16,7 @@ struct GpuBuf {
 struct Device {
     std::string name, overrides;
     uint32_t family = 0, cores = 0;
-    bool neural = false;
+    bool neural = false, tensor = true;
     uint64_t memory = 0, working_set = 0;
 
     std::string describe() const;
@@ -45,10 +45,16 @@ struct Gpu {
     uint64_t addr(const Tensor &t) const;
     uint64_t allocated() const;
     void check_budget(const char *who) const;
+    bool has_pipeline(const std::string &kernel);
 
     void begin();
     void dispatch(const std::string &kernel, uint32_t groups_x, uint32_t groups_y, uint32_t threads,
                   std::initializer_list<uint64_t> addrs, const void *params, uint32_t params_bytes);
     void barrier();
+
+  private:
+    void *pipeline(const std::string &kernel, bool must);
+
+  public:
     double end_and_wait();
 };

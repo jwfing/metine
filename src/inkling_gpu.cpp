@@ -14,7 +14,7 @@
 namespace {
 
 const uint32_t kTopMax = 32, kChunk = 64, kHead = 128;
-const uint32_t kSlotH = 4, kSlotPre = 5, kSlots = 6, kMixSlices = 9, kInkGemv = 48;
+const uint32_t kSlotH = 4, kSlotPre = 5, kSlots = 6, kMixSlices = 9;
 
 struct MixParams {
     uint32_t h, n, nq, layers, tmax;
@@ -85,6 +85,39 @@ struct RollParams {
     uint32_t kv, h, keep, rows;
 };
 
+}
+
+InkTune InkTune::defaults(bool tensor) {
+    InkTune t;
+    if (!tensor) t.attn_scalar = t.expert_gemv = UINT32_MAX, t.dense_mm = true;
+    return t;
+}
+
+void InkTune::apply(const std::string &spec) {
+    for (size_t b = 0; b <= spec.size();) {
+        size_t e = spec.find(',', b);
+        if (e == std::string::npos) e = spec.size();
+        if (e == b) M5E_FAIL("inkling tune: empty entry in '%s'", spec.c_str());
+        const std::string item = spec.substr(b, e - b), key = item.substr(0, item.find('=')), val = item.find('=') == std::string::npos ? "" : item.substr(item.find('=') + 1);
+        uint32_t v = UINT32_MAX;
+        if (val != "all") {
+            if (val.empty() || val.find_first_not_of("0123456789") != std::string::npos || val.size() > 9) M5E_FAIL("inkling tune: bad value in '%s'", item.c_str());
+            v = (uint32_t)std::stoul(val);
+        }
+        if (key == "chunk" && (v == kInkPrefillMax || v == kInkPrefillMax / 2 || v == kInkPrefillMax / 4)) chunk = v;
+        else if (key == "dense_gemv") dense_gemv = v;
+        else if (key == "attn_scalar") attn_scalar = v;
+        else if (key == "expert_gemv") expert_gemv = v;
+        else if (key == "dense_mm" && v <= 1) dense_mm = v;
+        else M5E_FAIL("inkling tune: bad entry '%s' (keys chunk=2048|1024|512, dense_gemv, attn_scalar, expert_gemv = N|all, dense_mm=0|1)", item.c_str());
+        b = e + 1;
+    }
+}
+
+std::string InkTune::describe() const {
+    auto n = [](uint32_t v) { return v == UINT32_MAX ? std::string("all") : std::to_string(v); };
+    return "chunk " + std::to_string(chunk) + ", dense GEMV <= " + n(dense_gemv) + " tokens, dense matmul " + (dense_mm ? "simdgroup" : "matmul2d") +
+           ", scalar attention <= " + n(attn_scalar) + ", expert GEMV <= " + n(expert_gemv);
 }
 
 InklingGpu::InklingGpu(const std::string &dir, uint32_t max_ctx_)
@@ -227,9 +260,16 @@ InklingGpu::InklingGpu(const std::string &dir, uint32_t max_ctx_)
             if (!full(vi)) b += 2ull * c.kv_heads * cap(vi, TM) * kHead * 2;
         return b;
     };
+    bool tensor = gpu.device.tensor;
+    for (const char *k : {"ink_q8_m2d", "ink_attn_b", "moe_gate_up_mm", "moe_down_mm"}) tensor = tensor && gpu.has_pipeline(k);
+    if (!tensor) M5E_LOG("inkling gpu: matmul2d kernels unavailable, prefill uses the simdgroup / GEMV fallback (slower)");
+    tune = InkTune::defaults(tensor);
+    if (const char *e = getenv("M5E_INK_TUNE")) tune.apply(e);
+    if (!tensor && (tune.attn_scalar != UINT32_MAX || tune.expert_gemv != UINT32_MAX || (!tune.dense_mm && tune.dense_gemv != UINT32_MAX)))
+        M5E_FAIL("inkling gpu: tuning '%s' needs matmul2d kernels, which are unavailable", tune.describe().c_str());
     const uint64_t base = gpu.allocated(), limit = gpu.device.working_set;
     chunk = 0;
-    for (uint32_t TM : {kInkPrefillMax, kInkPrefillMax / 2, kInkPrefillMax / 4})
+    for (uint32_t TM = tune.chunk; TM >= kInkPrefillMax / 4; TM /= 2)
         if (base + chunk_bytes(TM) <= limit) {
             chunk = TM;
             break;
@@ -258,6 +298,8 @@ InklingGpu::InklingGpu(const std::string &dir, uint32_t max_ctx_)
     }
     reset();
     gpu.check_budget("inkling gpu");
+    tune.chunk = chunk;
+    M5E_LOG("inkling gpu: prefill %s", tune.describe().c_str());
     M5E_LOG("inkling gpu: prefill chunk %u, GPU memory %.2f GB (estimated %.2f GB), working set %.2f GB", chunk,
             gpu.allocated() / 1e9, estimate / 1e9, limit / 1e9);
     M5E_LOG("inkling gpu: %d visits, ctx %u, KV caches %.2f GB", c.visits(), max_ctx, kv_bytes / 1e9);
@@ -532,7 +574,7 @@ void InklingGpu::encode_visit_b(int li, int vi, int msg_layer, uint32_t T) {
         const uint32_t rank = (uint32_t)c.gate_rank, mt = (T + 31) / 32;
         const CtrlBParams cb{H, nc, x_stride, (uint32_t)msg_layer * 4 + first, x_tok, core * 4, TM};
         auto wa = [&](uint32_t k, uint32_t part) { return gpu.addr(*L.ctrl[first + k][part]); };
-        if (T <= kInkDenseGemv) {
+        if (T <= tune.dense_gemv) {
             const CtrlParams cp{H, rank, nc, x_stride, (uint32_t)msg_layer * 4 + first, x_tok, core * 4};
             auto wc = [&](uint32_t k, uint32_t part) { return wa(std::min(k, nc - 1), part); };
             gpu.dispatch("ink_ctrl_down", (nc * rank + 7) / 8, T, 256, {wc(0, 0), wc(1, 0), wc(2, 0), x, pmsgs.addr, pz.addr}, &cp, sizeof(cp));
@@ -567,7 +609,7 @@ void InklingGpu::encode_visit_b(int li, int vi, int msg_layer, uint32_t T) {
     const NormBParams np{H, nin, in_tok, c.eps};
     gpu.dispatch("ink_norm_b", nin, T, 256, {in, n0, L.full ? gpu.addr(*L.norm[1]) : n0, L.full ? gpu.addr(*L.norm[2]) : n0, pnorm.addr}, &np, sizeof(np));
     gpu.barrier();
-    const bool m2d = T > kInkDenseGemv;
+    const bool gv = T <= tune.dense_gemv, m2d = !gv && !tune.dense_mm;
     auto to_half = [&](uint64_t x, uint64_t y, uint32_t n) {
         const uint32_t n4 = n / 4;
         gpu.dispatch("ink_to_half", (n4 + 255) / 256, 1, 256, {x, y}, &n4, 4);
@@ -593,7 +635,8 @@ void InklingGpu::encode_visit_b(int li, int vi, int msg_layer, uint32_t T) {
     }
     auto q8 = [&](uint64_t w, uint64_t x, uint64_t xh, uint64_t out, const Q8MParams &mp) {
         if (m2d) gpu.dispatch("ink_q8_m2d", (mp.rows + 63) / 64, (T + 127) / 128, 128, {w, xh, out}, &mp, sizeof(mp));
-        else gpu.dispatch("ink_q8_gv", (mp.rows + 7) / 8, (T + 7) / 8, 64, {w, x, out}, &mp, sizeof(mp));
+        else if (gv) gpu.dispatch("ink_q8_gv", (mp.rows + 7) / 8, (T + 7) / 8, 64, {w, x, out}, &mp, sizeof(mp));
+        else gpu.dispatch("ink_q8_mm", (mp.rows + 63) / 64, (T + 31) / 32, 128, {w, x, out}, &mp, sizeof(mp));
     };
     for (const Seg &sg : segs) {
         const Q8MParams mp{H, sg.rows, T, nin * H, P, sg.out0};
@@ -610,7 +653,7 @@ void InklingGpu::encode_visit_b(int li, int vi, int msg_layer, uint32_t T) {
                  &ap, sizeof(ap));
     gpu.barrier();
     gpu.dispatch("ink_attn_hist_b", (KV + 255) / 256, 1, 256, {pproj.addr, V.hist[0].addr, V.hist[1].addr, V.hlog[0].addr, V.hlog[1].addr}, &ap, sizeof(ap));
-    if (T <= kInkDenseGemv)
+    if (T <= tune.attn_scalar)
         gpu.dispatch("ink_attn_bs", c.kv_heads, T, 128, {pq.addr, pr.addr, gpu.addr(*L.rel_proj), V.kc.addr, V.vc.addr, pproj.addr, patt.addr}, &ap, sizeof(ap));
     else
         gpu.dispatch("ink_attn_b", c.heads, (T + 31) / 32, 128, {pq.addr, pr.addr, L.rel_pad.addr, V.kc.addr, V.vc.addr, pproj.addr, patt.addr}, &ap, sizeof(ap));
@@ -637,7 +680,7 @@ void InklingGpu::encode_visit_b(int li, int vi, int msg_layer, uint32_t T) {
         fin = psrc.addr;
     }
     RouteParams rt{(uint32_t)c.experts, H, (uint32_t)c.top_k, c.route_scale, 1, c.eps};
-    if (T <= kInkDenseGemv) {
+    if (T <= tune.dense_gemv) {
         gpu.dispatch("moe_route", (c.experts + 7) / 8, T, 256,
                      {gpu.addr(*L.router), gpu.addr(*L.router_bias), fin, pscores.addr, pcounter.addr, pids.addr, pwts.addr, gpu.addr(*L.ffn_norm), pxn.addr},
                      &rt, sizeof(rt));
@@ -658,7 +701,7 @@ void InklingGpu::encode_visit_b(int li, int vi, int msg_layer, uint32_t T) {
     const uint64_t f13 = L.mx ? gpu.addr(*L.s13) : gpu.addr(*L.f13), f2 = L.mx ? gpu.addr(*L.s2) : gpu.addr(*L.f2);
     MoeParams gp{(uint32_t)c.ffn, H, (uint32_t)c.top_k, 2 * (uint32_t)c.ffn, c.gate_softcap, c.up_softcap, L.mx, 0, 0};
     MoeParams dp{H, (uint32_t)c.ffn, (uint32_t)c.top_k, H, c.gate_softcap, c.up_softcap, L.mx, 0, 0};
-    if (T <= kInkGemv) {
+    if (T <= tune.expert_gemv) {
         gpu.dispatch("moe_gate_up_g", (c.ffn + 3) / 4, c.experts, 64, {gpu.addr(*L.w13), gpu.addr(*L.s13), f13, offs.addr, list.addr, pxn.addr, pact.addr}, &gp,
                      sizeof(gp));
         gpu.barrier();

@@ -220,6 +220,8 @@ QwenGpu::QwenGpu(const std::string &dir, uint32_t max_ctx_)
     top_out.reserve((size_t)kTopGroups * kTopMax);
     greedy_out.reserve(kMaxSteps);
     gpu.check_budget("qwen gpu");
+    tensor = gpu.device.tensor && gpu.has_pipeline("gemm_q4");
+    if (!tensor) M5E_LOG("qwen gpu: matmul2d kernels unavailable, prefill uses batched GEMV in blocks of %u (slower)", kMaxBatch);
     M5E_LOG("qwen gpu: %d layers, max_ctx %u, mtp %s", c.layers, max_ctx, has_mtp ? "yes" : "no");
 }
 
@@ -603,8 +605,9 @@ void QwenGpu::prefill(const int32_t *toks, uint32_t n, const int32_t *next) {
         return;
     }
     const uint64_t H = (uint64_t)cfg.hidden;
-    for (uint32_t s0 = 0; s0 < n; s0 += prefill_chunk) {
-        const uint32_t rows = std::min(prefill_chunk, n - s0), P = pos;
+    const uint32_t step = tensor ? prefill_chunk : std::min(prefill_chunk, kMaxBatch);
+    for (uint32_t s0 = 0; s0 < n; s0 += step) {
+        const uint32_t rows = std::min(step, n - s0), P = pos;
         uint32_t *t = (uint32_t *)tokens.cpu;
         for (uint32_t i = 0; i < rows; i++) {
             if (toks[s0 + i] < 0 || toks[s0 + i] >= cfg.vocab) M5E_FAIL("qwen gpu: token %d out of range", toks[s0 + i]);

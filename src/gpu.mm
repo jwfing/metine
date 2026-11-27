@@ -52,10 +52,10 @@ Device probe(id<MTLDevice> d) {
     v.cores = gpu_cores();
     v.memory = NSProcessInfo.processInfo.physicalMemory;
     v.working_set = d.recommendedMaxWorkingSetSize;
-    if (const char *e = getenv("M5E_NO_NA")) {
-        if (strcmp(e, "1")) M5E_FAIL("gpu: M5E_NO_NA must be 1, got '%s'", e);
-        v.neural = false;
-        v.overrides += " M5E_NO_NA=1";
+    if (const char *e = getenv("M5E_NO_TENSOR")) {
+        if (strcmp(e, "1")) M5E_FAIL("gpu: M5E_NO_TENSOR must be 1, got '%s'", e);
+        v.tensor = false;
+        v.overrides += " M5E_NO_TENSOR=1";
     }
     if (const char *e = getenv("M5E_WORKING_SET_GB")) {
         char *end = nullptr;
@@ -111,6 +111,27 @@ Gpu::~Gpu() {
 }
 
 uint64_t Gpu::allocated() const { return (uint64_t)DEV.currentAllocatedSize; }
+
+void *Gpu::pipeline(const std::string &kernel, bool must) {
+    auto it = pipelines.find(kernel);
+    if (it != pipelines.end()) return it->second;
+    id<MTLFunction> fn = [(__bridge id<MTLLibrary>)lib newFunctionWithName:@(kernel.c_str())];
+    if (!fn) M5E_FAIL("gpu: kernel %s not in metallib", kernel.c_str());
+    NSError *err = nil;
+    id<MTLComputePipelineState> p = [DEV newComputePipelineStateWithFunction:fn error:&err];
+    if (!p) {
+        if (must) M5E_FAIL("gpu: pipeline %s: %s", kernel.c_str(), err.localizedDescription.UTF8String);
+        M5E_LOG("gpu: pipeline %s unavailable: %s", kernel.c_str(), err.localizedDescription.UTF8String);
+        return nullptr;
+    }
+    return pipelines.emplace(kernel, keep(p)).first->second;
+}
+
+bool Gpu::has_pipeline(const std::string &kernel) {
+    @autoreleasepool {
+        return pipeline(kernel, false) != nullptr;
+    }
+}
 
 void Gpu::check_budget(const char *who) const {
     if (allocated() > device.working_set)
@@ -200,16 +221,7 @@ void Gpu::dispatch(const std::string &kernel, uint32_t groups_x, uint32_t groups
         if (addrs.size() + (params_bytes ? 1 : 0) > kMaxBindings)
             M5E_FAIL("gpu: kernel %s uses %zu bindings, max %u", kernel.c_str(), addrs.size() + (params_bytes ? 1 : 0),
                      kMaxBindings);
-        auto it = pipelines.find(kernel);
-        if (it == pipelines.end()) {
-            id<MTLFunction> fn = [(__bridge id<MTLLibrary>)lib newFunctionWithName:@(kernel.c_str())];
-            if (!fn) M5E_FAIL("gpu: kernel %s not in metallib", kernel.c_str());
-            NSError *err = nil;
-            id<MTLComputePipelineState> p = [DEV newComputePipelineStateWithFunction:fn error:&err];
-            if (!p) M5E_FAIL("gpu: pipeline %s: %s", kernel.c_str(), err.localizedDescription.UTF8String);
-            it = pipelines.emplace(kernel, keep(p)).first;
-        }
-        id<MTLComputePipelineState> pso = (__bridge id<MTLComputePipelineState>)it->second;
+        id<MTLComputePipelineState> pso = (__bridge id<MTLComputePipelineState>)pipeline(kernel, true);
         if (threads == 0 || threads > pso.maxTotalThreadsPerThreadgroup)
             M5E_FAIL("gpu: kernel %s: %u threads per group, pipeline max %lu", kernel.c_str(), threads,
                      (unsigned long)pso.maxTotalThreadsPerThreadgroup);
