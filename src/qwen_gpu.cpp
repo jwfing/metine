@@ -62,27 +62,27 @@ struct SampleParams {
 }
 
 QwenGpu::QwenGpu(const std::string &dir, uint32_t max_ctx_)
-    : cfg(load_qwen_config(dir)), wf(load_weights(dir)), gpu(M5E_METALLIB), max_ctx(max_ctx_) {
+    : cfg(load_qwen_config(dir)), wf(load_weights(dir)), gpu(METINE_METALLIB), max_ctx(max_ctx_) {
     const QwenConfig &c = cfg;
-    if (wf.format != "m5w") M5E_FAIL("qwen gpu: %s is not an m5w directory (run m5e convert)", dir.c_str());
+    if (wf.format != "m5w") METINE_FAIL("qwen gpu: %s is not an m5w directory (run metine convert)", dir.c_str());
     std::string v_heads, q4;
     for (const auto &kv : wf.st_meta) {
         if (kv.first == "v_heads") v_heads = kv.second;
         if (kv.first == "q4") q4 = kv.second;
     }
-    if (q4 != "xor8") M5E_FAIL("qwen gpu: %s stores 4-bit weights in an old layout (reconvert with m5e convert)", dir.c_str());
-    if (v_heads != "grouped" && v_heads != "tiled") M5E_FAIL("qwen gpu: %s has no v_heads layout (reconvert with m5e convert)", dir.c_str());
+    if (q4 != "xor8") METINE_FAIL("qwen gpu: %s stores 4-bit weights in an old layout (reconvert with metine convert)", dir.c_str());
+    if (v_heads != "grouped" && v_heads != "tiled") METINE_FAIL("qwen gpu: %s has no v_heads layout (reconvert with metine convert)", dir.c_str());
     tiled = v_heads == "tiled";
     if (c.lin_k_dim != 128 || c.lin_v_dim != 128 || c.head_dim != 256 || c.heads != 6 * c.kv_heads ||
         c.conv_kernel != 4 || c.lin_v_heads % c.lin_k_heads != 0 || max_ctx % kChunk != 0 || max_ctx == 0)
-        M5E_FAIL("qwen gpu: unsupported dimensions (need 128-dim linear heads, 256-dim attention heads, 6 q heads per "
+        METINE_FAIL("qwen gpu: unsupported dimensions (need 128-dim linear heads, 256-dim attention heads, 6 q heads per "
                  "kv head, conv kernel 4, max_ctx a multiple of %u)",
                  kChunk);
     std::unordered_map<std::string, const Tensor *> by;
     for (const Tensor &t : wf.tensors) by[t.name] = &t;
     auto get = [&](const std::string &n) {
         auto it = by.find(n);
-        if (it == by.end()) M5E_FAIL("qwen gpu: missing tensor %s", n.c_str());
+        if (it == by.end()) METINE_FAIL("qwen gpu: missing tensor %s", n.c_str());
         return it->second;
     };
     auto mat = [&](const std::string &n, uint32_t off = 0) {
@@ -102,7 +102,7 @@ QwenGpu::QwenGpu(const std::string &dir, uint32_t max_ctx_)
         static const char *kTypes[] = {"bf16", "q2_k", "q4_k", "iq1_m", "iq2_xxs", "iq2_xs", "iq2_s", "iq3_xxs", "iq3_s", "iq4_xs"};
         if (std::find_if(std::begin(kTypes), std::end(kTypes), [&](const char *t) { return m.type == t; }) == std::end(kTypes) ||
             m.k % 256 != 0)
-            M5E_FAIL("qwen gpu: %s has unsupported type %s or width %u", n.c_str(), m.type.c_str(), m.k);
+            METINE_FAIL("qwen gpu: %s has unsupported type %s or width %u", n.c_str(), m.type.c_str(), m.k);
         return m;
     };
     auto stage = [&](const std::vector<std::string> &names) {
@@ -146,9 +146,9 @@ QwenGpu::QwenGpu(const std::string &dir, uint32_t max_ctx_)
         uint32_t rows = L.proj_in.back().off + L.proj_in.back().rows;
         uint32_t want = L.linear ? lin_c + (uint32_t)(c.lin_v_heads * c.lin_v_dim + 2 * c.lin_v_heads)
                                  : (uint32_t)((2 * c.heads + 2 * c.kv_heads) * c.head_dim);
-        if (rows != want) M5E_FAIL("qwen gpu: layer %d input projection has %u rows, expected %u", i, rows, want);
+        if (rows != want) METINE_FAIL("qwen gpu: layer %d input projection has %u rows, expected %u", i, rows, want);
         if (L.ffn_in.back().off + L.ffn_in.back().rows != 2 * (uint32_t)c.ffn || L.down.k != (uint32_t)c.ffn)
-            M5E_FAIL("qwen gpu: layer %d ffn shapes do not match config", i);
+            METINE_FAIL("qwen gpu: layer %d ffn shapes do not match config", i);
         max_proj = std::max(max_proj, rows);
     }
     has_mtp = by.count("mtp.fc.weight") != 0;
@@ -167,7 +167,7 @@ QwenGpu::QwenGpu(const std::string &dir, uint32_t max_ctx_)
         mtp.k_norm = get("mtp.k_norm");
         if (mtp_fc.k != 2 * (uint32_t)c.hidden || mtp_fc.rows != (uint32_t)c.hidden ||
             mtp.proj_in[0].rows != (uint32_t)((2 * c.heads + 2 * c.kv_heads) * c.head_dim))
-            M5E_FAIL("qwen gpu: mtp shapes do not match config");
+            METINE_FAIL("qwen gpu: mtp shapes do not match config");
     }
     gpu.map_weights(wf, UINT64_MAX);
     const uint64_t H = (uint64_t)c.hidden;
@@ -221,8 +221,8 @@ QwenGpu::QwenGpu(const std::string &dir, uint32_t max_ctx_)
     greedy_out.reserve(kMaxSteps);
     gpu.check_budget("qwen gpu");
     tensor = gpu.device.tensor && gpu.has_pipeline("gemm_q4");
-    if (!tensor) M5E_LOG("qwen gpu: matmul2d kernels unavailable, prefill uses batched GEMV in blocks of %u (slower)", kMaxBatch);
-    M5E_LOG("qwen gpu: %d layers, max_ctx %u, mtp %s", c.layers, max_ctx, has_mtp ? "yes" : "no");
+    if (!tensor) METINE_LOG("qwen gpu: matmul2d kernels unavailable, prefill uses batched GEMV in blocks of %u (slower)", kMaxBatch);
+    METINE_LOG("qwen gpu: %d layers, max_ctx %u, mtp %s", c.layers, max_ctx, has_mtp ? "yes" : "no");
 }
 
 void QwenGpu::reset() {
@@ -240,11 +240,11 @@ void QwenGpu::warmup() {
     const auto t0 = std::chrono::steady_clock::now();
     forward(0, nullptr, has_mtp ? 0 : -1);
     reset();
-    M5E_LOG("qwen gpu: warmup forward %.0f ms", std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() * 1e3);
+    METINE_LOG("qwen gpu: warmup forward %.0f ms", std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() * 1e3);
 }
 
 void QwenGpu::mark_seen(int32_t token) {
-    if (token < 0 || token >= cfg.vocab) M5E_FAIL("qwen gpu: token %d out of range", token);
+    if (token < 0 || token >= cfg.vocab) METINE_FAIL("qwen gpu: token %d out of range", token);
     seen.cpu[token] = 1;
 }
 
@@ -277,7 +277,7 @@ void QwenGpu::encode_embed(uint32_t slot, uint64_t out) {
 
 void QwenGpu::gemv_batch(const char *mode, const QMat &m, uint64_t in, uint64_t out, const Tensor *norm, uint32_t nb) {
     if (nb == 1) return gemv(mode, m, in, out, norm);
-    if (!m.sb) M5E_FAIL("qwen gpu: batched forward needs the MLX 4-bit model (%s is %s)", m.w->name.c_str(), m.type.c_str());
+    if (!m.sb) METINE_FAIL("qwen gpu: batched forward needs the MLX 4-bit model (%s is %s)", m.w->name.c_str(), m.type.c_str());
     std::string kernel = "gemv_q4_batch" + std::to_string(nb) + "_" + (*mode ? mode : "store");
     GemvParams p{!strcmp(mode, "swiglu_norm") ? m.rows / 2 : m.rows, m.k, cfg.eps};
     uint32_t per_group = nb == 4 ? 4 : 8, groups = (p.rows + per_group - 1) / per_group;
@@ -302,7 +302,7 @@ void QwenGpu::encode_deltanet(Layer &L, uint64_t pa, uint32_t nb, bool write_y) 
 void QwenGpu::encode_layer(Layer &L, uint64_t xa, uint32_t p, uint32_t nb) {
     const QwenConfig &c = cfg;
     const uint32_t stride = L.proj_in.back().off + L.proj_in.back().rows;
-    if (nb > 1 && L.proj_in.size() != 1) M5E_FAIL("qwen gpu: batched forward needs fused input projections");
+    if (nb > 1 && L.proj_in.size() != 1) METINE_FAIL("qwen gpu: batched forward needs fused input projections");
     const uint64_t pa = L.linear && nb > 1 ? L.hist.addr : proj.addr;
     for (const QMat &m : L.proj_in) gemv_batch("norm", m, xa, pa, L.in_norm, nb);
     gpu.barrier();
@@ -343,7 +343,7 @@ void QwenGpu::encode_layer(Layer &L, uint64_t xa, uint32_t p, uint32_t nb) {
         gemv_batch("swiglu_norm", L.ffn_in[0], xa, ffn.addr, L.post_norm, nb);
         gpu.barrier();
     } else {
-        if (nb > 1) M5E_FAIL("qwen gpu: batched forward needs a fused gate/up matrix");
+        if (nb > 1) METINE_FAIL("qwen gpu: batched forward needs a fused gate/up matrix");
         for (const QMat &m : L.ffn_in) gemv("norm", m, xa, ffn.addr, L.post_norm);
         gpu.barrier();
         uint32_t n = (uint32_t)c.ffn;
@@ -355,7 +355,7 @@ void QwenGpu::encode_layer(Layer &L, uint64_t xa, uint32_t p, uint32_t nb) {
 }
 
 void QwenGpu::encode_step(uint32_t slot, std::vector<float> *layer_out) {
-    if (pos >= max_ctx) M5E_FAIL("qwen gpu: context full (%u tokens)", max_ctx);
+    if (pos >= max_ctx) METINE_FAIL("qwen gpu: context full (%u tokens)", max_ctx);
     last_base = pos;
     last_nb = 1;
     encode_embed(slot, x.addr);
@@ -373,7 +373,7 @@ void QwenGpu::encode_step(uint32_t slot, std::vector<float> *layer_out) {
 }
 
 void QwenGpu::encode_mtp(uint32_t slot, uint32_t p, uint32_t nb, uint64_t src, const Tensor *src_norm, bool draft) {
-    if (p + nb > max_ctx) M5E_FAIL("qwen gpu: mtp context full (%u tokens)", max_ctx);
+    if (p + nb > max_ctx) METINE_FAIL("qwen gpu: mtp context full (%u tokens)", max_ctx);
     const uint64_t H = (uint64_t)cfg.hidden;
     MtpPrepParams mp{(uint32_t)H, cfg.eps};
     for (uint32_t b = 0; b < nb; b++) encode_embed(slot + b, e.addr + b * H * 4);
@@ -402,8 +402,8 @@ void QwenGpu::encode_top(uint64_t logits_addr, uint32_t k, float presence, float
 }
 
 const float *QwenGpu::forward(int32_t token, std::vector<float> *layer_out, int32_t next) {
-    if (token < 0 || token >= cfg.vocab || next >= cfg.vocab) M5E_FAIL("qwen gpu: token %d or %d out of range", token, next);
-    if (next >= 0 && !has_mtp) M5E_FAIL("qwen gpu: next token given but the model has no mtp weights");
+    if (token < 0 || token >= cfg.vocab || next >= cfg.vocab) METINE_FAIL("qwen gpu: token %d or %d out of range", token, next);
+    if (next >= 0 && !has_mtp) METINE_FAIL("qwen gpu: next token given but the model has no mtp weights");
     ((uint32_t *)tokens.cpu)[0] = (uint32_t)token;
     gpu.begin();
     encode_step(0, layer_out);
@@ -416,8 +416,8 @@ const float *QwenGpu::forward(int32_t token, std::vector<float> *layer_out, int3
 }
 
 const std::vector<Candidate> &QwenGpu::forward_top(int32_t token, uint32_t k, float presence, float repetition) {
-    if (token < 0 || token >= cfg.vocab) M5E_FAIL("qwen gpu: token %d out of range", token);
-    if (k == 0 || k > kTopMax) M5E_FAIL("qwen gpu: top-k %u outside 1..%u", k, kTopMax);
+    if (token < 0 || token >= cfg.vocab) METINE_FAIL("qwen gpu: token %d out of range", token);
+    if (k == 0 || k > kTopMax) METINE_FAIL("qwen gpu: top-k %u outside 1..%u", k, kTopMax);
     ((uint32_t *)tokens.cpu)[0] = (uint32_t)token;
     gpu.begin();
     encode_step(0, nullptr);
@@ -437,8 +437,8 @@ const std::vector<Candidate> &QwenGpu::forward_top(int32_t token, uint32_t k, fl
 }
 
 const std::vector<int32_t> &QwenGpu::greedy(int32_t token, uint32_t n, float presence, float repetition) {
-    if (token < 0 || token >= cfg.vocab) M5E_FAIL("qwen gpu: token %d out of range", token);
-    if (n == 0 || n > kMaxSteps) M5E_FAIL("qwen gpu: greedy steps %u outside 1..%u", n, kMaxSteps);
+    if (token < 0 || token >= cfg.vocab) METINE_FAIL("qwen gpu: token %d out of range", token);
+    if (n == 0 || n > kMaxSteps) METINE_FAIL("qwen gpu: greedy steps %u outside 1..%u", n, kMaxSteps);
     ((uint32_t *)tokens.cpu)[0] = (uint32_t)token;
     gpu.begin();
     for (uint32_t s = 0; s < n; s++) {
@@ -455,9 +455,9 @@ const std::vector<int32_t> &QwenGpu::greedy(int32_t token, uint32_t n, float pre
 }
 
 const std::vector<int32_t> &QwenGpu::greedy_draft(int32_t token, uint32_t k) {
-    if (!has_mtp) M5E_FAIL("qwen gpu: model has no mtp weights (convert with the MTP directory)");
-    if (token < 0 || token >= cfg.vocab) M5E_FAIL("qwen gpu: token %d out of range", token);
-    if (k == 0 || k + 2 > kMaxSteps) M5E_FAIL("qwen gpu: draft length %u outside 1..%u", k, kMaxSteps - 2);
+    if (!has_mtp) METINE_FAIL("qwen gpu: model has no mtp weights (convert with the MTP directory)");
+    if (token < 0 || token >= cfg.vocab) METINE_FAIL("qwen gpu: token %d out of range", token);
+    if (k == 0 || k + 2 > kMaxSteps) METINE_FAIL("qwen gpu: draft length %u outside 1..%u", k, kMaxSteps - 2);
     ((uint32_t *)tokens.cpu)[0] = (uint32_t)token;
     gpu.begin();
     encode_step(0, nullptr);
@@ -473,10 +473,10 @@ const std::vector<int32_t> &QwenGpu::greedy_draft(int32_t token, uint32_t k) {
 }
 
 void QwenGpu::encode_batch(const int32_t *toks, uint32_t nb) {
-    if (nb == 0 || nb > kMaxBatch) M5E_FAIL("qwen gpu: batch of %u tokens outside 1..%u", nb, kMaxBatch);
-    if (pos + nb > max_ctx) M5E_FAIL("qwen gpu: context full (%u tokens)", max_ctx);
+    if (nb == 0 || nb > kMaxBatch) METINE_FAIL("qwen gpu: batch of %u tokens outside 1..%u", nb, kMaxBatch);
+    if (pos + nb > max_ctx) METINE_FAIL("qwen gpu: context full (%u tokens)", max_ctx);
     for (uint32_t b = 0; b < nb; b++) {
-        if (toks[b] < 0 || toks[b] >= cfg.vocab) M5E_FAIL("qwen gpu: token %d out of range", toks[b]);
+        if (toks[b] < 0 || toks[b] >= cfg.vocab) METINE_FAIL("qwen gpu: token %d out of range", toks[b]);
         ((uint32_t *)tokens.cpu)[b] = (uint32_t)toks[b];
     }
     const uint64_t H = (uint64_t)cfg.hidden;
@@ -517,7 +517,7 @@ const std::vector<int32_t> &QwenGpu::verify(const int32_t *toks, uint32_t nb) {
 
 const QwenGpu::SpecResult &QwenGpu::spec_step(const std::vector<int32_t> &in) {
     const uint32_t nb = (uint32_t)in.size();
-    if (nb < 2 || nb > kMaxBatch) M5E_FAIL("qwen gpu: speculative step with %u tokens outside 2..%u", nb, kMaxBatch);
+    if (nb < 2 || nb > kMaxBatch) METINE_FAIL("qwen gpu: speculative step with %u tokens outside 2..%u", nb, kMaxBatch);
     std::vector<int32_t> out = verify(in.data(), nb);
     uint32_t a = 0;
     while (a + 1 < nb && in[a + 1] == out[a]) a++;
@@ -527,10 +527,10 @@ const QwenGpu::SpecResult &QwenGpu::spec_step(const std::vector<int32_t> &in) {
 }
 
 const QwenGpu::SpecResult &QwenGpu::spec_commit(const std::vector<int32_t> &emitted, uint32_t k) {
-    if (!has_mtp) M5E_FAIL("qwen gpu: speculative decoding needs mtp weights");
+    if (!has_mtp) METINE_FAIL("qwen gpu: speculative decoding needs mtp weights");
     const uint32_t a = (uint32_t)emitted.size() - 1, P = last_base;
     if (emitted.empty() || a >= last_nb || k == 0 || a + k + 1 > kMaxSteps)
-        M5E_FAIL("qwen gpu: commit of %zu tokens after a forward of %u tokens (k=%u)", emitted.size(), last_nb, k);
+        METINE_FAIL("qwen gpu: commit of %zu tokens after a forward of %u tokens (k=%u)", emitted.size(), last_nb, k);
     gpu.begin();
     if (a + 1 < last_nb)
         for (Layer &L : layers)
@@ -539,7 +539,7 @@ const QwenGpu::SpecResult &QwenGpu::spec_commit(const std::vector<int32_t> &emit
     pos = P + a + 1;
     uint32_t *t = (uint32_t *)tokens.cpu;
     for (uint32_t i = 0; i <= a; i++) {
-        if (emitted[i] < 0 || emitted[i] >= cfg.vocab) M5E_FAIL("qwen gpu: token %d out of range", emitted[i]);
+        if (emitted[i] < 0 || emitted[i] >= cfg.vocab) METINE_FAIL("qwen gpu: token %d out of range", emitted[i]);
         t[i] = (uint32_t)emitted[i];
     }
     const uint64_t H = (uint64_t)cfg.hidden;
@@ -553,7 +553,7 @@ const QwenGpu::SpecResult &QwenGpu::spec_commit(const std::vector<int32_t> &emit
 
 void QwenGpu::gemm(const QMat &m, uint64_t in, uint32_t in_stride, const Tensor *norm, bool swiglu, uint64_t out, bool add,
                    uint32_t rows) {
-    if (!m.sb) M5E_FAIL("qwen gpu: prefill gemm needs MLX 4-bit weights (%s is %s)", m.w->name.c_str(), m.type.c_str());
+    if (!m.sb) METINE_FAIL("qwen gpu: prefill gemm needs MLX 4-bit weights (%s is %s)", m.w->name.c_str(), m.type.c_str());
     const uint32_t k = m.k;
     QuantParams qp{rows, k, cfg.eps, norm != nullptr, in_stride, swiglu};
     gpu.dispatch("quant_act", rows, 1, 256, {in, norm ? gpu.addr(*norm) : in, pf_a.addr, pf_as.addr}, &qp, sizeof(qp));
@@ -597,9 +597,9 @@ void QwenGpu::encode_prefill_layer(Layer &L, uint64_t xa, uint32_t p, uint32_t r
 }
 
 void QwenGpu::prefill(const int32_t *toks, uint32_t n, const int32_t *next) {
-    if (next && !has_mtp) M5E_FAIL("qwen gpu: next tokens given but the model has no mtp weights");
-    if (pos + n > max_ctx) M5E_FAIL("qwen gpu: context full (%u tokens)", max_ctx);
-    if (prefill_chunk == 0 || prefill_chunk > kPrefillMax) M5E_FAIL("qwen gpu: prefill chunk %u outside 1..%u", prefill_chunk, kPrefillMax);
+    if (next && !has_mtp) METINE_FAIL("qwen gpu: next tokens given but the model has no mtp weights");
+    if (pos + n > max_ctx) METINE_FAIL("qwen gpu: context full (%u tokens)", max_ctx);
+    if (prefill_chunk == 0 || prefill_chunk > kPrefillMax) METINE_FAIL("qwen gpu: prefill chunk %u outside 1..%u", prefill_chunk, kPrefillMax);
     if (!embed.sb || layers[0].proj_in.size() != 1 || layers[0].ffn_in.size() != 1) {
         for (uint32_t i = 0; i < n; i++) forward(toks[i], nullptr, next ? next[i] : -1);
         return;
@@ -610,8 +610,8 @@ void QwenGpu::prefill(const int32_t *toks, uint32_t n, const int32_t *next) {
         const uint32_t rows = std::min(step, n - s0), P = pos;
         uint32_t *t = (uint32_t *)tokens.cpu;
         for (uint32_t i = 0; i < rows; i++) {
-            if (toks[s0 + i] < 0 || toks[s0 + i] >= cfg.vocab) M5E_FAIL("qwen gpu: token %d out of range", toks[s0 + i]);
-            if (next && (next[s0 + i] < 0 || next[s0 + i] >= cfg.vocab)) M5E_FAIL("qwen gpu: token %d out of range", next[s0 + i]);
+            if (toks[s0 + i] < 0 || toks[s0 + i] >= cfg.vocab) METINE_FAIL("qwen gpu: token %d out of range", toks[s0 + i]);
+            if (next && (next[s0 + i] < 0 || next[s0 + i] >= cfg.vocab)) METINE_FAIL("qwen gpu: token %d out of range", next[s0 + i]);
             t[i] = (uint32_t)toks[s0 + i];
             t[kPrefillMax + i] = next ? (uint32_t)next[s0 + i] : 0;
         }
@@ -669,8 +669,8 @@ void QwenGpu::state_segments(bool with_mtp, const std::function<void(uint8_t *, 
 }
 
 void QwenGpu::snapshot(const std::vector<int32_t> &toks, bool with_mtp) {
-    if (toks.size() != pos) M5E_FAIL("qwen gpu: state covers %u tokens but %zu were given", pos, toks.size());
-    if (with_mtp && !has_mtp) M5E_FAIL("qwen gpu: cannot save mtp state without mtp weights");
+    if (toks.size() != pos) METINE_FAIL("qwen gpu: state covers %u tokens but %zu were given", pos, toks.size());
+    if (with_mtp && !has_mtp) METINE_FAIL("qwen gpu: cannot save mtp state without mtp weights");
     const uint64_t ident = wf.files[0]->size;
     uint32_t hdr[6] = {0x5345354d, pos, (uint32_t)toks.size(), with_mtp, (uint32_t)ident, (uint32_t)(ident >> 32)};
     snap.assign((const uint8_t *)hdr, (const uint8_t *)hdr + sizeof(hdr));
@@ -679,33 +679,33 @@ void QwenGpu::snapshot(const std::vector<int32_t> &toks, bool with_mtp) {
 }
 
 void QwenGpu::write_snapshot(const std::string &path) {
-    if (snap.empty()) M5E_FAIL("qwen gpu: no snapshot to write");
+    if (snap.empty()) METINE_FAIL("qwen gpu: no snapshot to write");
     FILE *f = fopen(path.c_str(), "wb");
-    if (!f) M5E_FAIL("qwen gpu: cannot create %s: %s", path.c_str(), strerror(errno));
+    if (!f) METINE_FAIL("qwen gpu: cannot create %s: %s", path.c_str(), strerror(errno));
     bool ok = fwrite(snap.data(), 1, snap.size(), f) == snap.size();
-    if (fclose(f) != 0 || !ok) M5E_FAIL("qwen gpu: write %s failed", path.c_str());
-    M5E_LOG("prompt cache: saved %u tokens to %s", ((const uint32_t *)snap.data())[1], path.c_str());
+    if (fclose(f) != 0 || !ok) METINE_FAIL("qwen gpu: write %s failed", path.c_str());
+    METINE_LOG("prompt cache: saved %u tokens to %s", ((const uint32_t *)snap.data())[1], path.c_str());
 }
 
 uint32_t QwenGpu::load_state(const std::string &path, const std::vector<int32_t> &prompt, bool need_mtp) {
     FILE *f = fopen(path.c_str(), "rb");
     if (!f && errno == ENOENT) {
-        M5E_LOG("prompt cache: %s not found, miss", path.c_str());
+        METINE_LOG("prompt cache: %s not found, miss", path.c_str());
         return 0;
     }
-    if (!f) M5E_FAIL("qwen gpu: cannot open %s: %s", path.c_str(), strerror(errno));
+    if (!f) METINE_FAIL("qwen gpu: cannot open %s: %s", path.c_str(), strerror(errno));
     uint32_t hdr[6];
     const uint64_t ident = wf.files[0]->size;
     if (fread(hdr, 4, 6, f) != 6 || hdr[0] != 0x5345354d || hdr[1] != hdr[2] || hdr[1] > max_ctx)
-        M5E_FAIL("qwen gpu: %s is not an m5e state file for this context size", path.c_str());
+        METINE_FAIL("qwen gpu: %s is not an metine state file for this context size", path.c_str());
     if (hdr[4] != (uint32_t)ident || hdr[5] != (uint32_t)(ident >> 32))
-        M5E_FAIL("qwen gpu: %s was saved for a different model file", path.c_str());
+        METINE_FAIL("qwen gpu: %s was saved for a different model file", path.c_str());
     std::vector<int32_t> toks(hdr[2]);
-    if (fread(toks.data(), 4, toks.size(), f) != toks.size()) M5E_FAIL("qwen gpu: %s is truncated", path.c_str());
+    if (fread(toks.data(), 4, toks.size(), f) != toks.size()) METINE_FAIL("qwen gpu: %s is truncated", path.c_str());
     const bool prefix = toks.size() <= prompt.size() && std::equal(toks.begin(), toks.end(), prompt.begin());
     if (!prefix || (need_mtp && !hdr[3]) || toks.empty()) {
         fclose(f);
-        M5E_LOG("prompt cache: %s holds %zu tokens that are not a usable prefix, miss", path.c_str(), toks.size());
+        METINE_LOG("prompt cache: %s holds %zu tokens that are not a usable prefix, miss", path.c_str(), toks.size());
         return 0;
     }
     const auto t0 = std::chrono::steady_clock::now();
@@ -716,10 +716,10 @@ uint32_t QwenGpu::load_state(const std::string &path, const std::vector<int32_t>
     uint8_t extra;
     ok = ok && fread(&extra, 1, 1, f) == 0;
     fclose(f);
-    if (!ok) M5E_FAIL("qwen gpu: %s does not match this model's state layout", path.c_str());
+    if (!ok) METINE_FAIL("qwen gpu: %s does not match this model's state layout", path.c_str());
     for (Layer &L : layers)
-        if (L.linear && L.cur > 1) M5E_FAIL("qwen gpu: %s has a bad state slot", path.c_str());
-    M5E_LOG("prompt cache: hit, restored %u tokens from %s in %.0f ms", pos, path.c_str(),
+        if (L.linear && L.cur > 1) METINE_FAIL("qwen gpu: %s has a bad state slot", path.c_str());
+    METINE_LOG("prompt cache: hit, restored %u tokens from %s in %.0f ms", pos, path.c_str(),
             std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() * 1e3);
     return pos;
 }

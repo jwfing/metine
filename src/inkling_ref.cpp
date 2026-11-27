@@ -18,23 +18,23 @@ double gnum(const WeightFile &wf, const std::string &key) {
         if (kv.first != key) continue;
         const GgufValue &v = kv.second.arr.empty() ? kv.second : kv.second.arr[0];
         for (const GgufValue &e : kv.second.arr)
-            if (e.u != v.u || e.i != v.i || e.f != v.f) M5E_FAIL("inkling: gguf %s differs between layers", key.c_str());
+            if (e.u != v.u || e.i != v.i || e.f != v.f) METINE_FAIL("inkling: gguf %s differs between layers", key.c_str());
         return v.type == 6 || v.type == 12 ? v.f : v.type == 0 || v.type == 2 || v.type == 4 || v.type == 7 || v.type == 10 ? (double)v.u : (double)v.i;
     }
-    M5E_FAIL("inkling: gguf has no %s", key.c_str());
+    METINE_FAIL("inkling: gguf has no %s", key.c_str());
 }
 
 const GgufValue &gmeta(const WeightFile &wf, const std::string &key) {
     for (const auto &kv : wf.gguf_meta)
         if (kv.first == key) return kv.second;
-    M5E_FAIL("inkling: gguf has no %s", key.c_str());
+    METINE_FAIL("inkling: gguf has no %s", key.c_str());
 }
 
 }
 
 InklingConfig load_inkling_config(const std::string &dir) {
     Json j = json_parse_file(dir + "/config.json");
-    if (j.at("model_type").as_string() != "inkling2_loop") M5E_FAIL("inkling: %s is not an inkling2_loop model", dir.c_str());
+    if (j.at("model_type").as_string() != "inkling2_loop") METINE_FAIL("inkling: %s is not an inkling2_loop model", dir.c_str());
     const Json &t = j.at("text_config"), &loop = t.at("loop_config");
     InklingConfig c;
     c.hidden = (int)t.at("hidden_size").as_int();
@@ -44,7 +44,7 @@ InklingConfig load_inkling_config(const std::string &dir) {
     c.head_dim = (int)t.at("head_dim").as_int();
     if (t.at("swa_num_attention_heads").as_int() != c.heads || t.at("swa_num_key_value_heads").as_int() != c.kv_heads ||
         t.at("swa_head_dim").as_int() != c.head_dim)
-        M5E_FAIL("inkling: sliding and full attention shapes differ");
+        METINE_FAIL("inkling: sliding and full attention shapes differ");
     c.d_rel = (int)t.at("d_rel").as_int();
     c.rel_extent = (int)t.at("rel_extent").as_int();
     c.window = (int)t.at("sliding_window_size").as_int();
@@ -68,12 +68,12 @@ InklingConfig load_inkling_config(const std::string &dir) {
     c.gate_softcap = (float)t.at("mlp_gate_softcap").as_double();
     c.up_softcap = (float)t.at("mlp_up_softcap").as_double();
     c.final_softcap = (float)t.at("final_logit_softcapping").as_double();
-    if (loop.at("is_varloop").b || t.at("n_shared_experts").as_int() != 0) M5E_FAIL("inkling: variable loops and shared experts not supported");
+    if (loop.at("is_varloop").b || t.at("n_shared_experts").as_int() != 0) METINE_FAIL("inkling: variable loops and shared experts not supported");
     std::vector<int64_t> local;
     for (const Json &v : t.at("local_layer_ids").arr) local.push_back(v.as_int());
     for (int i = 0; i < c.layers; i++)
         if ((std::find(local.begin(), local.end(), i) == local.end()) != ((i + 1) % c.block == 0))
-            M5E_FAIL("inkling: layer %d attention type does not follow the (i + 1) %% %d rule", i, c.block);
+            METINE_FAIL("inkling: layer %d attention type does not follow the (i + 1) %% %d rule", i, c.block);
     return c;
 }
 
@@ -110,13 +110,13 @@ InklingConfig config_from_gguf(const WeightFile &wf) {
     c.gate_softcap = (float)gnum(wf, a + "activation.situ_beta");
     c.up_softcap = (float)gnum(wf, a + "activation.situ_linear_beta");
     c.final_softcap = (float)gnum(wf, a + "final_logit_softcapping");
-    if (gnum(wf, a + "loop.varying") != 0) M5E_FAIL("inkling: variable loops not supported");
-    if (gnum(wf, a + "attention.key_length_swa") != c.head_dim) M5E_FAIL("inkling: sliding and full attention head sizes differ");
+    if (gnum(wf, a + "loop.varying") != 0) METINE_FAIL("inkling: variable loops not supported");
+    if (gnum(wf, a + "attention.key_length_swa") != c.head_dim) METINE_FAIL("inkling: sliding and full attention head sizes differ");
     const GgufValue &pattern = gmeta(wf, a + "attention.sliding_window_pattern");
-    if ((int)pattern.arr.size() != c.layers) M5E_FAIL("inkling: sliding window pattern has %zu entries", pattern.arr.size());
+    if ((int)pattern.arr.size() != c.layers) METINE_FAIL("inkling: sliding window pattern has %zu entries", pattern.arr.size());
     for (int i = 0; i < c.layers; i++)
         if ((pattern.arr[i].u != 0) != ((i + 1) % c.block != 0))
-            M5E_FAIL("inkling: layer %d attention type does not follow the (i + 1) %% %d rule", i, c.block);
+            METINE_FAIL("inkling: layer %d attention type does not follow the (i + 1) %% %d rule", i, c.block);
     return c;
 }
 
@@ -165,13 +165,13 @@ InklingRef::InklingRef(const std::string &path) : wf(load_weights(path)) {
     const bool gguf = wf.format == "gguf", m5w = wf.format == "m5w";
     cfg = gguf ? config_from_gguf(wf) : load_inkling_config(path);
     if (m5w && std::find(wf.st_meta.begin(), wf.st_meta.end(), std::make_pair(std::string("model"), std::string("inkling2_loop"))) == wf.st_meta.end())
-        M5E_FAIL("inkling: %s is not an inkling m5w (run m5e convert)", path.c_str());
+        METINE_FAIL("inkling: %s is not an inkling m5w (run metine convert)", path.c_str());
     const InklingConfig &c = cfg;
     std::unordered_map<std::string, const Tensor *> by;
     for (const Tensor &t : wf.tensors) by[t.name] = &t;
     auto get = [&](const std::string &n) {
         auto it = by.find(n);
-        if (it == by.end()) M5E_FAIL("inkling: missing tensor %s", n.c_str());
+        if (it == by.end()) METINE_FAIL("inkling: missing tensor %s", n.c_str());
         return it->second;
     };
     auto mat = [&](const std::string &n, int64_t cols) {
@@ -179,7 +179,7 @@ InklingRef::InklingRef(const std::string &path) : wf(load_weights(path)) {
         m.w = get(n);
         m.rows = tensor_rows(*m.w);
         m.cols = cols;
-        if (tensor_cols(*m.w) != cols) M5E_FAIL("inkling: %s has %lld columns, expected %lld", n.c_str(), (long long)tensor_cols(*m.w), (long long)cols);
+        if (tensor_cols(*m.w) != cols) METINE_FAIL("inkling: %s has %lld columns, expected %lld", n.c_str(), (long long)tensor_cols(*m.w), (long long)cols);
         return m;
     };
     auto expert = [&](const std::string &p, int64_t cols) {
@@ -198,12 +198,12 @@ InklingRef::InklingRef(const std::string &path) : wf(load_weights(path)) {
     };
     auto conv_static = [&](const Tensor *t, int64_t channels) {
         std::vector<float> w = to_f32(t);
-        if (w.size() != (size_t)(channels * c.conv)) M5E_FAIL("inkling: conv %s has %zu values", t->name.c_str(), w.size());
+        if (w.size() != (size_t)(channels * c.conv)) METINE_FAIL("inkling: conv %s has %zu values", t->name.c_str(), w.size());
         return w;
     };
     auto conv_lag = [&](const Tensor *t, int64_t channels) {
         std::vector<float> s = to_f32(t), w((size_t)(channels * c.conv));
-        if (s.size() != w.size()) M5E_FAIL("inkling: conv %s has %zu values", t->name.c_str(), s.size());
+        if (s.size() != w.size()) METINE_FAIL("inkling: conv %s has %zu values", t->name.c_str(), s.size());
         for (int64_t ch = 0; ch < channels; ch++)
             for (int lag = 0; lag < c.conv; lag++) w[(size_t)(ch * c.conv + c.conv - 1 - lag)] = s[(size_t)(lag * channels + ch)];
         return w;
@@ -231,7 +231,7 @@ InklingRef::InklingRef(const std::string &path) : wf(load_weights(path)) {
                     off += pr.second;
                 }
                 if (off != tensor_rows(*get(p + n)))
-                    M5E_FAIL("inkling: %s%s has %lld rows, parts sum to %lld", p.c_str(), n.c_str(), (long long)tensor_rows(*get(p + n)), (long long)off);
+                    METINE_FAIL("inkling: %s%s has %lld rows, parts sum to %lld", p.c_str(), n.c_str(), (long long)tensor_rows(*get(p + n)), (long long)off);
             };
             const int64_t R = (int64_t)c.heads * c.d_rel, S = c.heads, DY = (int64_t)c.kv_heads * c.conv;
             if (L.full) {
@@ -291,7 +291,7 @@ InklingRef::InklingRef(const std::string &path) : wf(load_weights(path)) {
             L.rel_scale = to_f32(get(p + "attn_rel_clip.weight"));
             std::vector<float> rb = to_f32(get(p + "attn_rel_bias.weight"));
             const int64_t ext = L.full ? c.rel_extent : c.window;
-            if (rb.size() != (size_t)(ext * c.d_rel)) M5E_FAIL("inkling: %srel_bias has %zu values", p.c_str(), rb.size());
+            if (rb.size() != (size_t)(ext * c.d_rel)) METINE_FAIL("inkling: %srel_bias has %zu values", p.c_str(), rb.size());
             L.rel_proj.resize(rb.size());
             for (int64_t e = 0; e < ext; e++)
                 for (int d = 0; d < c.d_rel; d++) L.rel_proj[(size_t)(d * ext + e)] = rb[(size_t)(e * c.d_rel + d)];
@@ -357,7 +357,7 @@ InklingRef::InklingRef(const std::string &path) : wf(load_weights(path)) {
             L.w13.rows != (int64_t)c.experts * 2 * c.ffn || L.w2.rows != (int64_t)c.experts * H || L.wq.rows != Q || L.wk.rows != KV ||
             L.rel_proj.size() != (size_t)(c.d_rel * (L.full ? c.rel_extent : c.window)) || L.q_scale.size() != (size_t)Q ||
             L.rel_scale.size() != (size_t)(c.heads * c.d_rel))
-            M5E_FAIL("inkling: layer %d shapes do not match the config", li);
+            METINE_FAIL("inkling: layer %d shapes do not match the config", li);
     }
     embed = mat(gguf ? "token_embd.weight" : m5w ? "embed" : g + "embed.weight", H);
     unembed = mat(gguf ? "output.weight" : m5w ? "unembed" : g + "unembed.weight", H);
@@ -365,7 +365,7 @@ InklingRef::InklingRef(const std::string &path) : wf(load_weights(path)) {
     final_norm = to_f32(get(gguf ? "output_norm.weight" : m5w ? "final_norm" : g + "norm.weight"));
     out_query = to_f32(get(gguf ? "output_res_query.weight" : m5w ? "out_query" : g + "attn_res.output_query"));
     if (unembed.rows != c.vocab || embed.rows != c.vocab || c.vocab_unpadded > c.vocab)
-        M5E_FAIL("inkling: embedding %lld and unembedding %lld rows, vocab %d (%d used)", (long long)embed.rows, (long long)unembed.rows, c.vocab,
+        METINE_FAIL("inkling: embedding %lld and unembedding %lld rows, vocab %d (%d used)", (long long)embed.rows, (long long)unembed.rows, c.vocab,
                  c.vocab_unpadded);
     visits.resize(c.visits());
     for (Visit &v : visits) {
@@ -374,7 +374,7 @@ InklingRef::InklingRef(const std::string &path) : wf(load_weights(path)) {
         v.hist[2].assign((size_t)((c.conv - 1) * H), 0.0f);
         v.hist[3].assign((size_t)((c.conv - 1) * H), 0.0f);
     }
-    M5E_LOG("inkling ref: %s weights, %d layers, %d visits", wf.format.c_str(), c.layers, c.visits());
+    METINE_LOG("inkling ref: %s weights, %d layers, %d visits", wf.format.c_str(), c.layers, c.visits());
 }
 
 static void conv_step(const std::vector<float> &w, std::vector<float> &hist, const float *dyn, int heads, int kc, float *x, int n) {
@@ -484,7 +484,7 @@ std::vector<float> InklingRef::attend(const Layer &L, Visit &V, Proj &pj) const 
     }
     V.k.insert(V.k.end(), k.begin(), k.end());
     V.v.insert(V.v.end(), v.begin(), v.end());
-    if ((int)(V.k.size() / KV) != pos + 1) M5E_FAIL("inkling: visit cache holds %zu positions at position %d", V.k.size() / KV, pos);
+    if ((int)(V.k.size() / KV) != pos + 1) METINE_FAIL("inkling: visit cache holds %zu positions at position %d", V.k.size() / KV, pos);
     const int ext = L.full ? c.rel_extent : c.window, lo = L.full ? 0 : std::max(0, pos - c.window + 1);
     std::vector<float> att((size_t)Q);
     for (int hh = 0; hh < Hq; hh++) {
@@ -570,7 +570,7 @@ std::vector<float> InklingRef::visit(int li, int vi, const std::vector<float> &h
 std::vector<float> InklingRef::forward(int32_t token, std::vector<float> *visit_out) {
     const InklingConfig &c = cfg;
     const int H = c.hidden;
-    if (token < 0 || token >= c.vocab_unpadded) M5E_FAIL("inkling: token %d out of range", token);
+    if (token < 0 || token >= c.vocab_unpadded) METINE_FAIL("inkling: token %d out of range", token);
     std::vector<float> e((size_t)H), h((size_t)H);
     embed.row(token, e.data());
     rms(e.data(), embed_norm.data(), H, c.eps, h.data());

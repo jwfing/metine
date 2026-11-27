@@ -114,12 +114,12 @@ Gated DeltaNet 的分块形式（块长 C、UT 变换）：每块每头 5 个 C 
 
 - `batch_test`：40 个 token，前 39 个用 prefill（段长 16 与 512）、第 40 个逐 token，与全程逐 token 的 logits 相比最大绝对差 0.113（范围 12.2），argmax 一致。
 - `tests/check_spec_run.py 64`：推测与非推测输出逐字节相同（两边都走 prefill，MTP 由 prefill 追平）。
-- `m5e run --spec 2`，C++ LRU 提示：`--prefill-chunk 0` 与 512 都是 94 次验证、28.4/28.6 tok/s。
+- `metine run --spec 2`，C++ LRU 提示：`--prefill-chunk 0` 与 512 都是 94 次验证、28.4/28.6 tok/s。
 - int8 激活改变数值：贪心 256 个 token，`--prefill-chunk 512` 与 0（逐 token fp32 提示）相比，代码提示完全相同，冰箱提示从第 167 字节起不同，中文提示从第 741 字节起不同（A17）。
 
 ## 批大小扫描
 
-`m5e bench -m models/qwen3.8-27b-m5w -p 2049|4097 -n 1 --prefill-chunk N`：
+`metine bench -m models/qwen3.8-27b-m5w -p 2049|4097 -n 1 --prefill-chunk N`：
 
 | 段长 | pp2048 tok/s | pp4096 tok/s |
 |---|---|---|
@@ -133,9 +133,9 @@ Gated DeltaNet 的分块形式（块长 C、UT 变换）：每块每头 5 个 C 
 ## 提示缓存与状态快照（T4.5）
 
 - `QwenGpu::snapshot(tokens, with_mtp)` 把状态拷进主机内存，`write_snapshot(path)` 写文件；`load_state(path, prompt, need_mtp)` 恢复。文件：头（魔数、位置、token 数、是否含 MTP、模型文件字节数），token 序列，再按固定顺序是每个线性层的当前槽号、当前槽的卷积状态与递归状态，每个注意力层（含 MTP 层）每个 kv 头位置 [0, pos) 的 K、V。缓冲区是 CPU 可见的共享内存，直接拷贝。魔数、长度、槽号、模型文件字节数不符时报错；文件不存在（ENOENT）、token 不是提示前缀、需要 MTP 而文件不含 MTP 时记为未命中，其他打开错误报错。DeltaNet 状态不能截断，只有整段前缀可复用。
-- `m5e run --prompt-cache FILE`：命中时恢复状态，只预填充剩余部分；处理完提示（不含最后一个 token）后拷一份状态到主机内存，生成结束后再写文件，写文件不计入首 token。命中且剩余（含最后一个 token）≤ 8 个且推测开启时，剩余 token 与第一个输出 token 合在一次批量前向里（`forward_batch` → 采样 → `spec_commit` 追平 MTP 并起草），此时不改写缓存文件。
+- `metine run --prompt-cache FILE`：命中时恢复状态，只预填充剩余部分；处理完提示（不含最后一个 token）后拷一份状态到主机内存，生成结束后再写文件，写文件不计入首 token。命中且剩余（含最后一个 token）≤ 8 个且推测开启时，剩余 token 与第一个输出 token 合在一次批量前向里（`forward_batch` → 采样 → `spec_commit` 追平 MTP 并起草），此时不改写缓存文件。
 - 预填充段 ≤ 8 行时走批量 GEMV 路径（T3.2），不走 GEMM（GEMM 按 64 行分块，几行时也要付一整块的计算）。
-- `m5e run`/`bench` 加载模型后先做一次预热前向（含 MTP）再复位：新进程第一次触碰映射的 15 GB 权重约 0.2 s，计入加载而不是首 token。首 token 计时从开始处理提示（含读缓存文件）起，到第一个输出 token。
+- `metine run`/`bench` 加载模型后先做一次预热前向（含 MTP）再复位：新进程第一次触碰映射的 15 GB 权重约 0.2 s，计入加载而不是首 token。首 token 计时从开始处理提示（含读缓存文件）起，到第一个输出 token。
 
 ## 测试
 

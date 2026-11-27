@@ -1,6 +1,6 @@
 # Qwen MTP 头：前向与接受率（T3.1）
 
-权重：`mlx-community/Qwen3.8-27B-MTP-4bit`（1 层全注意力 + fc + 3 个归一化，与主模型共享嵌入和 lm_head），用 `m5e convert <mlx_dir> <out> <mtp_dir>` 并入 `models/qwen3.8-27b-m5w`。
+权重：`mlx-community/Qwen3.8-27B-MTP-4bit`（1 层全注意力 + fc + 3 个归一化，与主模型共享嵌入和 lm_head），用 `metine convert <mlx_dir> <out> <mtp_dir>` 并入 `models/qwen3.8-27b-m5w`。
 
 ## 前向语义
 
@@ -94,15 +94,15 @@ nb ≥ 4 后每多一个 token 的成本升到约 17–26 ms：标量 FMA 已接
 - 主模型 KV：位置计数回到 P + a + 1，未接受位置的 KV 由下一步覆盖（注意力只读到当前位置）。
 - DeltaNet：递归状态与卷积状态都双缓冲，内核读旧槽写新槽；批量前向时各线性层的输入投影写进本层的历史缓冲。a < k 时对 48 个线性层从旧槽重放前 a + 1 个 token（不写输出）覆盖新槽，层间无依赖，不加屏障。
 - MTP：对接受的 a + 1 个位置用主模型隐状态批量追平（同一批量路径），最后一个位置出第 1 个草稿，再链式起草其余 k − 1 个。
-- 推测路径只用于贪心且无惩罚（`--temp 0 --presence 0 --repeat 1`）、模型带 MTP 权重时；`m5e run` 默认 `--spec 2`，`--spec 0` 关闭。
+- 推测路径只用于贪心且无惩罚（`--temp 0 --presence 0 --repeat 1`）、模型带 MTP 权重时；`metine run` 默认 `--spec 2`，`--spec 0` 关闭。
 
 ## 正确性
 
-`tests/check_spec.py 256 2`：3 个提示（代码、英文对话、中文对话），推测与非推测贪心逐 token 一致 256/256。`tests/check_spec.py 128 1,2,4`：k = 1、2、4 全部一致。`m5e run` 在 `--spec 0/2/3` 下输出文本逐字节相同。
+`tests/check_spec.py 256 2`：3 个提示（代码、英文对话、中文对话），推测与非推测贪心逐 token 一致 256/256。`tests/check_spec.py 128 1,2,4`：k = 1、2、4 全部一致。`metine run` 在 `--spec 0/2/3` 下输出文本逐字节相同。
 
 ## 实测速度
 
-`m5e run --no-think --temp 0 --presence 0`：
+`metine run --no-think --temp 0 --presence 0`：
 
 | 提示 | `--spec 0` | `--spec 2` | 每步 token |
 |---|---|---|---|
@@ -117,16 +117,16 @@ MTP 草稿取 argmax，是确定的（草稿分布为单点）。标准推测采
 - 拒绝时从 p 去掉 d 后归一化采样，该位置之后的草稿全部作废。
 - 全部接受时，从最后一个位置的分布再采一个。
 
-每个位置的分布在 CPU 上由验证前向的 logits 计算（`Sampler::speculate`），惩罚用的已生成集合包含本步此前已接受的草稿。温度 0 时分布是单点，规则退化为“草稿等于带惩罚的 argmax 才接受”，所以贪心带惩罚也走这条路径；贪心无惩罚仍走 GPU argmax 的快速路径。`m5e run` 在模型带 MTP 权重时默认 `--spec 2`。
+每个位置的分布在 CPU 上由验证前向的 logits 计算（`Sampler::speculate`），惩罚用的已生成集合包含本步此前已接受的草稿。温度 0 时分布是单点，规则退化为“草稿等于带惩罚的 argmax 才接受”，所以贪心带惩罚也走这条路径；贪心无惩罚仍走 GPU argmax 的快速路径。`metine run` 在模型带 MTP 权重时默认 `--spec 2`。
 
 ## 正确性
 
 - `build/spec_sampler_test`：40 词的合成 logits、3 个位置、3 组参数（温度 0.8 + top_k 10 + top_p 0.9 + presence 1.0；温度 1.2 + min_p 0.05 + repetition 1.3；温度 0 + presence 2.0），各 40 万次。两个草稿在后续位置的 logits 被抬高，惩罚是否计入已接受草稿会改变后续分布（去掉已接受草稿的惩罚时三组全部失败，总变差 0.18–1.0）。首个输出 token 的经验分布、接受第 1 个草稿后第 2 个 token 的条件分布、再接受第 2 个后第 3 个的条件分布，与逐 token 采样的精确分布的总变差距离都在 4/√n 以内。
-- `tests/check_spec_run.py 128`：2 个提示 × 3 种参数（贪心 + presence 1.5；温度 0.001 + top-k 0 + presence 1.5；温度 0.001 + top-k 20 + repetition 1.1），`m5e run --spec 2` 与 `--spec 0` 输出逐字节相同。这项测试发现并修复了一个问题：采样模式下生成循环仍在每个 token 后单步前向，推测路径里位置因此多走一步。
+- `tests/check_spec_run.py 128`：2 个提示 × 3 种参数（贪心 + presence 1.5；温度 0.001 + top-k 0 + presence 1.5；温度 0.001 + top-k 20 + repetition 1.1），`metine run --spec 2` 与 `--spec 0` 输出逐字节相同。这项测试发现并修复了一个问题：采样模式下生成循环仍在每个 token 后单步前向，推测路径里位置因此多走一步。
 
 ## 实测速度
 
-`m5e run --no-think`（默认温度 0.7、top_p 0.8、top_k 20、presence 1.5），200 token：
+`metine run --no-think`（默认温度 0.7、top_p 0.8、top_k 20、presence 1.5），200 token：
 
 | 提示 | `--spec 0` | `--spec 2` | 每步 token |
 |---|---|---|---|
@@ -137,7 +137,7 @@ MTP 草稿取 argmax，是确定的（草稿分布为单点）。标准推测采
 
 ## DFlash 与 MTP：在 llama.cpp 上对比
 
-DFlash 草稿（`ggml-org/Qwen3.8-27B-GGUF` 的 `dflash-Qwen3.8-27B-Q8_0.gguf`，1.9B Q8_0，5 层块扩散，读主模型第 6/20/34/48/62 层输入（GGUF `dflash.target_layers`），块长 8（GGUF `dflash.block_size`，一块最多 7 个草稿））是另一种架构，在 m5e 里要整套新前向。先在同一个 llama.cpp（abca692）、同一主模型（`lmstudio-community` Q4_K_M，带 MTP 层）、同一提示上对两种草稿扫描草稿长度（`--spec-draft-n-max`，默认 3），再按 m5e 的验证成本估算。
+DFlash 草稿（`ggml-org/Qwen3.8-27B-GGUF` 的 `dflash-Qwen3.8-27B-Q8_0.gguf`，1.9B Q8_0，5 层块扩散，读主模型第 6/20/34/48/62 层输入（GGUF `dflash.target_layers`），块长 8（GGUF `dflash.block_size`，一块最多 7 个草稿））是另一种架构，在 metine 里要整套新前向。先在同一个 llama.cpp（abca692）、同一主模型（`lmstudio-community` Q4_K_M，带 MTP 层）、同一提示上对两种草稿扫描草稿长度（`--spec-draft-n-max`，默认 3），再按 metine 的验证成本估算。
 
 `llama-cli -st -n 256 --temp 0 -ngl 99 --reasoning off -lv 5`，提示“Write a Python function that parses an ISO 8601 date string …”；“每次验证 token”取 llama.cpp 统计行的 `#mean acc len`：
 
@@ -156,9 +156,9 @@ DFlash 草稿（`ggml-org/Qwen3.8-27B-GGUF` 的 `dflash-Qwen3.8-27B-Q8_0.gguf`�
 
 llama.cpp 上最快的是 DFlash2 长块（8 个草稿，49.9 tok/s，复审重跑得 52.0），比 MTP 最好的一档（6 个，42.6）快约 1.17 倍。
 
-## 在 m5e 上保留哪个
+## 在 metine 上保留哪个
 
-收益取决于验证 k + 1 个 token 的成本。m5e 现在的批量验证（T3.2 表）：nb = 3 为 79 ms，nb = 7 为 194 ms，nb = 8 为 236 ms（批大小上限 8）。按上表的每次验证 token 估算：
+收益取决于验证 k + 1 个 token 的成本。metine 现在的批量验证（T3.2 表）：nb = 3 为 79 ms，nb = 7 为 194 ms，nb = 8 为 236 ms（批大小上限 8）。按上表的每次验证 token 估算：
 
 | 方案 | 每步成本 | 每步 token | 估计 tok/s |
 |---|---|---|---|
@@ -166,11 +166,11 @@ llama.cpp 上最快的是 DFlash2 长块（8 个草稿，49.9 tok/s，复审重�
 | MTP k = 6 | 194 + 6 × 3.45 = 215 ms | 5.67 | 26 |
 | DFlash2 7 个草稿（nb = 8） | 236 + 约 14 ms（llama.cpp 实测每次起草 13.8 ms） | 约 6.1 | 24 |
 
-在标量 fp32 批量 GEMV 下，长块验证太贵，DFlash 在 m5e 上估计比 MTP k = 2 慢，所以本条保留 MTP。DFlash 的优势要等批量验证便宜（T4.1 矩阵单元 GEMM）后才能兑现：届时复核草稿长度并重新评估 DFlash（T4.6）。
+在标量 fp32 批量 GEMV 下，长块验证太贵，DFlash 在 metine 上估计比 MTP k = 2 慢，所以本条保留 MTP。DFlash 的优势要等批量验证便宜（T4.1 矩阵单元 GEMM）后才能兑现：届时复核草稿长度并重新评估 DFlash（T4.6）。
 
-## m5e 代码类文本
+## metine 代码类文本
 
-`m5e run --no-think --temp 0 --presence 0 -n 256`（SQL 提示 154 个 token 后自然结束）：
+`metine run --no-think --temp 0 --presence 0 -n 256`（SQL 提示 154 个 token 后自然结束）：
 
 | 提示 | `--spec 0` | `--spec 2` | `--spec 3` |
 |---|---|---|---|
@@ -183,7 +183,7 @@ llama.cpp 上最快的是 DFlash2 长块（8 个草稿，49.9 tok/s，复审重�
 
 ## 与本机最快推测解码的差距
 
-本机现有最快的推测解码是 llama.cpp + DFlash2 长块，同一 ISO 8601 提示约 50–52 tok/s；m5e 为 30.4 tok/s，约为其 0.6 倍。差距在验证成本：m5e 的批量 GEMV 用 fp32 标量乘加，nb = 2 时每多一个 token 8.8 ms，已接近标量算力上限（每 token 约 270 亿次乘加，约 8.3 ms），所以 k 只能取 2；llama.cpp 的批量矩阵乘用 simdgroup 矩阵，长块验证便宜。
+本机现有最快的推测解码是 llama.cpp + DFlash2 长块，同一 ISO 8601 提示约 50–52 tok/s；metine 为 30.4 tok/s，约为其 0.6 倍。差距在验证成本：metine 的批量 GEMV 用 fp32 标量乘加，nb = 2 时每多一个 token 8.8 ms，已接近标量算力上限（每 token 约 270 亿次乘加，约 8.3 ms），所以 k 只能取 2；llama.cpp 的批量矩阵乘用 simdgroup 矩阵，长块验证便宜。
 
 # 复核草稿长度与 DFlash（T4.6）
 
@@ -191,7 +191,7 @@ llama.cpp 上最快的是 DFlash2 长块（8 个草稿，49.9 tok/s，复审重�
 
 批量验证成本（`build/verify_bench`，位置 64，12 次取最小）：nb = 1–8 依次 56.1、64.7、79.1、106.5、124.7、147.6、196.6、235.2 ms（与 T3.2 相同量级）。同一模型的 GEMM 预填充：16 个 token 一块 154 ms（pp16 103.9 tok/s），32 个 token 160 ms（pp32 199.8 tok/s），8 个 token 走 GEMV（pp8 36.0 tok/s）。
 
-MTP 草稿长度扫描（`m5e run --temp 0 --no-think -n 256 --spec k`）：
+MTP 草稿长度扫描（`metine run --temp 0 --no-think -n 256 --spec k`）：
 
 | 提示 | k = 1 | k = 2 | k = 3 | k = 4 |
 |---|---|---|---|---|

@@ -61,10 +61,10 @@ int main() {
         for (int i = 0; i < N; i++) {
             s.seen = history;
             std::vector<int32_t> out = s.speculate(logits.data(), V, in);
-            if (out.empty() || out.size() > NB) M5E_FAIL("speculate returned %zu tokens", out.size());
+            if (out.empty() || out.size() > NB) METINE_FAIL("speculate returned %zu tokens", out.size());
             h0[out[0]]++;
             if (out[0] == in[1]) {
-                if (out.size() < 2) M5E_FAIL("accepted draft without a following token");
+                if (out.size() < 2) METINE_FAIL("accepted draft without a following token");
                 h1[out[1]]++;
                 n1++;
                 if (out[1] == in[2]) {

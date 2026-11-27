@@ -66,7 +66,7 @@ void load(Engine &e, const std::string &name, const std::string &dir, uint32_t c
     e.name = name, e.dir = dir, e.ctx = ctx;
     const std::string type = json_parse_file(dir + "/config.json").at("model_type").as_string();
     e.inkling = type == "inkling2_loop";
-    if (!e.inkling && type != "qwen3_5") M5E_FAIL("serve: %s: model_type %s not supported", dir.c_str(), type.c_str());
+    if (!e.inkling && type != "qwen3_5") METINE_FAIL("serve: %s: model_type %s not supported", dir.c_str(), type.c_str());
     e.tok = std::make_unique<Tokenizer>(dir + "/tokenizer.json");
     e.eos = read_eos(dir);
     e.markers.clear();
@@ -78,7 +78,7 @@ void load(Engine &e, const std::string &name, const std::string &dir, uint32_t c
         e.qwen = std::make_unique<QwenGpu>(dir, ctx);
         e.qwen->warmup();
     }
-    M5E_LOG("serve: model %s (%s) ready in %.2f s, GPU memory %.2f GB", name.c_str(), dir.c_str(), now() - t0,
+    METINE_LOG("serve: model %s (%s) ready in %.2f s, GPU memory %.2f GB", name.c_str(), dir.c_str(), now() - t0,
             (e.inkling ? e.ink->gpu.allocated() : e.qwen->gpu.allocated()) / 1e9);
 }
 
@@ -163,9 +163,9 @@ void chat(int fd, Engine &e, const Json &req, const std::map<std::string, std::s
     if (want != e.name) {
         auto it = models.find(want);
         if (it == models.end()) throw std::runtime_error("unknown model " + want);
-        m5e_throw = false;
+        metine_throw = false;
         load(e, it->first, it->second, e.ctx);
-        m5e_throw = true;
+        metine_throw = true;
     }
     std::vector<ChatMessage> msgs;
     for (const Json &m : req.at("messages").arr) {
@@ -223,7 +223,7 @@ void chat(int fd, Engine &e, const Json &req, const std::map<std::string, std::s
     const Json *so = req.find("stream_options"), *iu = so && so->kind == Json::Object ? so->find("include_usage") : nullptr;
     const bool stream_usage = stream && iu && iu->kind == Json::Bool && iu->b;
     Sampler sampler(sp);
-    m5e_throw = false;
+    metine_throw = false;
     const bool greedy = sp.temperature == 0;
     const bool spec = !e.inkling && greedy && e.qwen->has_mtp && sp.presence_penalty == 0 && sp.repetition_penalty == 1;
     std::vector<int32_t> spec_in;
@@ -258,14 +258,14 @@ void chat(int fd, Engine &e, const Json &req, const std::map<std::string, std::s
     std::string tool_buf;
     std::vector<std::pair<std::string, std::string>> calls;
     auto try_json = [](const std::string &t, Json &out) {
-        m5e_throw = true;
+        metine_throw = true;
         try {
             out = json_parse(t);
-        } catch (const M5eError &) {
-            m5e_throw = false;
+        } catch (const MetineError &) {
+            metine_throw = false;
             return false;
         }
-        m5e_throw = false;
+        metine_throw = false;
         return true;
     };
     auto param_type = [&](const std::string &fn, const std::string &param) -> std::string {
@@ -313,7 +313,7 @@ void chat(int fd, Engine &e, const Json &req, const std::map<std::string, std::s
             }
         }
         if (!ok) {
-            M5E_LOG("serve: unparsable tool call kept as content: %s", tool_buf.c_str());
+            METINE_LOG("serve: unparsable tool call kept as content: %s", tool_buf.c_str());
             sp_out.content_text += tool_buf;
             if (stream) alive = alive && send_all(fd, chunk("\"content\":" + jstr(tool_buf), ""));
         }
@@ -328,7 +328,7 @@ void chat(int fd, Engine &e, const Json &req, const std::map<std::string, std::s
     auto flush_text = [&](bool last_piece) {
         const size_t done = complete_utf8(bytes);
         if (last_piece && done < bytes.size()) {
-            M5E_LOG("serve: dropped %zu bytes of an incomplete UTF-8 sequence", bytes.size() - done);
+            METINE_LOG("serve: dropped %zu bytes of an incomplete UTF-8 sequence", bytes.size() - done);
             bytes.resize(done);
         }
         if (done <= sent) return;
@@ -403,7 +403,7 @@ void chat(int fd, Engine &e, const Json &req, const std::map<std::string, std::s
     if (!calls.empty() && finish == "stop") finish = "tool_calls";
     const double t1 = now();
     if (!alive) finish = "client disconnected";
-    M5E_LOG("serve: %s prompt %zu tokens, %d generated in %.2f s, finish %s", e.name.c_str(), prompt.size(), n_out, t1 - t0, finish.c_str());
+    METINE_LOG("serve: %s prompt %zu tokens, %d generated in %.2f s, finish %s", e.name.c_str(), prompt.size(), n_out, t1 - t0, finish.c_str());
     if (!alive) return;
     const std::string usage = "{\"prompt_tokens\":" + std::to_string(prompt.size()) + ",\"completion_tokens\":" + std::to_string(n_out) +
                               ",\"total_tokens\":" + std::to_string(prompt.size() + n_out) + "}";
@@ -436,46 +436,46 @@ int serve(const std::map<std::string, std::string> &models, const std::string &f
     Engine e;
     load(e, first, models.at(first), ctx);
     const int srv = socket(AF_INET, SOCK_STREAM, 0);
-    if (srv < 0) M5E_FAIL("serve: socket: %s", strerror(errno));
+    if (srv < 0) METINE_FAIL("serve: socket: %s", strerror(errno));
     const int on = 1;
     setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on));
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
     addr.sin_port = htons((uint16_t)port);
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    if (bind(srv, (sockaddr *)&addr, sizeof(addr)) != 0) M5E_FAIL("serve: bind 127.0.0.1:%d: %s", port, strerror(errno));
-    if (listen(srv, 16) != 0) M5E_FAIL("serve: listen: %s", strerror(errno));
-    M5E_LOG("serve: listening on http://127.0.0.1:%d", port);
+    if (bind(srv, (sockaddr *)&addr, sizeof(addr)) != 0) METINE_FAIL("serve: bind 127.0.0.1:%d: %s", port, strerror(errno));
+    if (listen(srv, 16) != 0) METINE_FAIL("serve: listen: %s", strerror(errno));
+    METINE_LOG("serve: listening on http://127.0.0.1:%d", port);
     for (;;) {
         const int fd = accept(srv, nullptr, nullptr);
         if (fd < 0 && (errno == ECONNABORTED || errno == EINTR)) {
-            M5E_LOG("serve: accept: %s, retrying", strerror(errno));
+            METINE_LOG("serve: accept: %s, retrying", strerror(errno));
             continue;
         }
-        if (fd < 0) M5E_FAIL("serve: accept: %s", strerror(errno));
+        if (fd < 0) METINE_FAIL("serve: accept: %s", strerror(errno));
         const int nosig = 1;
         setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &nosig, sizeof(nosig));
         Request r;
         if (!read_request(fd, r)) {
-            M5E_LOG("serve: dropped a malformed or closed request");
+            METINE_LOG("serve: dropped a malformed or closed request");
             close(fd);
             continue;
         }
-        M5E_LOG("serve: %s %s", r.method.c_str(), r.path.c_str());
+        METINE_LOG("serve: %s %s", r.method.c_str(), r.path.c_str());
         if (r.method == "GET" && r.path == "/health") {
             reply(fd, 200, "{\"status\":\"ok\",\"model\":" + jstr(e.name) + "}");
         } else if (r.method == "GET" && r.path == "/v1/models") {
             std::string body = "{\"object\":\"list\",\"data\":[";
             bool comma = false;
-            for (const auto &m : models) body += std::string(comma ? "," : "") + "{\"id\":" + jstr(m.first) + ",\"object\":\"model\",\"owned_by\":\"m5e\"}", comma = true;
+            for (const auto &m : models) body += std::string(comma ? "," : "") + "{\"id\":" + jstr(m.first) + ",\"object\":\"model\",\"owned_by\":\"metine\"}", comma = true;
             reply(fd, 200, body + "]}");
         } else if (r.method == "POST" && r.path == "/v1/chat/completions") {
             try {
-                m5e_throw = true;
+                metine_throw = true;
                 chat(fd, e, json_parse(r.body), models);
             } catch (const std::exception &ex) {
-                m5e_throw = false;
-                M5E_LOG("serve: request rejected: %s", ex.what());
+                metine_throw = false;
+                METINE_LOG("serve: request rejected: %s", ex.what());
                 reply(fd, 400, error_body(ex.what()));
             }
         } else {

@@ -12,14 +12,14 @@ static void write_layer_dump(const char *path, const std::vector<float> &v, uint
     uint32_t hdr[3] = {0x444c354d, (uint32_t)(v.size() / width), width};
     FILE *f = fopen(path, "wb");
     if (!f || fwrite(hdr, 4, 3, f) != 3 || fwrite(v.data(), 4, v.size(), f) != v.size() || fclose(f) != 0)
-        M5E_FAIL("cannot write %s", path);
+        METINE_FAIL("cannot write %s", path);
 }
 
 template <typename Model, typename Fwd> static int run(Model &m, Fwd fwd, int argc, char **argv) {
     std::vector<int32_t> prompt;
     int32_t id;
     while (std::cin >> id) prompt.push_back(id);
-    if (prompt.empty()) M5E_FAIL("empty prompt");
+    if (prompt.empty()) METINE_FAIL("empty prompt");
     std::vector<float> logits, layers;
     for (size_t k = 0; k < prompt.size(); k++) {
         layers.clear();
@@ -28,7 +28,7 @@ template <typename Model, typename Fwd> static int run(Model &m, Fwd fwd, int ar
     if (argc == 6) write_layer_dump(argv[5], layers, (uint32_t)m.cfg.hidden);
     FILE *f = fopen(argv[3], "wb");
     if (!f || fwrite(logits.data(), 4, logits.size(), f) != logits.size() || fclose(f) != 0)
-        M5E_FAIL("cannot write %s", argv[3]);
+        METINE_FAIL("cannot write %s", argv[3]);
     int n_gen = atoi(argv[4]);
     for (int i = 0; i < n_gen; i++) {
         int32_t next = (int32_t)(std::max_element(logits.begin(), logits.end()) - logits.begin());
@@ -43,7 +43,7 @@ static int run_greedy(QwenGpu &m, int n_gen) {
     std::vector<int32_t> prompt;
     int32_t id;
     while (std::cin >> id) prompt.push_back(id);
-    if (prompt.empty() || n_gen < 1) M5E_FAIL("empty prompt or n_gen < 1");
+    if (prompt.empty() || n_gen < 1) METINE_FAIL("empty prompt or n_gen < 1");
     for (size_t k = 0; k + 1 < prompt.size(); k++) m.forward(prompt[k]);
     int32_t last = prompt.back();
     for (int done = 0; done < n_gen;) {
@@ -58,7 +58,7 @@ static int run_greedy(QwenGpu &m, int n_gen) {
 
 static void write_logits(const char *path, const float *l, size_t n) {
     FILE *f = fopen(path, "wb");
-    if (!f || fwrite(l, 4, n, f) != n || fclose(f) != 0) M5E_FAIL("cannot write %s", path);
+    if (!f || fwrite(l, 4, n, f) != n || fclose(f) != 0) METINE_FAIL("cannot write %s", path);
 }
 
 static int run_mtp(bool gpu, int argc, char **argv) {
@@ -66,7 +66,7 @@ static int run_mtp(bool gpu, int argc, char **argv) {
     int32_t id;
     while (std::cin >> id) prompt.push_back(id);
     int k = atoi(argv[4]);
-    if (prompt.size() < 2 || k < 1) M5E_FAIL("mtp dump needs >= 2 prompt tokens and k >= 1");
+    if (prompt.size() < 2 || k < 1) METINE_FAIL("mtp dump needs >= 2 prompt tokens and k >= 1");
     std::vector<int32_t> out;
     if (gpu) {
         auto m = std::make_unique<QwenGpu>(argv[2], 4096);
@@ -74,7 +74,7 @@ static int run_mtp(bool gpu, int argc, char **argv) {
         out = m->greedy_draft(prompt.back(), (uint32_t)k);
         write_logits(argv[3], (const float *)m->mtp_logits.cpu, (size_t)m->cfg.vocab);
     } else {
-        if (argc != 6) M5E_FAIL("ref-mtp needs the MTP directory as fifth argument");
+        if (argc != 6) METINE_FAIL("ref-mtp needs the MTP directory as fifth argument");
         QwenRef m(argv[2], argv[5]);
         auto argmax = [](const std::vector<float> &l) { return (int32_t)(std::max_element(l.begin(), l.end()) - l.begin()); };
         for (size_t i = 0; i + 1 < prompt.size(); i++) {
@@ -99,7 +99,7 @@ static int run_spec(int argc, char **argv) {
     int32_t id;
     while (std::cin >> id) prompt.push_back(id);
     int n_gen = atoi(argv[4]), k = argc == 6 ? atoi(argv[5]) : 2;
-    if (prompt.size() < 2 || n_gen < 1 || k < 1) M5E_FAIL("spec dump needs >= 2 prompt tokens, n_gen >= 1, k >= 1");
+    if (prompt.size() < 2 || n_gen < 1 || k < 1) METINE_FAIL("spec dump needs >= 2 prompt tokens, n_gen >= 1, k >= 1");
     auto m = std::make_unique<QwenGpu>(argv[2], 4096);
     for (size_t i = 0; i + 1 < prompt.size(); i++) m->forward(prompt[i], nullptr, prompt[i + 1]);
     std::vector<int32_t> out, in(m->greedy_draft(prompt.back(), (uint32_t)k));
@@ -114,7 +114,7 @@ static int run_spec(int argc, char **argv) {
     }
     out.resize(n_gen);
     for (int32_t t : out) printf("%d\n", t);
-    M5E_LOG("spec: %zu verify steps, %.2f tokens per step", steps, (double)(n_gen - 1) / (double)steps);
+    METINE_LOG("spec: %zu verify steps, %.2f tokens per step", steps, (double)(n_gen - 1) / (double)steps);
     return 0;
 }
 
@@ -127,7 +127,7 @@ int main(int argc, char **argv) {
         return run_greedy(*m, atoi(argv[4]));
     }
     if (argc != 5 && argc != 6)
-        M5E_FAIL("usage: qwen_dump <ref|gpu|gpu-greedy|ref-mtp|gpu-mtp|gpu-spec> <model_dir> <logits_out> <n_gen|k> [layers_out|mtp_dir|k]  (stdin: prompt ids)");
+        METINE_FAIL("usage: qwen_dump <ref|gpu|gpu-greedy|ref-mtp|gpu-mtp|gpu-spec> <model_dir> <logits_out> <n_gen|k> [layers_out|mtp_dir|k]  (stdin: prompt ids)");
     if (strcmp(argv[1], "ref") == 0) {
         QwenRef m(argv[2]);
         return run(m, [](QwenRef &mm, int32_t t, std::vector<float> *l) { return mm.forward(t, l); }, argc, argv);
@@ -139,5 +139,5 @@ int main(int argc, char **argv) {
             return std::vector<float>(p, p + mm.cfg.vocab);
         }, argc, argv);
     }
-    M5E_FAIL("backend must be ref or gpu");
+    METINE_FAIL("backend must be ref or gpu");
 }

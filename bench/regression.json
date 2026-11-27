@@ -1,6 +1,6 @@
 {
  "qwen 4-bit (MLX)": {
-  "m5e": {
+  "metine": {
    "pp512": 401.42,
    "tg128": 17.56,
    "bandwidth": 257.4,
@@ -15,7 +15,7 @@
   }
  },
  "qwen IQ3_S": {
-  "m5e": {
+  "metine": {
    "pp512": 15.99,
    "tg128": 15.85,
    "bandwidth": 179.9,
@@ -29,7 +29,7 @@
   }
  },
  "inkling": {
-  "m5e": {
+  "metine": {
    "pp512": 1020.02,
    "tg128": 49.19,
    "bandwidth": 184.9,

@@ -99,11 +99,11 @@ void InkTune::apply(const std::string &spec) {
     for (size_t b = 0; b <= spec.size();) {
         size_t e = spec.find(',', b);
         if (e == std::string::npos) e = spec.size();
-        if (e == b) M5E_FAIL("inkling tune: empty entry in '%s'", spec.c_str());
+        if (e == b) METINE_FAIL("inkling tune: empty entry in '%s'", spec.c_str());
         const std::string item = spec.substr(b, e - b), key = item.substr(0, item.find('=')), val = item.find('=') == std::string::npos ? "" : item.substr(item.find('=') + 1);
         uint32_t v = UINT32_MAX;
         if (val != "all") {
-            if (val.empty() || val.find_first_not_of("0123456789") != std::string::npos || val.size() > 9) M5E_FAIL("inkling tune: bad value in '%s'", item.c_str());
+            if (val.empty() || val.find_first_not_of("0123456789") != std::string::npos || val.size() > 9) METINE_FAIL("inkling tune: bad value in '%s'", item.c_str());
             v = (uint32_t)std::stoul(val);
         }
         if (key == "chunk" && (v == kInkPrefillMax || v == kInkPrefillMax / 2 || v == kInkPrefillMax / 4)) chunk = v;
@@ -111,7 +111,7 @@ void InkTune::apply(const std::string &spec) {
         else if (key == "attn_scalar") attn_scalar = v;
         else if (key == "expert_gemv") expert_gemv = v;
         else if (key == "dense_mm" && v <= 1) dense_mm = v;
-        else M5E_FAIL("inkling tune: bad entry '%s' (keys chunk=2048|1024|512, dense_gemv, attn_scalar, expert_gemv = N|all, dense_mm=0|1)", item.c_str());
+        else METINE_FAIL("inkling tune: bad entry '%s' (keys chunk=2048|1024|512, dense_gemv, attn_scalar, expert_gemv = N|all, dense_mm=0|1)", item.c_str());
         b = e + 1;
     }
 }
@@ -129,26 +129,26 @@ std::string InkTune::path(const std::string &dir, const Device &d, bool tensor) 
 }
 
 InklingGpu::InklingGpu(const std::string &dir, uint32_t max_ctx_, bool tune_file)
-    : cfg(load_inkling_config(dir)), wf(load_weights(dir)), gpu(M5E_METALLIB), max_ctx(max_ctx_) {
+    : cfg(load_inkling_config(dir)), wf(load_weights(dir)), gpu(METINE_METALLIB), max_ctx(max_ctx_) {
     const InklingConfig &c = cfg;
     if (wf.format != "m5w" || std::find(wf.st_meta.begin(), wf.st_meta.end(), std::make_pair(std::string("model"), std::string("inkling2_loop"))) == wf.st_meta.end())
-        M5E_FAIL("inkling gpu: %s is not an inkling m5w directory (run m5e convert)", dir.c_str());
+        METINE_FAIL("inkling gpu: %s is not an inkling m5w directory (run metine convert)", dir.c_str());
     if (c.head_dim != (int)kHead || c.heads != 3 * c.kv_heads || c.d_rel > 16 || c.d_rel % 8 || c.experts > 256 || c.experts % 32 || c.top_k > 32 || c.hidden % 256 ||
         c.ffn % 32 || c.gate_rank % 32 || 3 * c.hidden > 4 * 1728 || c.heads * (int)kHead > 4 * 1728 || c.layers % c.block || c.layers / c.block > 4 || c.loop_start % c.block ||
         c.loop_end - c.loop_start != 2 * c.block || c.conv < 2 || c.conv > 9 || max_ctx == 0)
-        M5E_FAIL("inkling gpu: unsupported dimensions or loop structure");
+        METINE_FAIL("inkling gpu: unsupported dimensions or loop structure");
     std::unordered_map<std::string, const Tensor *> by;
     for (const Tensor &t : wf.tensors) by[t.name] = &t;
     auto get = [&](const std::string &n) {
         auto it = by.find(n);
-        if (it == by.end()) M5E_FAIL("inkling gpu: missing tensor %s", n.c_str());
+        if (it == by.end()) METINE_FAIL("inkling gpu: missing tensor %s", n.c_str());
         return it->second;
     };
     const uint32_t H = c.hidden, Q = c.heads * kHead, KV = c.kv_heads * kHead, KC = c.conv, R = c.heads * c.d_rel, DY = c.kv_heads * KC;
     auto want = [&](const std::string &n, DType t, int64_t rows, int64_t cols) {
         const Tensor *x = get(n);
         if (x->dtype != t || tensor_rows(*x) != rows || tensor_cols(*x) != cols)
-            M5E_FAIL("inkling gpu: %s is %s %lldx%lld, expected %s %lldx%lld", n.c_str(), dtype_name(x->dtype), (long long)tensor_rows(*x),
+            METINE_FAIL("inkling gpu: %s is %s %lldx%lld, expected %s %lldx%lld", n.c_str(), dtype_name(x->dtype), (long long)tensor_rows(*x),
                      (long long)tensor_cols(*x), dtype_name(t), (long long)rows, (long long)cols);
         return x;
     };
@@ -270,18 +270,18 @@ InklingGpu::InklingGpu(const std::string &dir, uint32_t max_ctx_, bool tune_file
     };
     tensor = gpu.device.tensor;
     for (const char *k : {"ink_q8_m2d", "ink_attn_b", "moe_gate_up_mm", "moe_down_mm"}) tensor = tensor && gpu.has_pipeline(k);
-    if (!tensor) M5E_LOG("inkling gpu: matmul2d kernels unavailable, prefill uses the simdgroup / GEMV fallback (slower)");
+    if (!tensor) METINE_LOG("inkling gpu: matmul2d kernels unavailable, prefill uses the simdgroup / GEMV fallback (slower)");
     tune = InkTune::defaults(tensor);
     if (const std::string tp = InkTune::path(dir, gpu.device, tensor); tune_file && std::filesystem::exists(tp)) {
         std::ifstream f(tp);
         std::string line;
-        if (!std::getline(f, line)) M5E_FAIL("inkling gpu: cannot read %s", tp.c_str());
+        if (!std::getline(f, line)) METINE_FAIL("inkling gpu: cannot read %s", tp.c_str());
         tune.apply(line);
-        M5E_LOG("inkling gpu: tuning from %s", tp.c_str());
+        METINE_LOG("inkling gpu: tuning from %s", tp.c_str());
     }
-    if (const char *e = getenv("M5E_INK_TUNE")) tune.apply(e);
+    if (const char *e = getenv("METINE_INK_TUNE")) tune.apply(e);
     if (!tensor && (tune.attn_scalar != UINT32_MAX || tune.expert_gemv != UINT32_MAX || (!tune.dense_mm && tune.dense_gemv != UINT32_MAX)))
-        M5E_FAIL("inkling gpu: tuning '%s' needs matmul2d kernels, which are unavailable", tune.spec().c_str());
+        METINE_FAIL("inkling gpu: tuning '%s' needs matmul2d kernels, which are unavailable", tune.spec().c_str());
     const uint64_t base = gpu.allocated(), limit = gpu.device.working_set;
     chunk = 0;
     for (uint32_t TM = tune.chunk; TM >= kInkPrefillMax / 4; TM /= 2)
@@ -290,7 +290,7 @@ InklingGpu::InklingGpu(const std::string &dir, uint32_t max_ctx_, bool tune_file
             break;
         }
     if (!chunk)
-        M5E_FAIL("inkling gpu: needs %.2f GB (weights and fixed buffers %.2f GB, prefill chunk %u %.2f GB), GPU working set is %.2f GB; lower --ctx or use a "
+        METINE_FAIL("inkling gpu: needs %.2f GB (weights and fixed buffers %.2f GB, prefill chunk %u %.2f GB), GPU working set is %.2f GB; lower --ctx or use a "
                  "machine with more memory",
                  (base + chunk_bytes(kInkPrefillMax / 4)) / 1e9, base / 1e9, kInkPrefillMax / 4, chunk_bytes(kInkPrefillMax / 4) / 1e9, limit / 1e9);
     const auto sizes = psizes(chunk);
@@ -314,10 +314,10 @@ InklingGpu::InklingGpu(const std::string &dir, uint32_t max_ctx_, bool tune_file
     reset();
     gpu.check_budget("inkling gpu");
     tune.chunk = chunk;
-    M5E_LOG("inkling gpu: prefill tuning %s", tune.spec().c_str());
-    M5E_LOG("inkling gpu: prefill chunk %u, GPU memory %.2f GB (estimated %.2f GB), working set %.2f GB", chunk,
+    METINE_LOG("inkling gpu: prefill tuning %s", tune.spec().c_str());
+    METINE_LOG("inkling gpu: prefill chunk %u, GPU memory %.2f GB (estimated %.2f GB), working set %.2f GB", chunk,
             gpu.allocated() / 1e9, estimate / 1e9, limit / 1e9);
-    M5E_LOG("inkling gpu: %d visits, ctx %u, KV caches %.2f GB", c.visits(), max_ctx, kv_bytes / 1e9);
+    METINE_LOG("inkling gpu: %d visits, ctx %u, KV caches %.2f GB", c.visits(), max_ctx, kv_bytes / 1e9);
 }
 
 void InklingGpu::reset() {
@@ -341,8 +341,8 @@ std::vector<float> InklingGpu::read_logits() const {
 }
 
 int32_t InklingGpu::step(int32_t token) {
-    if (token < 0 || token >= cfg.vocab_unpadded) M5E_FAIL("inkling gpu: token %d out of range", token);
-    if ((uint32_t)pos >= max_ctx) M5E_FAIL("inkling gpu: context full (%u)", max_ctx);
+    if (token < 0 || token >= cfg.vocab_unpadded) METINE_FAIL("inkling gpu: token %d out of range", token);
+    if ((uint32_t)pos >= max_ctx) METINE_FAIL("inkling gpu: context full (%u)", max_ctx);
     ((uint32_t *)tokens.cpu)[0] = (uint32_t)token;
     gpu.begin();
     encode_forward(true);
@@ -503,10 +503,10 @@ void InklingGpu::encode_visit(int li, int vi, int msg_layer) {
 }
 
 int32_t InklingGpu::prefill(const int32_t *toks, uint32_t n) {
-    if (n == 0) M5E_FAIL("inkling gpu: empty prefill");
-    if ((uint64_t)pos + n > max_ctx) M5E_FAIL("inkling gpu: prefill of %u tokens at position %d exceeds context %u", n, pos, max_ctx);
+    if (n == 0) METINE_FAIL("inkling gpu: empty prefill");
+    if ((uint64_t)pos + n > max_ctx) METINE_FAIL("inkling gpu: prefill of %u tokens at position %d exceeds context %u", n, pos, max_ctx);
     for (uint32_t i = 0; i < n; i++)
-        if (toks[i] < 0 || toks[i] >= cfg.vocab_unpadded) M5E_FAIL("inkling gpu: token %d out of range", toks[i]);
+        if (toks[i] < 0 || toks[i] >= cfg.vocab_unpadded) METINE_FAIL("inkling gpu: token %d out of range", toks[i]);
     for (uint32_t t0 = 0; t0 < n; t0 += chunk) {
         const uint32_t T = std::min(chunk, n - t0);
         if (T <= kInkSmallPrefill) {
@@ -755,7 +755,7 @@ void InklingGpu::encode_rows_out(uint32_t T) {
 }
 
 void InklingGpu::encode_verify(uint32_t T) {
-    if (T < 2 || T > kSpecMax || !feats) M5E_FAIL("inkling gpu: verify of %u tokens (2..%u, features on)", T, kSpecMax);
+    if (T < 2 || T > kSpecMax || !feats) METINE_FAIL("inkling gpu: verify of %u tokens (2..%u, features on)", T, kSpecMax);
     const InklingConfig &c = cfg;
     const uint32_t H = c.hidden, V = (uint32_t)c.vocab_unpadded;
     encode_chunk(T);
@@ -799,7 +799,7 @@ template <typename F> void InklingGpu::state_segments(uint32_t n_pos, F &&f) {
 }
 
 void InklingGpu::snapshot(const std::vector<int32_t> &toks) {
-    if (toks.size() != (size_t)pos || toks.empty()) M5E_FAIL("inkling gpu: snapshot of %zu tokens at position %d", toks.size(), pos);
+    if (toks.size() != (size_t)pos || toks.empty()) METINE_FAIL("inkling gpu: snapshot of %zu tokens at position %d", toks.size(), pos);
     const uint64_t ident = wf.files[0]->size;
     const uint32_t hdr[5] = {0x4b49354d, (uint32_t)pos, (uint32_t)toks.size(), (uint32_t)ident, (uint32_t)(ident >> 32)};
     snap.assign((const uint8_t *)hdr, (const uint8_t *)(hdr + 5));
@@ -808,31 +808,31 @@ void InklingGpu::snapshot(const std::vector<int32_t> &toks) {
 }
 
 void InklingGpu::write_snapshot(const std::string &path) {
-    if (snap.empty()) M5E_FAIL("inkling gpu: no snapshot to write");
+    if (snap.empty()) METINE_FAIL("inkling gpu: no snapshot to write");
     FILE *f = fopen(path.c_str(), "wb");
-    if (!f) M5E_FAIL("inkling gpu: cannot create %s: %s", path.c_str(), strerror(errno));
+    if (!f) METINE_FAIL("inkling gpu: cannot create %s: %s", path.c_str(), strerror(errno));
     const bool ok = fwrite(snap.data(), 1, snap.size(), f) == snap.size();
-    if (fclose(f) != 0 || !ok) M5E_FAIL("inkling gpu: write %s failed", path.c_str());
-    M5E_LOG("prompt cache: saved %u tokens (%.1f MB) to %s", ((const uint32_t *)snap.data())[1], snap.size() / 1e6, path.c_str());
+    if (fclose(f) != 0 || !ok) METINE_FAIL("inkling gpu: write %s failed", path.c_str());
+    METINE_LOG("prompt cache: saved %u tokens (%.1f MB) to %s", ((const uint32_t *)snap.data())[1], snap.size() / 1e6, path.c_str());
 }
 
 uint32_t InklingGpu::load_state(const std::string &path, const std::vector<int32_t> &prompt) {
     FILE *f = fopen(path.c_str(), "rb");
     if (!f && errno == ENOENT) {
-        M5E_LOG("prompt cache: %s not found, miss", path.c_str());
+        METINE_LOG("prompt cache: %s not found, miss", path.c_str());
         return 0;
     }
-    if (!f) M5E_FAIL("inkling gpu: cannot open %s: %s", path.c_str(), strerror(errno));
+    if (!f) METINE_FAIL("inkling gpu: cannot open %s: %s", path.c_str(), strerror(errno));
     uint32_t hdr[5];
     const uint64_t ident = wf.files[0]->size;
     if (fread(hdr, 4, 5, f) != 5 || hdr[0] != 0x4b49354d || hdr[1] != hdr[2] || hdr[1] > max_ctx)
-        M5E_FAIL("inkling gpu: %s is not an inkling state file for this context size", path.c_str());
-    if (hdr[3] != (uint32_t)ident || hdr[4] != (uint32_t)(ident >> 32)) M5E_FAIL("inkling gpu: %s was saved for a different model file", path.c_str());
+        METINE_FAIL("inkling gpu: %s is not an inkling state file for this context size", path.c_str());
+    if (hdr[3] != (uint32_t)ident || hdr[4] != (uint32_t)(ident >> 32)) METINE_FAIL("inkling gpu: %s was saved for a different model file", path.c_str());
     std::vector<int32_t> toks(hdr[2]);
-    if (fread(toks.data(), 4, toks.size(), f) != toks.size()) M5E_FAIL("inkling gpu: %s is truncated", path.c_str());
+    if (fread(toks.data(), 4, toks.size(), f) != toks.size()) METINE_FAIL("inkling gpu: %s is truncated", path.c_str());
     if (toks.empty() || toks.size() > prompt.size() || !std::equal(toks.begin(), toks.end(), prompt.begin())) {
         fclose(f);
-        M5E_LOG("prompt cache: %s holds %zu tokens that are not a prefix of the prompt, miss", path.c_str(), toks.size());
+        METINE_LOG("prompt cache: %s holds %zu tokens that are not a prefix of the prompt, miss", path.c_str(), toks.size());
         return 0;
     }
     const auto t0 = std::chrono::steady_clock::now();
@@ -842,9 +842,9 @@ uint32_t InklingGpu::load_state(const std::string &path, const std::vector<int32
     uint8_t extra;
     ok = ok && fread(&extra, 1, 1, f) == 0;
     fclose(f);
-    if (!ok) M5E_FAIL("inkling gpu: %s does not match this model's state layout", path.c_str());
+    if (!ok) METINE_FAIL("inkling gpu: %s does not match this model's state layout", path.c_str());
     pos = (int)hdr[1];
-    M5E_LOG("prompt cache: hit, restored %u tokens from %s in %.0f ms", hdr[1], path.c_str(),
+    METINE_LOG("prompt cache: hit, restored %u tokens from %s in %.0f ms", hdr[1], path.c_str(),
             std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() * 1e3);
     return hdr[1];
 }

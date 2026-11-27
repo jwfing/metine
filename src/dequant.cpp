@@ -242,7 +242,7 @@ int64_t tensor_rows(const Tensor &t) {
 
 void dequant_row(const Tensor &t, int64_t row, float *out) {
     int64_t cols = tensor_cols(t);
-    if (row < 0 || row >= tensor_rows(t)) M5E_FAIL("tensor %s: row %lld out of range", t.name.c_str(), (long long)row);
+    if (row < 0 || row >= tensor_rows(t)) METINE_FAIL("tensor %s: row %lld out of range", t.name.c_str(), (long long)row);
     uint64_t row_bytes = t.bytes / (uint64_t)tensor_rows(t);
     const uint8_t *p = t.data + row_bytes * (uint64_t)row;
     switch (t.dtype) {
@@ -266,7 +266,7 @@ void dequant_row(const Tensor &t, int64_t row, float *out) {
     case DType::IQ1_M: fn = iq1_m, bb = 56; break;
     case DType::IQ4_NL: fn = iq4_nl, qk = 32, bb = 18; break;
     case DType::IQ4_XS: fn = iq4_xs, bb = 136; break;
-    default: M5E_FAIL("tensor %s: dequant of %s not supported", t.name.c_str(), dtype_name(t.dtype));
+    default: METINE_FAIL("tensor %s: dequant of %s not supported", t.name.c_str(), dtype_name(t.dtype));
     }
     for (int64_t b = 0; b < cols / qk; b++) fn(p + b * bb, out + b * qk);
 }
@@ -274,13 +274,13 @@ void dequant_row(const Tensor &t, int64_t row, float *out) {
 void dequant_mlx_row(const Tensor &w, const Tensor &scales, const Tensor &biases, int64_t row, float *out) {
     if (w.dtype != DType::U32 || scales.dtype != DType::BF16 || biases.dtype != DType::BF16 || w.shape.size() != 2 ||
         scales.shape != biases.shape || scales.shape.size() != 2 || scales.shape[0] != w.shape[0])
-        M5E_FAIL("tensor %s: not an MLX affine quantized weight", w.name.c_str());
+        METINE_FAIL("tensor %s: not an MLX affine quantized weight", w.name.c_str());
     int64_t groups = scales.shape[1], words = w.shape[1];
     int64_t in = groups * 64, bits = words * 32 / in;
     if (bits != 4 || words * 32 != in * bits)
-        M5E_FAIL("tensor %s: expected 4-bit group-64 MLX weight, got %lld words for %lld groups", w.name.c_str(),
+        METINE_FAIL("tensor %s: expected 4-bit group-64 MLX weight, got %lld words for %lld groups", w.name.c_str(),
                  (long long)words, (long long)groups);
-    if (row < 0 || row >= w.shape[0]) M5E_FAIL("tensor %s: row %lld out of range", w.name.c_str(), (long long)row);
+    if (row < 0 || row >= w.shape[0]) METINE_FAIL("tensor %s: row %lld out of range", w.name.c_str(), (long long)row);
     const uint8_t *q = w.data + (uint64_t)row * words * 4;
     const uint8_t *s = scales.data + (uint64_t)row * groups * 2, *bi = biases.data + (uint64_t)row * groups * 2;
     for (int64_t g = 0; g < groups; g++) {
@@ -295,17 +295,17 @@ void dequant_mlx_row(const Tensor &w, const Tensor &scales, const Tensor &biases
 
 void dequant_expert_row(const Tensor &w, const Tensor &scale, const float *factor, int64_t row, float *out) {
     const int64_t rows = tensor_rows(w), per_expert = w.shape.size() == 3 ? w.shape[1] : rows;
-    if (tensor_rows(scale) != rows) M5E_FAIL("expert %s: scale has %lld rows, weight %lld", w.name.c_str(), (long long)tensor_rows(scale), (long long)rows);
-    if (row < 0 || row >= rows) M5E_FAIL("expert %s: row %lld out of range", w.name.c_str(), (long long)row);
+    if (tensor_rows(scale) != rows) METINE_FAIL("expert %s: scale has %lld rows, weight %lld", w.name.c_str(), (long long)tensor_rows(scale), (long long)rows);
+    if (row < 0 || row >= rows) METINE_FAIL("expert %s: row %lld out of range", w.name.c_str(), (long long)row);
     const uint8_t *p = w.data + (uint64_t)row * (w.bytes / (uint64_t)rows), *s = scale.data + (uint64_t)row * (scale.bytes / (uint64_t)rows);
     if (factor) {
         if (w.dtype != DType::U8 || scale.dtype != DType::F8_E4M3 || tensor_cols(scale) * 8 != tensor_cols(w))
-            M5E_FAIL("expert %s: not NVFP4 (U8 codes, one F8_E4M3 scale per 16)", w.name.c_str());
+            METINE_FAIL("expert %s: not NVFP4 (U8 codes, one F8_E4M3 scale per 16)", w.name.c_str());
         const float f = factor[row / per_expert];
         for (int64_t i = 0; i < tensor_cols(w) * 2; i++) out[i] = kE2M1[(p[i / 2] >> (4 * (i % 2))) & 15] * fp8_e4m3(s[i / 16]) * f;
     } else {
         if (w.dtype != DType::F8_E4M3 || scale.dtype != DType::U8 || tensor_cols(scale) * 32 != tensor_cols(w))
-            M5E_FAIL("expert %s: not MXFP8 (F8_E4M3 values, one U8 exponent per 32)", w.name.c_str());
+            METINE_FAIL("expert %s: not MXFP8 (F8_E4M3 values, one U8 exponent per 32)", w.name.c_str());
         for (int64_t i = 0; i < tensor_cols(w); i++) out[i] = fp8_e4m3(p[i]) * ldexpf(1.0f, (int)s[i / 32] - 127);
     }
 }

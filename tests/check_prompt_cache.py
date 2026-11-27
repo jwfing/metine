@@ -4,7 +4,7 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-M5E = str(ROOT / "build/m5e")
+METINE = str(ROOT / "build/metine")
 MODEL = sys.argv[1] if len(sys.argv) > 1 else "qwen"
 M5W = str(ROOT / ("models/qwen3.8-27b-m5w" if MODEL == "qwen" else "models/inkling-2-mini-m5w"))
 CACHE = ROOT / ".tmp/prompt_cache_test.bin"
@@ -15,13 +15,13 @@ TURN = BASE + " The project builds an inference engine for one Mac.\nQuestion: w
 
 
 def run(prompt, cache):
-    cmd = [M5E, "run", "-m", M5W, "--raw", "-p", prompt, "--temp", "0", "--presence", "0", "-n", "32"]
+    cmd = [METINE, "run", "-m", M5W, "--raw", "-p", prompt, "--temp", "0", "--presence", "0", "-n", "32"]
     if cache:
         cmd += ["--prompt-cache", str(CACHE)]
     p = subprocess.run(cmd, capture_output=True)
     if p.returncode != 0:
         sys.stderr.write(p.stderr.decode()[-3000:])
-        raise SystemExit(f"FAIL: m5e run exited {p.returncode}")
+        raise SystemExit(f"FAIL: metine run exited {p.returncode}")
     err = p.stderr.decode()
     first = float(re.search(r"first token (\d+) ms", err).group(1))
     hit = re.search(r"prompt cache: hit, restored (\d+) tokens", err)

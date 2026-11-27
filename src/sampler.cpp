@@ -9,7 +9,7 @@
 Sampler::Sampler(const SamplerParams &p) : params(p), rng(p.seed) {
     if (p.temperature < 0 || p.top_k < 0 || p.top_p <= 0 || p.top_p > 1 || p.min_p < 0 || p.min_p >= 1 ||
         p.repetition_penalty <= 0)
-        M5E_FAIL("sampler: invalid parameters");
+        METINE_FAIL("sampler: invalid parameters");
 }
 
 std::vector<Candidate> Sampler::distribution(std::vector<float> logits) const {
@@ -106,5 +106,5 @@ std::vector<int32_t> Sampler::speculate(const float *logits, size_t vocab, const
         seen.push_back(out.back());
         return out;
     }
-    M5E_FAIL("sampler: speculate called with no tokens");
+    METINE_FAIL("sampler: speculate called with no tokens");
 }

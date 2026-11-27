@@ -30,13 +30,13 @@ static int run(const std::string &path, uint64_t window) {
     gpu.dispatch("copy_bytes", (total + 255) / 256, 1, 256, {out.addr, chain.addr}, &total, 4);
     double t_gpu = gpu.end_and_wait();
     size_t bad = memcmp(out.cpu, chain.cpu, out.bytes) != 0;
-    if (bad) M5E_LOG("barrier chain copy mismatch");
+    if (bad) METINE_LOG("barrier chain copy mismatch");
     for (size_t k = 0; k < picks.size(); k++) {
         const Tensor *t = picks[k];
         uint32_t n = (uint32_t)std::min<uint64_t>(chunk, t->bytes);
         if (memcmp(out.cpu + (2 * k) * chunk, t->data, n) != 0 ||
             memcmp(out.cpu + (2 * k + 1) * chunk, t->data + t->bytes - n, n) != 0) {
-            if (bad++ < 5) M5E_LOG("mismatch in tensor %s", t->name.c_str());
+            if (bad++ < 5) METINE_LOG("mismatch in tensor %s", t->name.c_str());
         }
     }
     printf("%s %s window=%llu tensors=%zu dispatches=%zu gpu_ms=%.2f\n", bad ? "FAIL" : "OK  ", path.c_str(),
@@ -45,6 +45,6 @@ static int run(const std::string &path, uint64_t window) {
 }
 
 int main(int argc, char **argv) {
-    if (argc != 3) M5E_FAIL("usage: gpu_rt_test <weights> <window_bytes>");
+    if (argc != 3) METINE_FAIL("usage: gpu_rt_test <weights> <window_bytes>");
     return run(argv[1], strtoull(argv[2], nullptr, 10));
 }

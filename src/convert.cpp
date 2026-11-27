@@ -37,7 +37,7 @@ struct Writer {
 
     const Tensor &get(const std::string &n) const {
         auto it = by.find(n);
-        if (it == by.end()) M5E_FAIL("convert: missing tensor %s", n.c_str());
+        if (it == by.end()) METINE_FAIL("convert: missing tensor %s", n.c_str());
         return *it->second;
     }
 
@@ -65,10 +65,10 @@ struct Writer {
 
     void q8(const std::string &dst, const std::vector<const InklingRef::Mat *> &parts) {
         const int64_t cols = parts[0]->cols, row_bytes = cols / 32 * 34;
-        if (cols % 32) M5E_FAIL("convert: %s has %lld columns, not a multiple of 32", dst.c_str(), (long long)cols);
+        if (cols % 32) METINE_FAIL("convert: %s has %lld columns, not a multiple of 32", dst.c_str(), (long long)cols);
         std::vector<std::pair<const InklingRef::Mat *, int64_t>> rows;
         for (const InklingRef::Mat *m : parts) {
-            if (m->cols != cols) M5E_FAIL("convert: %s parts differ in columns", dst.c_str());
+            if (m->cols != cols) METINE_FAIL("convert: %s parts differ in columns", dst.c_str());
             for (int64_t r = 0; r < m->rows; r++) rows.push_back({m, r});
         }
         auto buf = std::make_shared<std::vector<uint8_t>>(rows.size() * row_bytes);
@@ -97,8 +97,8 @@ struct Writer {
             const Tensor &tw = get(s + ".weight"), &ts = get(s + ".scales"), &tb = get(s + ".biases");
             if (tw.shape.size() != 2 || ts.shape.size() != 2 || tw.dtype != DType::U32 || ts.dtype != DType::BF16 || tb.dtype != DType::BF16 || ts.shape != tb.shape ||
                 ts.shape[0] != tw.shape[0] || ts.shape[1] * 64 != tw.shape[1] * 8)
-                M5E_FAIL("convert: %s is not a 4-bit group-64 MLX weight", s.c_str());
-            if (w.shape[1] && w.shape[1] != tw.shape[1]) M5E_FAIL("convert: %s has a different input size", s.c_str());
+                METINE_FAIL("convert: %s is not a 4-bit group-64 MLX weight", s.c_str());
+            if (w.shape[1] && w.shape[1] != tw.shape[1]) METINE_FAIL("convert: %s has a different input size", s.c_str());
             w.shape = {w.shape[0] + tw.shape[0], tw.shape[1]};
             sb.shape = {sb.shape[0] + ts.shape[0], ts.shape[1] * 2};
             w.pieces.push_back({tw.data, tw.bytes});
@@ -131,7 +131,7 @@ struct Writer {
         std::filesystem::create_directories(dst);
         std::string path = dst + "/model.m5w";
         FILE *f = fopen(path.c_str(), "wb");
-        if (!f) M5E_FAIL("convert: cannot create %s", path.c_str());
+        if (!f) METINE_FAIL("convert: cannot create %s", path.c_str());
         uint64_t n = header.size();
         bool ok = fwrite(&n, 8, 1, f) == 1 && fwrite(header.data(), 1, n, f) == n;
         static const uint8_t zeros[256] = {};
@@ -151,8 +151,8 @@ struct Writer {
             uint64_t pad = (256 - o.bytes % 256) % 256;
             ok = ok && fwrite(zeros, 1, pad, f) == pad;
         }
-        if (!ok || fclose(f) != 0) M5E_FAIL("convert: write %s failed", path.c_str());
-        M5E_LOG("convert: wrote %s, %zu tensors, %.3f GB", path.c_str(), out.size(), (8 + n + off) / 1e9);
+        if (!ok || fclose(f) != 0) METINE_FAIL("convert: write %s failed", path.c_str());
+        METINE_LOG("convert: wrote %s, %zu tensors, %.3f GB", path.c_str(), out.size(), (8 + n + off) / 1e9);
     }
 };
 
@@ -160,7 +160,7 @@ void copy_files(const std::string &src, const std::string &dst) {
     for (const char *name : {"config.json", "generation_config.json", "tokenizer.json", "chat_template.jinja"}) {
         std::error_code ec;
         std::filesystem::copy_file(src + "/" + name, dst + "/" + name, std::filesystem::copy_options::overwrite_existing, ec);
-        if (ec) M5E_FAIL("convert: copy %s/%s: %s", src.c_str(), name, ec.message().c_str());
+        if (ec) METINE_FAIL("convert: copy %s/%s: %s", src.c_str(), name, ec.message().c_str());
     }
 }
 
@@ -171,7 +171,7 @@ void convert_mlx(const std::string &src, const std::string &dst, const std::stri
     std::unique_ptr<WeightFile> mtp;
     if (!mtp_dir.empty()) {
         if (json_parse_file(mtp_dir + "/config.json").at("model_type").as_string() != "qwen3_5_mtp")
-            M5E_FAIL("convert: %s is not a qwen3_5_mtp model", mtp_dir.c_str());
+            METINE_FAIL("convert: %s is not a qwen3_5_mtp model", mtp_dir.c_str());
         mtp = std::make_unique<WeightFile>(load_weights(mtp_dir));
         for (const Tensor &x : mtp->tensors) w.by["mtp." + x.name] = &x;
         w.quant("mtp.fc", {"mtp.fc"});
@@ -224,7 +224,7 @@ double meta_num(const WeightFile &wf, const std::string &key) {
             const GgufValue &v = kv.second;
             return v.type == 6 || v.type == 12 ? v.f : v.type == 0 || v.type == 2 || v.type == 4 || v.type == 10 ? (double)v.u : (double)v.i;
         }
-    M5E_FAIL("convert: gguf has no %s", key.c_str());
+    METINE_FAIL("convert: gguf has no %s", key.c_str());
 }
 
 void check_gguf_config(const WeightFile &wf, const QwenConfig &c, const Tokenizer &tok) {
@@ -248,26 +248,26 @@ void check_gguf_config(const WeightFile &wf, const QwenConfig &c, const Tokenize
         {"qwen35.full_attention_interval", (double)c.full_interval},
     };
     for (const Item &it : items)
-        if (meta_num(wf, it.key) != it.want) M5E_FAIL("convert: gguf %s = %g, config says %g", it.key, meta_num(wf, it.key), it.want);
+        if (meta_num(wf, it.key) != it.want) METINE_FAIL("convert: gguf %s = %g, config says %g", it.key, meta_num(wf, it.key), it.want);
     if (std::fabs(meta_num(wf, "qwen35.rope.freq_base") - c.rope_theta) > 1e-3 * c.rope_theta ||
         std::fabs(meta_num(wf, "qwen35.attention.layer_norm_rms_epsilon") - c.eps) > 1e-3 * c.eps)
-        M5E_FAIL("convert: gguf rope base or rms eps differs from config");
+        METINE_FAIL("convert: gguf rope base or rms eps differs from config");
     for (const auto &kv : wf.gguf_meta) {
         if (kv.first != "tokenizer.ggml.tokens") continue;
         const auto &toks = kv.second.arr;
         if ((int)toks.size() != c.vocab || toks.size() < tok.id_to_token.size())
-            M5E_FAIL("convert: gguf has %zu tokens, config vocab %d, tokenizer %zu", toks.size(), c.vocab, tok.id_to_token.size());
+            METINE_FAIL("convert: gguf has %zu tokens, config vocab %d, tokenizer %zu", toks.size(), c.vocab, tok.id_to_token.size());
         for (size_t i = 0; i < tok.id_to_token.size(); i++)
-            if (toks[i].s != tok.id_to_token[i]) M5E_FAIL("convert: token %zu differs between gguf and tokenizer.json", i);
+            if (toks[i].s != tok.id_to_token[i]) METINE_FAIL("convert: token %zu differs between gguf and tokenizer.json", i);
         return;
     }
-    M5E_FAIL("convert: gguf has no tokenizer.ggml.tokens");
+    METINE_FAIL("convert: gguf has no tokenizer.ggml.tokens");
 }
 
 void convert_gguf(const std::string &src, const std::string &hf, const std::string &dst) {
     QwenConfig c = load_qwen_config(hf);
     WeightFile wf = load_weights(src);
-    if (wf.format != "gguf") M5E_FAIL("convert: %s is not a gguf file", src.c_str());
+    if (wf.format != "gguf") METINE_FAIL("convert: %s is not a gguf file", src.c_str());
     Tokenizer tok(hf + "/tokenizer.json");
     check_gguf_config(wf, c, tok);
     Writer w(wf);
@@ -306,7 +306,7 @@ void convert_gguf(const std::string &src, const std::string &hf, const std::stri
 
 void convert_inkling(const std::string &src, const std::string &dst) {
     InklingRef m(src);
-    if (m.wf.format != "safetensors") M5E_FAIL("convert: inkling source must be the native safetensors directory");
+    if (m.wf.format != "safetensors") METINE_FAIL("convert: inkling source must be the native safetensors directory");
     const InklingConfig &c = m.cfg;
     Writer w(m.wf);
     w.q8("embed", {&m.embed});
@@ -359,14 +359,14 @@ void convert_inkling(const std::string &src, const std::string &dst) {
 
 void convert_model(const std::string &src, const std::string &dst, const std::string &extra) {
     bool gguf = src.size() > 5 && src.compare(src.size() - 5, 5, ".gguf") == 0;
-    if (gguf && extra.empty()) M5E_FAIL("convert: a gguf source needs the HF config directory as third argument");
+    if (gguf && extra.empty()) METINE_FAIL("convert: a gguf source needs the HF config directory as third argument");
     std::string cfg_dir = gguf ? extra : src;
     if (!gguf && json_parse_file(src + "/config.json").at("model_type").as_string() == "inkling2_loop") {
-        if (!extra.empty()) M5E_FAIL("convert: an inkling source takes no third argument");
+        if (!extra.empty()) METINE_FAIL("convert: an inkling source takes no third argument");
         return convert_inkling(src, dst);
     }
     if (json_parse_file(cfg_dir + "/config.json").at("model_type").as_string() != "qwen3_5")
-        M5E_FAIL("convert: %s is not a qwen3_5 model", cfg_dir.c_str());
+        METINE_FAIL("convert: %s is not a qwen3_5 model", cfg_dir.c_str());
     if (gguf) convert_gguf(src, extra, dst);
     else convert_mlx(src, dst, extra);
 }

@@ -7,10 +7,10 @@
 #include <vector>
 
 int main(int argc, char **argv) {
-    if (argc < 2) M5E_FAIL("usage: gemv_bench <m5w_dir> [threadgroup_simdgroups]");
+    if (argc < 2) METINE_FAIL("usage: gemv_bench <m5w_dir> [threadgroup_simdgroups]");
     uint32_t sgs = argc > 2 ? (uint32_t)atoi(argv[2]) : 2;
     WeightFile w = load_weights(argv[1]);
-    Gpu gpu(M5E_METALLIB);
+    Gpu gpu(METINE_METALLIB);
     gpu.map_weights(w, UINT64_MAX);
     GpuBuf x = gpu.alloc_buffer(32768 * 4), y = gpu.alloc_buffer(262144 * 4);
     for (int i = 0; i < 32768; i++) ((float *)x.cpu)[i] = 0.01f * (float)(i % 97);
@@ -62,12 +62,12 @@ int main(int argc, char **argv) {
             for (const Tensor &t : w.tensors)
                 if (tw && ts && t.name == "l" + std::to_string(l) + ".post_norm") norms.push_back(&t);
         }
-        if (mats.empty()) M5E_FAIL("no matrices of kind %s", kind.c_str());
+        if (mats.empty()) METINE_FAIL("no matrices of kind %s", kind.c_str());
         struct {
             uint32_t rows, k;
             float eps;
         } p{(uint32_t)mats[0].first->shape[0] / (swiglu ? 2 : 1), (uint32_t)mats[0].first->shape[1] * 8, 1e-6f};
-        if (swiglu && norms.size() != mats.size()) M5E_FAIL("missing post_norm for gate_up");
+        if (swiglu && norms.size() != mats.size()) METINE_FAIL("missing post_norm for gate_up");
         uint32_t rows_per_tg = 4 * sgs, reps = (uint32_t)std::max<size_t>(mats.size(), 8);
         double best = 1e30;
         for (int t = 0; t < 3; t++) {

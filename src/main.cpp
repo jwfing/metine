@@ -44,7 +44,7 @@ std::string scalar(const GgufValue &v) {
     case 6: snprintf(buf, sizeof(buf), "%.9g", v.f); return buf;
     case 12: snprintf(buf, sizeof(buf), "%.17g", v.f); return buf;
     case 8: return escape(v.s);
-    default: M5E_FAIL("gguf value type %u is not a scalar", v.type);
+    default: METINE_FAIL("gguf value type %u is not a scalar", v.type);
     }
 }
 
@@ -55,7 +55,7 @@ std::string shape_str(const std::vector<int64_t> &shape) {
 }
 
 int cmd_device() {
-    Gpu gpu(M5E_METALLIB);
+    Gpu gpu(METINE_METALLIB);
     const Device &d = gpu.device;
     bool tensor = d.tensor;
     for (const char *k : {"ink_q8_m2d", "ink_attn_b", "moe_gate_up_mm", "moe_down_mm", "gemm_q4"}) tensor = tensor && gpu.has_pipeline(k);
@@ -113,13 +113,13 @@ double num(const Args &a, const std::string &k, const std::string &def, double l
     std::string s = a.get(k, def);
     char *end = nullptr;
     double v = strtod(s.c_str(), &end);
-    if (s.empty() || *end != '\0' || !(v >= lo && v <= hi)) M5E_FAIL("bad value for %s: '%s'", k.c_str(), s.c_str());
+    if (s.empty() || *end != '\0' || !(v >= lo && v <= hi)) METINE_FAIL("bad value for %s: '%s'", k.c_str(), s.c_str());
     return v;
 }
 
 int64_t integer(const Args &a, const std::string &k, const std::string &def, int64_t lo, int64_t hi) {
     double v = num(a, k, def, (double)lo, (double)hi);
-    if (v != (double)(int64_t)v) M5E_FAIL("bad value for %s: not an integer", k.c_str());
+    if (v != (double)(int64_t)v) METINE_FAIL("bad value for %s: not an integer", k.c_str());
     return (int64_t)v;
 }
 
@@ -129,7 +129,7 @@ Args parse(int argc, char **argv, const std::set<std::string> &flag_names, const
         std::string k = argv[i];
         if (flag_names.count(k)) a.flags.insert(k);
         else if (value_names.count(k) && i + 1 < argc) a.kv[k] = argv[++i];
-        else M5E_FAIL("unknown or incomplete argument %s", k.c_str());
+        else METINE_FAIL("unknown or incomplete argument %s", k.c_str());
     }
     return a;
 }
@@ -137,7 +137,7 @@ Args parse(int argc, char **argv, const std::set<std::string> &flag_names, const
 void check_qwen(const std::string &dir) {
     Json c = json_parse_file(dir + "/config.json");
     if (c.at("model_type").as_string() != "qwen3_5")
-        M5E_FAIL("%s: model_type %s not supported", dir.c_str(), c.at("model_type").as_string().c_str());
+        METINE_FAIL("%s: model_type %s not supported", dir.c_str(), c.at("model_type").as_string().c_str());
 }
 
 std::set<int32_t> eos_ids(const std::string &dir) {
@@ -152,12 +152,12 @@ std::set<int32_t> eos_ids(const std::string &dir) {
 }
 
 int run_inkling(const Args &a, const std::string &dir) {
-    if (a.kv.count("--prefill-chunk")) M5E_FAIL("--prefill-chunk applies to qwen models only");
+    if (a.kv.count("--prefill-chunk")) METINE_FAIL("--prefill-chunk applies to qwen models only");
     const std::string dspark = a.get("--dspark", "");
-    if (a.kv.count("--spec") && dspark.empty()) M5E_FAIL("--spec for inkling needs --dspark <draft gguf>");
+    if (a.kv.count("--spec") && dspark.empty()) METINE_FAIL("--spec for inkling needs --dspark <draft gguf>");
     SamplerParams sp;
     sp.temperature = (float)num(a, "--temp", "1.0", 0, 100);
-    if (sp.temperature > 0 && sp.temperature < 1e-3f) M5E_FAIL("--temp must be 0 (greedy) or >= 0.001");
+    if (sp.temperature > 0 && sp.temperature < 1e-3f) METINE_FAIL("--temp must be 0 (greedy) or >= 0.001");
     sp.top_k = (int)integer(a, "--top-k", "0", 0, 1 << 30);
     sp.top_p = (float)num(a, "--top-p", "1", 0, 1);
     sp.min_p = (float)num(a, "--min-p", "0", 0, 1);
@@ -169,21 +169,21 @@ int run_inkling(const Args &a, const std::string &dir) {
     std::string text = a.get("-p", "");
     if (!a.flags.count("--raw")) text = render_inkling_chat({{"user", text, "", "", "", Json()}}, a.flags.count("--no-think") ? "none" : a.get("--effort", ""), Json());
     const std::vector<int32_t> prompt = tok.encode(text);
-    if (prompt.empty()) M5E_FAIL("empty prompt");
+    if (prompt.empty()) METINE_FAIL("empty prompt");
     const std::set<int32_t> eos = eos_ids(dir);
     InklingGpu model(dir, (uint32_t)integer(a, "--ctx", "32768", 256, 1 << 20));
     model.warmup();
-    if (prompt.size() + (size_t)n_max > model.max_ctx) M5E_FAIL("prompt plus -n exceeds --ctx %u", model.max_ctx);
+    if (prompt.size() + (size_t)n_max > model.max_ctx) METINE_FAIL("prompt plus -n exceeds --ctx %u", model.max_ctx);
     Sampler sampler(sp);
     const bool greedy = sp.temperature == 0;
     if (greedy) model.presence = sp.presence_penalty, model.repetition = sp.repetition_penalty;
     const int spec_k = dspark.empty() ? 0 : (int)integer(a, "--spec", "2", 1, (int64_t)kSpecMax - 1);
     if (spec_k && (!greedy || sp.presence_penalty != 0 || sp.repetition_penalty != 1 || a.kv.count("--prompt-cache")))
-        M5E_FAIL("--dspark needs --temp 0, no penalties and no --prompt-cache");
+        METINE_FAIL("--dspark needs --temp 0, no penalties and no --prompt-cache");
     std::unique_ptr<DsparkGpu> draft;
     if (spec_k) draft = std::make_unique<DsparkGpu>(model, dspark);
-    if (prompt.size() + (size_t)n_max + (size_t)spec_k + 1 > model.max_ctx) M5E_FAIL("prompt plus -n plus --spec exceeds --ctx %u", model.max_ctx);
-    M5E_LOG("sampling path: %s", spec_k ? "gpu greedy, dspark speculative" : greedy ? "gpu greedy (penalties on the gpu)" : "cpu full logits");
+    if (prompt.size() + (size_t)n_max + (size_t)spec_k + 1 > model.max_ctx) METINE_FAIL("prompt plus -n plus --spec exceeds --ctx %u", model.max_ctx);
+    METINE_LOG("sampling path: %s", spec_k ? "gpu greedy, dspark speculative" : greedy ? "gpu greedy (penalties on the gpu)" : "cpu full logits");
     const double t0 = now();
     const std::string cache = a.get("--prompt-cache", "");
     const std::vector<int32_t> head(prompt.begin(), prompt.end() - 1);
@@ -196,7 +196,7 @@ int run_inkling(const Args &a, const std::string &dir) {
     size_t printed = 0;
     auto emit = [&](int32_t id) {
         if (eos.count(id) || (int)out.size() >= n_max) return false;
-        if (out.empty()) M5E_LOG("first token %.0f ms after start of prompt processing", (now() - t0) * 1e3);
+        if (out.empty()) METINE_LOG("first token %.0f ms after start of prompt processing", (now() - t0) * 1e3);
         out.push_back(id);
         tok.decode_append(id, shown);
         const size_t done = complete_utf8(shown);
@@ -215,7 +215,7 @@ int run_inkling(const Args &a, const std::string &dir) {
                 if (!(go = emit(id))) break;
             if (go) pend = draft->step(out.back(), (uint32_t)spec_k);
         }
-        M5E_LOG("dspark: %llu verify rounds, k=%d, mean accepted %.2f drafts per round (%.2f tokens per round)", (unsigned long long)draft->rounds, spec_k,
+        METINE_LOG("dspark: %llu verify rounds, k=%d, mean accepted %.2f drafts per round (%.2f tokens per round)", (unsigned long long)draft->rounds, spec_k,
                 draft->rounds ? (double)draft->accepted / draft->rounds : 0.0, draft->rounds ? 1.0 + (double)draft->accepted / draft->rounds : 0.0);
     }
     while (!draft) {
@@ -227,9 +227,9 @@ int run_inkling(const Args &a, const std::string &dir) {
     if (save) model.write_snapshot(cache);
     fwrite(shown.data() + printed, 1, shown.size() - printed, stdout);
     printf("\n");
-    M5E_LOG("prompt %zu tokens (%u from cache) processed in %.0f ms", prompt.size(), cached, (t1 - t0) * 1e3);
-    M5E_LOG("generated %zu tokens", out.size());
-    if (out.size() > 1) M5E_LOG("decode %zu tokens %.2f tok/s", out.size() - 1, (out.size() - 1) / (t2 - t1));
+    METINE_LOG("prompt %zu tokens (%u from cache) processed in %.0f ms", prompt.size(), cached, (t1 - t0) * 1e3);
+    METINE_LOG("generated %zu tokens", out.size());
+    if (out.size() > 1) METINE_LOG("decode %zu tokens %.2f tok/s", out.size() - 1, (out.size() - 1) / (t2 - t1));
     return 0;
 }
 
@@ -238,14 +238,14 @@ int cmd_run(int argc, char **argv) {
                    {"-m", "-p", "-n", "--effort", "--temp", "--top-k", "--top-p", "--min-p", "--presence", "--repeat",
                     "--seed", "--ctx", "--spec", "--prefill-chunk", "--prompt-cache", "--dspark"});
     std::string dir = a.get("-m", "");
-    if (dir.empty() || !a.kv.count("-p")) M5E_FAIL("run needs -m <model_dir> and -p <prompt>");
+    if (dir.empty() || !a.kv.count("-p")) METINE_FAIL("run needs -m <model_dir> and -p <prompt>");
     if (json_parse_file(dir + "/config.json").at("model_type").as_string() == "inkling2_loop") return run_inkling(a, dir);
-    if (a.kv.count("--dspark")) M5E_FAIL("--dspark applies to inkling models only");
+    if (a.kv.count("--dspark")) METINE_FAIL("--dspark applies to inkling models only");
     check_qwen(dir);
     bool think = !a.flags.count("--no-think");
     SamplerParams sp;
     sp.temperature = (float)num(a, "--temp", think ? "1.0" : "0.7", 0, 100);
-    if (sp.temperature > 0 && sp.temperature < 1e-3f) M5E_FAIL("--temp must be 0 (greedy) or >= 0.001");
+    if (sp.temperature > 0 && sp.temperature < 1e-3f) METINE_FAIL("--temp must be 0 (greedy) or >= 0.001");
     sp.top_k = (int)integer(a, "--top-k", "20", 0, 1 << 30);
     sp.top_p = (float)num(a, "--top-p", think ? "0.95" : "0.8", 0, 1);
     sp.min_p = (float)num(a, "--min-p", "0", 0, 1);
@@ -262,18 +262,18 @@ int cmd_run(int argc, char **argv) {
         text = render_qwen_chat({{"user", text, "", "", "", Json()}}, opt);
     }
     std::vector<int32_t> prompt = tok.encode(text);
-    if (prompt.empty()) M5E_FAIL("empty prompt");
+    if (prompt.empty()) METINE_FAIL("empty prompt");
     std::set<int32_t> eos = eos_ids(dir);
     QwenGpu model(dir, (uint32_t)integer(a, "--ctx", "32768", 256, 262144));
     model.warmup();
     Sampler sampler(sp);
     const bool greedy = sp.temperature == 0, gpu_top = !greedy && sp.top_k >= 1 && sp.top_k <= 32;
     const int spec_k = (int)integer(a, "--spec", model.has_mtp ? "2" : "0", 0, 7);
-    if (spec_k && !model.has_mtp) M5E_FAIL("--spec needs a model with mtp weights (m5e convert with the MTP directory)");
+    if (spec_k && !model.has_mtp) METINE_FAIL("--spec needs a model with mtp weights (metine convert with the MTP directory)");
     const bool spec_fast = spec_k && greedy && sp.presence_penalty == 0 && sp.repetition_penalty == 1;
     if (prompt.size() + (size_t)n_max + 2 * (size_t)spec_k > model.max_ctx)
-        M5E_FAIL("prompt plus -n plus 2 x --spec exceeds --ctx %u", model.max_ctx);
-    M5E_LOG("sampling path: %s", spec_fast ? "gpu greedy, mtp speculative" : spec_k ? "cpu acceptance, mtp speculative"
+        METINE_FAIL("prompt plus -n plus 2 x --spec exceeds --ctx %u", model.max_ctx);
+    METINE_LOG("sampling path: %s", spec_fast ? "gpu greedy, mtp speculative" : spec_k ? "cpu acceptance, mtp speculative"
                                  : greedy ? "gpu greedy" : gpu_top ? "gpu top-k" : "cpu full logits");
     double t0 = now();
     std::vector<float> logits(model.cfg.vocab);
@@ -284,7 +284,7 @@ int cmd_run(int argc, char **argv) {
     const uint32_t cached = cache.empty() ? 0 : model.load_state(cache, head, spec_k != 0);
     const bool fused_start = spec_k && cached > 0 && prompt.size() - cached <= 8;
     if (fused_start)
-        M5E_LOG("prompt cache: %zu remaining prompt tokens verified in one batch with the first token", prompt.size() - cached);
+        METINE_LOG("prompt cache: %zu remaining prompt tokens verified in one batch with the first token", prompt.size() - cached);
     else if (model.prefill_chunk)
         model.prefill(head.data() + cached, (uint32_t)head.size() - cached, spec_k ? prompt.data() + 1 + cached : nullptr);
     else
@@ -355,7 +355,7 @@ int cmd_run(int argc, char **argv) {
             if (gpu_top) model.mark_seen(id);
         }
         if (eos.count(id)) break;
-        if (out.empty()) M5E_LOG("first token %.0f ms after start of prompt processing", (now() - t0) * 1e3);
+        if (out.empty()) METINE_LOG("first token %.0f ms after start of prompt processing", (now() - t0) * 1e3);
         out.push_back(id);
         last = id;
         tok.decode_append(id, shown);
@@ -370,10 +370,10 @@ int cmd_run(int argc, char **argv) {
     fwrite(shown.data() + printed, 1, shown.size() - printed, stdout);
     printf("\n");
     size_t prefilled = greedy || spec_k ? prompt.size() - 1 : prompt.size();
-    if (prefilled) M5E_LOG("prompt %zu tokens prefilled %.2f tok/s", prefilled, prefilled / (t1 - t0));
-    M5E_LOG("generated %zu tokens", out.size());
-    if (!out.empty()) M5E_LOG("decode %zu tokens %.2f tok/s", out.size(), out.size() / (t2 - t1));
-    if (spec_steps) M5E_LOG("speculative: %zu verify steps, k=%d", spec_steps, spec_k);
+    if (prefilled) METINE_LOG("prompt %zu tokens prefilled %.2f tok/s", prefilled, prefilled / (t1 - t0));
+    METINE_LOG("generated %zu tokens", out.size());
+    if (!out.empty()) METINE_LOG("decode %zu tokens %.2f tok/s", out.size(), out.size() / (t2 - t1));
+    if (spec_steps) METINE_LOG("speculative: %zu verify steps, k=%d", spec_steps, spec_k);
     return 0;
 }
 
@@ -407,10 +407,10 @@ int bench_inkling(const std::string &dir, int np, int ng) {
 int cmd_bench(int argc, char **argv) {
     Args a = parse(argc, argv, {}, {"-m", "-p", "-n", "--prefill-chunk"});
     std::string dir = a.get("-m", "");
-    if (dir.empty()) M5E_FAIL("bench needs -m <model_dir>");
+    if (dir.empty()) METINE_FAIL("bench needs -m <model_dir>");
     int np = (int)integer(a, "-p", "512", 2, 1 << 20), ng = (int)integer(a, "-n", "128", 1, 1 << 20);
     if (json_parse_file(dir + "/config.json").at("model_type").as_string() == "inkling2_loop") {
-        if (a.kv.count("--prefill-chunk")) M5E_FAIL("--prefill-chunk applies to qwen models only");
+        if (a.kv.count("--prefill-chunk")) METINE_FAIL("--prefill-chunk applies to qwen models only");
         return bench_inkling(dir, np, ng);
     }
     check_qwen(dir);
@@ -447,7 +447,7 @@ int cmd_bench(int argc, char **argv) {
 int cmd_serve(int argc, char **argv) {
     Args a = parse(argc, argv, {}, {"--models", "--port", "--ctx"});
     const std::string spec = a.get("--models", "");
-    if (spec.empty()) M5E_FAIL("serve needs --models name=dir[,name=dir...]");
+    if (spec.empty()) METINE_FAIL("serve needs --models name=dir[,name=dir...]");
     std::map<std::string, std::string> models;
     std::string first;
     for (size_t b = 0; b <= spec.size();) {
@@ -455,8 +455,8 @@ int cmd_serve(int argc, char **argv) {
         if (e == std::string::npos) e = spec.size();
         const std::string item = spec.substr(b, e - b);
         const size_t eq = item.find('=');
-        if (eq == std::string::npos || eq == 0 || eq + 1 == item.size()) M5E_FAIL("serve: bad --models entry '%s' (want name=dir)", item.c_str());
-        if (!models.emplace(item.substr(0, eq), item.substr(eq + 1)).second) M5E_FAIL("serve: model name %s given twice", item.substr(0, eq).c_str());
+        if (eq == std::string::npos || eq == 0 || eq + 1 == item.size()) METINE_FAIL("serve: bad --models entry '%s' (want name=dir)", item.c_str());
+        if (!models.emplace(item.substr(0, eq), item.substr(eq + 1)).second) METINE_FAIL("serve: model name %s given twice", item.substr(0, eq).c_str());
         if (first.empty()) first = item.substr(0, eq);
         b = e + 1;
     }
@@ -465,17 +465,17 @@ int cmd_serve(int argc, char **argv) {
 
 void usage() {
     fprintf(stderr, "usage:\n"
-                    "  m5e info <model.gguf | model.safetensors | model_dir>\n"
-                    "  m5e device\n"
-                    "  m5e tune -m <inkling_m5w_dir>\n"
-                    "  m5e run -m <m5w_dir> -p <prompt> [--raw] [--no-think] [--effort none|minimal|low|medium|high|xhigh|max] [-n N] [--ctx N]\n"
+                    "  metine info <model.gguf | model.safetensors | model_dir>\n"
+                    "  metine device\n"
+                    "  metine tune -m <inkling_m5w_dir>\n"
+                    "  metine run -m <m5w_dir> -p <prompt> [--raw] [--no-think] [--effort none|minimal|low|medium|high|xhigh|max] [-n N] [--ctx N]\n"
                     "          [--temp T] [--top-k K] [--top-p P] [--min-p P] [--presence X] [--repeat X] [--seed S] [--spec K] [--prefill-chunk N]\n"
                     "          [--prompt-cache FILE]\n"
-                    "  m5e bench -m <m5w_dir> [-p N] [-n N] [--prefill-chunk N]\n"
-                    "  m5e convert <mlx_model_dir> <out_dir> [mlx_mtp_dir]\n"
-                    "  m5e convert <model.gguf> <out_dir> <hf_config_dir>\n"
-                    "  m5e convert <inkling_dir> <out_dir>\n"
-                    "  m5e serve --models name=m5w_dir[,name=m5w_dir...] [--port 8080] [--ctx N]\n");
+                    "  metine bench -m <m5w_dir> [-p N] [-n N] [--prefill-chunk N]\n"
+                    "  metine convert <mlx_model_dir> <out_dir> [mlx_mtp_dir]\n"
+                    "  metine convert <model.gguf> <out_dir> <hf_config_dir>\n"
+                    "  metine convert <inkling_dir> <out_dir>\n"
+                    "  metine serve --models name=m5w_dir[,name=m5w_dir...] [--port 8080] [--ctx N]\n");
     exit(1);
 }
 

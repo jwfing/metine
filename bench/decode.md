@@ -4,7 +4,7 @@
 
 ## 结果
 
-`build/m5e bench -m models/qwen3.8-27b-m5w -p 16 -n 128`，连续两次：
+`build/metine bench -m models/qwen3.8-27b-m5w -p 16 -n 128`，连续两次：
 
 | 指标 | 值 |
 |---|---|
@@ -14,12 +14,12 @@
 
 同一热状态下交替运行（MLX 0.32.4，mlx-lm 0.32.2，`-p 16 -g 128`）：
 
-| 轮次 | MLX generation_tps | m5e tg128 |
+| 轮次 | MLX generation_tps | metine tg128 |
 |---|---|---|
 | 1 | 18.31 | 17.32 |
 | 2 | 18.35 | 17.34 |
 
-（这两轮在 T2.8 的优化之前测得；优化后 m5e tg128 为 17.80–17.83。）
+（这两轮在 T2.8 的优化之前测得；优化后 metine tg128 为 17.80–17.83。）
 
 结论：提交开销达标（< 3%）；tg128 为 17.80–17.83 tok/s，未达到 18.4 的目标，比同状态的 MLX 慢约 3%。
 
@@ -71,9 +71,9 @@
 
 ## 速度
 
-同一热状态交替运行（`m5e bench -p 16 -n 128`；`llama-bench -p 0 -n 128`）：
+同一热状态交替运行（`metine bench -p 16 -n 128`；`llama-bench -p 0 -n 128`）：
 
-| 轮次 | m5e tg128 | llama.cpp tg128 |
+| 轮次 | metine tg128 | llama.cpp tg128 |
 |---|---|---|
 | 1 | 16.27 | 18.17 |
 | 2 | 16.23 | 18.18 |

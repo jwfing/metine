@@ -48,7 +48,7 @@ const uint32_t kHeads = 24, kKvHeads = 8, kHead = 128;
 const GgufValue &meta(const WeightFile &wf, const std::string &key) {
     for (const auto &kv : wf.gguf_meta)
         if (kv.first == key) return kv.second;
-    M5E_FAIL("dspark: gguf has no %s", key.c_str());
+    METINE_FAIL("dspark: gguf has no %s", key.c_str());
 }
 
 double num(const GgufValue &v) { return v.type == 6 || v.type == 12 ? v.f : v.type == 1 || v.type == 3 || v.type == 5 || v.type == 11 ? (double)v.i : (double)v.u; }
@@ -58,7 +58,7 @@ double num(const GgufValue &v) { return v.type == 6 || v.type == 12 ? v.f : v.ty
 DsparkGpu::DsparkGpu(InklingGpu &target, const std::string &gguf) : t(target), wf(load_weights(gguf)) {
     const InklingConfig &c = t.cfg;
     const uint32_t H = c.hidden;
-    if (wf.format != "gguf" || meta(wf, "general.architecture").s != "dflash") M5E_FAIL("dspark: %s is not a dflash gguf", gguf.c_str());
+    if (wf.format != "gguf" || meta(wf, "general.architecture").s != "dflash") METINE_FAIL("dspark: %s is not a dflash gguf", gguf.c_str());
     auto u = [&](const std::string &k) { return (uint32_t)num(meta(wf, "dflash." + k)); };
     auto flag = [&](const std::string &k) { return meta(wf, "dflash." + k).u != 0; };
     block = u("block_size"), window = u("attention.sliding_window"), ffn = u("feed_forward_length");
@@ -70,29 +70,29 @@ DsparkGpu::DsparkGpu(InklingGpu &target, const std::string &gguf) : t(target), w
         u("attention.value_length") != kHead || u("rope.dimension_count") != kHead || nl != 3 || (int)pat.arr.size() != nl || tl.arr.size() != 4 ||
         num(tl.arr[3]) != c.visits() || block < 2 || block > kSpecMax || !flag("has_markov_context") || flag("sample_from_anchor") || flag("has_confidence_head") ||
         cap <= 0)
-        M5E_FAIL("dspark: unsupported draft (needs the inkling2 dspark layout: 3 layers, 24/8 heads of 128, rnn markov head with context, no confidence head)");
+        METINE_FAIL("dspark: unsupported draft (needs the inkling2 dspark layout: 3 layers, 24/8 heads of 128, rnn markov head with context, no confidence head)");
     const int core = c.loop_end - c.loop_start;
     for (int k = 0; k < 3; k++) {
         const int tv = (int)num(tl.arr[k]);
-        if (tv < 0 || tv >= c.visits()) M5E_FAIL("dspark: target layer %d outside 0..%d", tv, c.visits() - 1);
+        if (tv < 0 || tv >= c.visits()) METINE_FAIL("dspark: target layer %d outside 0..%d", tv, c.visits() - 1);
         t.feat_visit[k] = tv < c.loop_end ? tv : tv < c.loop_end + (c.passes - 1) * core ? c.layers + tv - c.loop_end : tv - (c.passes - 1) * core;
     }
     std::unordered_map<std::string, const Tensor *> by;
     for (const Tensor &x : wf.tensors) by[x.name] = &x;
     auto want = [&](const std::string &n, DType d, int64_t rows, int64_t cols) {
         auto it = by.find(n);
-        if (it == by.end()) M5E_FAIL("dspark: missing tensor %s", n.c_str());
+        if (it == by.end()) METINE_FAIL("dspark: missing tensor %s", n.c_str());
         const Tensor *x = it->second;
         if (x->dtype != d || tensor_rows(*x) != rows || tensor_cols(*x) != cols)
-            M5E_FAIL("dspark: %s is %s %lldx%lld, expected %s %lldx%lld", n.c_str(), dtype_name(x->dtype), (long long)tensor_rows(*x), (long long)tensor_cols(*x),
+            METINE_FAIL("dspark: %s is %s %lldx%lld, expected %s %lldx%lld", n.c_str(), dtype_name(x->dtype), (long long)tensor_rows(*x), (long long)tensor_cols(*x),
                      dtype_name(d), (long long)rows, (long long)cols);
         return x;
     };
     const int64_t V = c.vocab_unpadded, Q = kHeads * kHead, KV = kKvHeads * kHead;
     auto w1_it = by.find("markov_w1.weight");
-    if (w1_it == by.end()) M5E_FAIL("dspark: missing tensor markov_w1.weight");
+    if (w1_it == by.end()) METINE_FAIL("dspark: missing tensor markov_w1.weight");
     rank = (uint32_t)tensor_cols(*w1_it->second);
-    if (rank % 32 || 2 * rank + 2 * H > 5120) M5E_FAIL("dspark: markov rank %u unsupported", rank);
+    if (rank % 32 || 2 * rank + 2 * H > 5120) METINE_FAIL("dspark: markov rank %u unsupported", rank);
     w1 = want("markov_w1.weight", DType::BF16, V, rank);
     w2 = want("markov_w2.weight", DType::BF16, V, rank);
     w2b = want("markov_w2.bias", DType::F32, 1, V);
@@ -152,7 +152,7 @@ DsparkGpu::DsparkGpu(InklingGpu &target, const std::string &gguf) : t(target), w
     frnn = gpu.alloc_buffer(H * 4);
     t.feats = true;
     t.gpu.check_budget("dspark");
-    M5E_LOG("dspark: %d layers, block %u, markov rank %u, target features from visit slots %d %d %d + output, draft KV %.2f GB", nl, block, rank, t.feat_visit[0],
+    METINE_LOG("dspark: %d layers, block %u, markov rank %u, target features from visit slots %d %d %d + output, draft KV %.2f GB", nl, block, rank, t.feat_visit[0],
             t.feat_visit[1], t.feat_visit[2], (double)kc[0].bytes * 2 * nl / 1e9);
 }
 
@@ -252,9 +252,9 @@ void DsparkGpu::encode_draft(uint32_t pos0, uint32_t n) {
 
 int32_t DsparkGpu::prefill(const int32_t *toks, uint32_t n) {
     const InklingConfig &c = t.cfg;
-    if (n == 0 || (uint64_t)t.pos + n > t.max_ctx) M5E_FAIL("dspark: prefill of %u tokens at position %d (context %u)", n, t.pos, t.max_ctx);
+    if (n == 0 || (uint64_t)t.pos + n > t.max_ctx) METINE_FAIL("dspark: prefill of %u tokens at position %d (context %u)", n, t.pos, t.max_ctx);
     for (uint32_t i = 0; i < n; i++)
-        if (toks[i] < 0 || toks[i] >= c.vocab_unpadded) M5E_FAIL("dspark: token %d out of range", toks[i]);
+        if (toks[i] < 0 || toks[i] >= c.vocab_unpadded) METINE_FAIL("dspark: token %d out of range", toks[i]);
     const uint32_t H = c.hidden, V = (uint32_t)c.vocab_unpadded;
     for (uint32_t t0 = 0; t0 < n; t0 += t.chunk) {
         const uint32_t T = std::min(t.chunk, n - t0);
@@ -279,10 +279,10 @@ int32_t DsparkGpu::prefill(const int32_t *toks, uint32_t n) {
 }
 
 std::vector<int32_t> DsparkGpu::step(int32_t last, uint32_t n) {
-    if (n < 1 || n + 1 > kSpecMax || n + 1 > block) M5E_FAIL("dspark: draft length %u outside 1..%u", n, std::min(kSpecMax, block) - 1);
-    if (last < 0 || last >= t.cfg.vocab_unpadded) M5E_FAIL("dspark: token %d out of range", last);
+    if (n < 1 || n + 1 > kSpecMax || n + 1 > block) METINE_FAIL("dspark: draft length %u outside 1..%u", n, std::min(kSpecMax, block) - 1);
+    if (last < 0 || last >= t.cfg.vocab_unpadded) METINE_FAIL("dspark: token %d out of range", last);
     const uint32_t pos0 = (uint32_t)t.pos;
-    if ((uint64_t)pos0 + n + 1 > t.max_ctx) M5E_FAIL("dspark: context full (%u)", t.max_ctx);
+    if ((uint64_t)pos0 + n + 1 > t.max_ctx) METINE_FAIL("dspark: context full (%u)", t.max_ctx);
     ((int32_t *)t.ptok.cpu)[0] = last;
     t.gpu.begin();
     if (keep) t.encode_rollback(keep);

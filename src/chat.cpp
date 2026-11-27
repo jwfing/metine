@@ -44,7 +44,7 @@ std::string reasoning_instructions(const ChatOptions &opt) {
         return "Reasoning effort is set to low. Keep your thinking brief and focused, moving directly to the "
                "conclusion without unnecessary elaboration.";
     if (e == "medium") return "";
-    M5E_FAIL("chat: unsupported reasoning effort %s (xhigh, medium, low)", e.c_str());
+    METINE_FAIL("chat: unsupported reasoning effort %s (xhigh, medium, low)", e.c_str());
 }
 
 const Json &tool_fn(const Json &tc) {
@@ -55,7 +55,7 @@ const Json &tool_fn(const Json &tc) {
 }
 
 std::string render_qwen_chat(const std::vector<ChatMessage> &messages, const ChatOptions &opt) {
-    if (messages.empty()) M5E_FAIL("chat: no messages");
+    if (messages.empty()) METINE_FAIL("chat: no messages");
     std::string ri = reasoning_instructions(opt), out;
     if (opt.tools.kind == Json::Array && !opt.tools.arr.empty()) {
         out += "<|im_start|>system\n" + (ri.empty() ? "" : ri + "\n\n") + "# Tools\n\nYou have access to the following functions:\n\n<tools>";
@@ -85,12 +85,12 @@ std::string render_qwen_chat(const std::vector<ChatMessage> &messages, const Cha
                              c.compare(c.size() - 16, 16, "</tool_response>") == 0;
         has_user |= m.role == "user" && !tool_response;
     }
-    if (!has_user) M5E_FAIL("chat: no user query found in messages");
+    if (!has_user) METINE_FAIL("chat: no user query found in messages");
     for (size_t i = 0; i < messages.size(); i++) {
         const ChatMessage &m = messages[i];
         std::string c = trim(m.content);
         if (m.role == "system") {
-            if (i != 0) M5E_FAIL("chat: system message must be at the beginning");
+            if (i != 0) METINE_FAIL("chat: system message must be at the beginning");
         } else if (m.role == "user") {
             out += "<|im_start|>user\n" + c + "<|im_end|>\n";
         } else if (m.role == "assistant") {
@@ -110,7 +110,7 @@ std::string render_qwen_chat(const std::vector<ChatMessage> &messages, const Cha
             out += "\n<tool_response>\n" + c + "\n</tool_response>";
             if (i + 1 == messages.size() || messages[i + 1].role != "tool") out += "<|im_end|>\n";
         } else {
-            M5E_FAIL("chat: unsupported message role %s", m.role.c_str());
+            METINE_FAIL("chat: unsupported message role %s", m.role.c_str());
         }
     }
     if (opt.add_generation_prompt)
@@ -124,7 +124,7 @@ std::string render_inkling_chat(const std::vector<ChatMessage> &messages, const 
     std::string level = effort.empty() ? "0.9" : "";
     for (const auto &e : kEffort)
         if (effort == e.first) level = e.second;
-    if (level.empty()) M5E_FAIL("chat: unknown reasoning effort %s (none, minimal, low, medium, high, xhigh, max)", effort.c_str());
+    if (level.empty()) METINE_FAIL("chat: unknown reasoning effort %s (none, minimal, low, medium, high, xhigh, max)", effort.c_str());
     const std::string effort_msg = "<|message_system|><|content_text|>Thinking effort level: " + level + "<|end_message|>";
     std::string out;
     if (tools.kind == Json::Array && !tools.arr.empty()) {
@@ -153,7 +153,7 @@ std::string render_inkling_chat(const std::vector<ChatMessage> &messages, const 
         else if (m.role == "assistant") head = "<|message_model|>";
         else if (m.role == "system") head = "<|message_system|>";
         else if (m.role == "tool") head = "<|message_tool|>";
-        else M5E_FAIL("chat: unknown message role %s", m.role.c_str());
+        else METINE_FAIL("chat: unknown message role %s", m.role.c_str());
         if (!emitted && m.role != "system") {
             out += effort_msg;
             emitted = true;
@@ -173,9 +173,9 @@ std::string render_inkling_chat(const std::vector<ChatMessage> &messages, const 
         for (const Json &tc : m.tool_calls.arr) {
             const Json &fn = tool_fn(tc);
             const std::string &name = fn.at("name").as_string();
-            if (!m.name.empty() && m.name != name) M5E_FAIL("chat: assistant name %s does not match its tool call %s", m.name.c_str(), name.c_str());
+            if (!m.name.empty() && m.name != name) METINE_FAIL("chat: assistant name %s does not match its tool call %s", m.name.c_str(), name.c_str());
             const Json *args = fn.find("arguments");
-            if (args && args->kind != Json::Object && args->kind != Json::Null) M5E_FAIL("chat: tool call arguments must be an object");
+            if (args && args->kind != Json::Object && args->kind != Json::Null) METINE_FAIL("chat: tool call arguments must be an object");
             Json nm;
             nm.kind = Json::String, nm.s = name;
             out += "<|message_model|>" + name + "<|content_invoke_tool_json|>{\"name\":" + json_dump(nm, true, true) + ",\"args\":{";

@@ -1,7 +1,7 @@
 # HTTP 服务（T7.1）
 
 ```
-m5e serve --models inkling=models/inkling-2-mini-m5w,qwen=models/qwen3.8-27b-m5w [--port 8080] [--ctx 32768]
+metine serve --models inkling=models/inkling-2-mini-m5w,qwen=models/qwen3.8-27b-m5w [--port 8080] [--ctx 32768]
 ```
 
 只监听 127.0.0.1。启动时加载列表里第一个模型；一次只驻留一个模型，请求的 `model` 不同就先释放当前模型再加载（T7.2）。请求逐个处理，不并发（PRD“以后再说”）。
@@ -13,7 +13,7 @@ m5e serve --models inkling=models/inkling-2-mini-m5w,qwen=models/qwen3.8-27b-m5w
 - `POST /v1/chat/completions`：
   - 读取：`model`、`messages`（`role`、`content` 为字符串或文本片段数组、助手消息可带 `reasoning_content`）、`stream`、`stream_options.include_usage`、`max_tokens` / `max_completion_tokens`（默认 2048）、`temperature`、`top_p`、`top_k`、`min_p`、`presence_penalty`、`repetition_penalty`、`seed`、`reasoning_effort`。
   - `reasoning_effort`：Inkling 取 none、minimal、low、medium、high、xhigh、max（不给时 0.9）；Qwen 的 none 关闭思考，low、medium、xhigh 原样，high 与不给时按 xhigh。
-  - 默认采样：Inkling temperature 1、top_p 1；Qwen 思考时 1.0 / 0.95 / top_k 20，不思考时 0.7 / 0.8 / presence 1.5（同 `m5e run`）。
+  - 默认采样：Inkling temperature 1、top_p 1；Qwen 思考时 1.0 / 0.95 / top_k 20，不思考时 0.7 / 0.8 / presence 1.5（同 `metine run`）。
   - 回复：`choices[0].message.content` 与 `reasoning_content` 分开；`finish_reason` 为 stop（遇到 EOS）或 length；`usage`。
   - `stream: true`：SSE，先发 `role`，再逐段发 `reasoning_content` 或 `content` 增量，最后一块带 `finish_reason`，以 `data: [DONE]` 结束。`stream_options.include_usage` 为 true 时，`[DONE]` 前多发一块，`choices` 为空，带 `usage`。
 
@@ -21,11 +21,11 @@ m5e serve --models inkling=models/inkling-2-mini-m5w,qwen=models/qwen3.8-27b-m5w
 
 思考与正文的切分按特殊 token：Qwen 的 `<think>` / `</think>`（模板以 `<think>\n` 结尾，所以开始时处于思考段），Inkling 的 `<|content_thinking|>` / `<|content_text|>`；其它特殊 token（`<|message_model|>`、`<|end_message|>` 等）不输出。正文开头的换行去掉。
 
-生成路径：Inkling 预填充除最后一个 token 外的提示，再逐 token 解码（贪心用 GPU argmax 并在 GPU 上施加惩罚，否则 CPU 抽样）。Qwen 预填充同样处理；贪心且无惩罚时用 MTP 推测解码（k = 2，同 `m5e run` 的快速路径：预填充时同时填 MTP 层的 KV），其余贪心按 16 个一批，采样用 CPU。
+生成路径：Inkling 预填充除最后一个 token 外的提示，再逐 token 解码（贪心用 GPU argmax 并在 GPU 上施加惩罚，否则 CPU 抽样）。Qwen 预填充同样处理；贪心且无惩罚时用 MTP 推测解码（k = 2，同 `metine run` 的快速路径：预填充时同时填 MTP 层的 KV），其余贪心按 16 个一批，采样用 CPU。
 
 ## 错误
 
-请求解析与检查阶段（JSON、消息角色、模型名、上下文长度、参数范围）的错误回 400，正文 `{"error":{"message":...}}`，服务继续运行。做法：`M5E_FAIL` 在线程局部标志 `m5e_throw` 置位时抛 `M5eError`，只在解析与检查时置位；加载模型、预填充、生成中的错误仍打印原因并退出。每个请求在 stderr 记一行（模型、提示 token 数、生成数、耗时、结束原因）。
+请求解析与检查阶段（JSON、消息角色、模型名、上下文长度、参数范围）的错误回 400，正文 `{"error":{"message":...}}`，服务继续运行。做法：`METINE_FAIL` 在线程局部标志 `metine_throw` 置位时抛 `MetineError`，只在解析与检查时置位；加载模型、预填充、生成中的错误仍打印原因并退出。每个请求在 stderr 记一行（模型、提示 token 数、生成数、耗时、结束原因）。
 
 ## 测试
 

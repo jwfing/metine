@@ -6,7 +6,7 @@ from pathlib import Path
 from tokenizers import Tokenizer
 
 ROOT = Path(__file__).resolve().parent.parent
-M5E = ROOT / "build/m5e"
+METINE = ROOT / "build/metine"
 M5W = ROOT / "models/inkling-2-mini-m5w"
 DRAFT = ROOT / "models/unsloth__Inkling-2-Mini-GGUF/dspark-Inkling-2-Mini-Q8_0.gguf"
 N_GEN = int(sys.argv[1]) if len(sys.argv) > 1 else 256
@@ -23,10 +23,10 @@ PROMPTS = [
 
 
 def run(prompt, extra):
-    p = subprocess.run([M5E, "run", "-m", M5W, "-p", prompt, "--temp", "0", "-n", str(N_GEN)] + extra, cwd=ROOT, capture_output=True, text=True)
+    p = subprocess.run([METINE, "run", "-m", M5W, "-p", prompt, "--temp", "0", "-n", str(N_GEN)] + extra, cwd=ROOT, capture_output=True, text=True)
     if p.returncode != 0:
         sys.stderr.write(p.stderr[-3000:])
-        raise SystemExit(f"FAIL: m5e run {' '.join(extra)} exited {p.returncode}")
+        raise SystemExit(f"FAIL: metine run {' '.join(extra)} exited {p.returncode}")
     return p.stdout, p.stderr
 
 

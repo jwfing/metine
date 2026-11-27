@@ -1,4 +1,4 @@
-# TASKS：`m5e` 执行清单
+# TASKS：`metine` 执行清单
 
 依据 [PRD.md](./PRD.md) 章节顺序拆分。从上到下逐条执行，不跳项。
 
@@ -22,16 +22,16 @@
 - A10 采样惩罚：presence 与 repetition 惩罚只作用于已生成的 token，不含提示词（与 vLLM 的 presence_penalty 一致）。处理顺序取 HF/vLLM 方式：惩罚 → 温度 → top_k → 对重新归一化的分布做 top_p → min_p（相对最大概率）。与 mlx-lm 不同：mlx-lm 在温度 1 下先做 top_p、min_p、top_k，最后才除以温度。默认参数取 Qwen 模型卡：思考模式 temperature 1.0、top_p 0.95、top_k 20；非思考模式 temperature 0.7、top_p 0.8、top_k 20、presence 1.5。
 - A11 Qwen 每层调度数：线性层有 5 处全局依赖（输入归一化与投影、卷积与递归、输出投影与残差、FFN 输入投影、FFN 输出与残差），注意力层有 7 处（多出 RoPE 与缓存写入、分块注意力、合并）。原定“每层 ≤ 4”做不到，也不是 PRD 指标；改为按 PRD 第 6 节“每 token 提交与同步开销 < 3%”验收：64 层合计约 355 次调度，按 T0.7 的 1.13 µs/次约 0.4 ms，约为 token 时间的 0.8%。
 - A12 命令预编码：每个命令缓冲的编码在提交前串行进行，在关键路径上；T2.8 实测提交、编码与同步合计占解码墙钟 0.17%–0.19%（tg128），间接命令缓冲预编码最多省下这部分，不实现。零分配的范围：生成循环的结果向量与输出文本预留容量，逐 token 增量解码；`MTL4CommitOptions`、信号量与回调块仍每个命令缓冲新建一次（反馈回调只触发一次，不能复用），贪心路径下为每 16 个 token 一次。
-- A13 IQ3_S 文件的格式：该文件是逐张量混合量化（IQ3_S、IQ3_XXS、IQ4_XS、Q4_K、Q2_K、IQ2_S、IQ2_XS、IQ2_XXS、IQ1_M、BF16 共 10 种）。`m5e convert <gguf> <out> <hf_dir>` 原样保留每个量化张量的字节，配置与分词器取同一模型的 HF 目录，转换时核对 GGUF 超参数与词表。llama.cpp 转换把 DeltaNet 的 V 头改成平铺顺序（V 头 h 用 K 头 h % 16），`ssm_a` 存 −exp(A_log)，归一化权重已含 +1；m5w 用元数据 `v_heads` 记录头顺序，小张量统一存 F32，两条路径共用内核。
+- A13 IQ3_S 文件的格式：该文件是逐张量混合量化（IQ3_S、IQ3_XXS、IQ4_XS、Q4_K、Q2_K、IQ2_S、IQ2_XS、IQ2_XXS、IQ1_M、BF16 共 10 种）。`metine convert <gguf> <out> <hf_dir>` 原样保留每个量化张量的字节，配置与分词器取同一模型的 HF 目录，转换时核对 GGUF 超参数与词表。llama.cpp 转换把 DeltaNet 的 V 头改成平铺顺序（V 头 h 用 K 头 h % 16），`ssm_a` 存 −exp(A_log)，归一化权重已含 +1；m5w 用元数据 `v_heads` 记录头顺序，小张量统一存 F32，两条路径共用内核。
 - A14 MTP 草稿长度：默认 k = 2。T3.1 按“每多验证一个 token 约 3 ms”的估计取 4；T3.2 实测标量批量 GEMV 下 nb = 3 每多一个 token 11.5 ms、nb ≥ 4 约为 17–26 ms，按实测重算后 k = 2 最快（见 bench/mtp.md）。T4.1 的矩阵单元 GEMM 落地后复核。MTP 的 RoPE 位置取 q（输入 token x_{q+1} 配主模型 h_q，与 vLLM 一致）。
-- A15 DFlash：T3.5 在 llama.cpp（同一 Q4_K_M 主模型、同一提示）上扫描草稿长度，DFlash2 长块（8 个草稿）49.9 tok/s，MTP 最好（6 个）42.6 tok/s。按 m5e 现有批量验证成本（nb = 8 为 236 ms）估算，DFlash2 约 24 tok/s，低于 MTP k = 2 的约 32 tok/s，所以本条保留 MTP；T4.6 在矩阵单元验证落地后重新评估 DFlash。
+- A15 DFlash：T3.5 在 llama.cpp（同一 Q4_K_M 主模型、同一提示）上扫描草稿长度，DFlash2 长块（8 个草稿）49.9 tok/s，MTP 最好（6 个）42.6 tok/s。按 metine 现有批量验证成本（nb = 8 为 236 ms）估算，DFlash2 约 24 tok/s，低于 MTP k = 2 的约 32 tok/s，所以本条保留 MTP；T4.6 在矩阵单元验证落地后重新评估 DFlash。
 - A16 DeltaNet 预填充：用核内顺序递归（实测 0.20 ms/token，48 层）；分块并行形式后来实现并实测，慢于顺序递归，未采用（T4.3）。
-- A17 预填充精度：预填充走 int8 激活 GEMM（T4.4），logits 与逐 token fp32 路径相差约 1%，贪心输出在部分提示上于 256 个 token 内分叉。`m5e run` 默认 `--prefill-chunk 512` 取速度；“贪心输出与参考一致（前 256 个 token）”的验收用 `--prefill-chunk 0`（逐 token 提示）核对。
+- A17 预填充精度：预填充走 int8 激活 GEMM（T4.4），logits 与逐 token fp32 路径相差约 1%，贪心输出在部分提示上于 256 个 token 内分叉。`metine run` 默认 `--prefill-chunk 512` 取速度；“贪心输出与参考一致（前 256 个 token）”的验收用 `--prefill-chunk 0`（逐 token 提示）核对。
 - A18 Inkling 对照：原生权重反量化到 bf16 约 52 GB，超过 48 GB 内存，transformers 整模型前向不可行。专家与层级对照需把 PyTorch 装进 `.venv`。对照改为：专家反量化对照 transformers 的 `Inkling2LoopDequantizeExperts`；层级对照 transformers 层类（每次载一层）；端到端在同一份 GGUF（IQ4_NL）上对照 llama.cpp（logits 与贪心 256 token）。见 docs/inkling.md。
 - A19 Inkling 权重路径：专家直接读原生 NVFP4 / MXFP8 字节，在 GEMV 内核里解码；稠密矩阵转换时重量化成 Q8_0（稠密部分每 token 由 bf16 约 3.5 GB 降到约 1.9 GB；专家约 1.8 GB；合计约 3.7 GB/token，bf16 稠密时约 5.4 GB）。理由与实测见 docs/inkling.md “权重路径（T6.1）”。
 - A20 “专家 gate/up/down 连续存放”按每个专家的行连续实现：gate/up 交错在 `w13` 的一块里，down 在 `w2` 的一块里，按专家号直接寻址；不把 w13 与 w2 拼成一块（行长不同，解码不需要）。m5w 只从原生权重转换；GGUF（IQ4_NL）专家不进 m5w。
 - A21 DSpark：只做贪心推测（`--temp 0`、无惩罚、不与 `--prompt-cache` 同用），其它组合报错退出。草稿模型没有单独的 CPU 参考：正确性按“推测输出与逐 token 贪心逐字相同”验收（验证保证），草稿质量对照 llama.cpp 同一草稿在同一提示上的平均接受长度。默认草稿长度取代码提示实测最快的 2。
-- A22 多芯片（PRD v3）：按能力选，不按型号。本机实测不用 `matmul2d` 的回退路径慢得多（T9.3：pp2048 约 1112 → 149 tok/s，专家 GEMV 是主因），而 `matmul2d` 在没有神经加速器的 Metal 4 GPU 上也能运行，所以各芯片默认参数相同，只在 `matmul2d` 内核建不了管线时回退；各芯片的最优参数由 `m5e tune` 在目标机器上实测。调参文件放在模型目录里，按设备名区分。
+- A22 多芯片（PRD v3）：按能力选，不按型号。本机实测不用 `matmul2d` 的回退路径慢得多（T9.3：pp2048 约 1112 → 149 tok/s，专家 GEMV 是主因），而 `matmul2d` 在没有神经加速器的 Metal 4 GPU 上也能运行，所以各芯片默认参数相同，只在 `matmul2d` 内核建不了管线时回退；各芯片的最优参数由 `metine tune` 在目标机器上实测。调参文件放在模型目录里，按设备名区分。
 
 ## M0 硬件探测与基线
 
@@ -48,17 +48,17 @@
 
 ## M1 骨架与 Qwen 参考路径
 
-- [x] T1.1 GGUF 与 safetensors 读取器（元数据、张量表、mmap）与 `m5e info`。
+- [x] T1.1 GGUF 与 safetensors 读取器（元数据、张量表、mmap）与 `metine info`。
 - [x] T1.2 CPU 反量化参考：A4、A7、A8 文件用到的全部 GGUF 类型（含 IQ3_S、IQ4_NL）与 gguf-py 逐元素一致；MLX affine 4-bit 与 `mx.dequantize` 逐元素一致。
 - [x] T1.3 Qwen 分词器（tokenizer.json）与对话模板（chat_template.jinja），token 序列与 mlx-lm 一致。
 - [x] T1.4 Qwen CPU 浮点参考前向（MLX 4-bit 权重），logits 与 mlx-lm 对齐，贪心前 256 token 一致。
 - [x] T1.5 Metal 运行时：设备、Metal 4 命令提交（MTL4CommandBuffer）、驻留集、metallib 加载、管线表、零拷贝权重缓冲（超过 30 GB 拆分多个缓冲区）、命令编码封装。
 - [x] T1.6 内核对拍框架与逐层激活比对工具。
-- [x] T1.7 采样器与 CLI：`m5e run`、`m5e bench`。
+- [x] T1.7 采样器与 CLI：`metine run`、`metine bench`。
 
 ## M2 Qwen 解码（GPU）
 
-- [x] T2.1 `.m5w` 权重格式与 `m5e convert`，转换后输出与 T1.4 一致。
+- [x] T2.1 `.m5w` 权重格式与 `metine convert`，转换后输出与 T1.4 一致。
 - [x] T2.2 4-bit GEMV 内核，带宽利用率 ≥ T0.5 峰值 90%。
 - [x] T2.3 FFN 融合内核（gate/up 一次读，SiLU 在累加器上）。
 - [x] T2.4 DeltaNet 解码内核。
@@ -124,7 +124,7 @@
   - 未解决：批量预填充实测 pp512 319.0、pp2048 300.0 tok/s（先前 131.8 / 127.9；逐 token 约 49），未到 2000，低于 llama.cpp 373（0.81 倍）。专家与稠密投影改用 simdgroup_matrix（fp32）后，块长 512 时专家约 22 ms/层；仍没有用 `matmul2d`，矩阵乘吞吐 ≥ 峰值 80% 未达成。第二轮：小块（≤ 48 个 token）改用分组 GEMV 专家与 Q8_0 GEMV 稠密投影，pp9 48.6 → 109.8、pp16 68.0 → 125.5 tok/s，2–8 个 token 的块不再走逐 token 解码路径。分析见 docs/inkling.md “预填充（T6.6）”与“小块（第二轮）”。
   - 修订（PRD 6.1）：pp2048 / pp4096 ≥ 285 tok/s，矩阵乘吞吐不适用（专家与稠密投影用 simdgroup_matrix）；实测 300.3、288.1，达成。
 - [x] T6.7 DSpark 推测解码，代码类文本 ≥ 90 tok/s。
-  - 未解决：已实现（`DsparkGpu`，`m5e run --temp 0 --dspark <DSPARK gguf> [--spec N]`），输出与逐 token 贪心逐字相同（`tests/check_dspark.py` 16 种情形）。代码提示上草稿长度 2 最快：每轮 2.34 个 token，55.5 tok/s（逐 token 51.3，1.08 倍；llama.cpp DSpark 42.7），未到 90。验证 3 个 token 约 38 ms，接近按用到的专家数（约 22 个，单 token 8 个）读权重的下限；llama.cpp 实测接受长度（草稿 3 为 2.83）下，验证达到峰值带宽也约 74 tok/s。见 docs/inkling.md “推测解码（T6.7）”。
+  - 未解决：已实现（`DsparkGpu`，`metine run --temp 0 --dspark <DSPARK gguf> [--spec N]`），输出与逐 token 贪心逐字相同（`tests/check_dspark.py` 16 种情形）。代码提示上草稿长度 2 最快：每轮 2.34 个 token，55.5 tok/s（逐 token 51.3，1.08 倍；llama.cpp DSpark 42.7），未到 90。验证 3 个 token 约 38 ms，接近按用到的专家数（约 22 个，单 token 8 个）读权重的下限；llama.cpp 实测接受长度（草稿 3 为 2.83）下，验证达到峰值带宽也约 74 tok/s。见 docs/inkling.md “推测解码（T6.7）”。
   - 修订（PRD 6.1）：代码类文本 ≥ 55 tok/s；实测 55.35（regression.md）、55.4–55.5，达成。
 - [x] T6.8 Inkling 提示缓存与状态快照（48 份 KV 与卷积缓存），命中时首 token ≤ 200 ms。
 
@@ -140,7 +140,7 @@
 ## M8 重新设计（用户批准；按用户决定作为探索项结束，不计入验收）
 
 - [x] T8.1 Inkling 解码：把两次 `ink_mix` 并进相邻内核（注意力输入混合并入上一次访问 `moe_down` 的末线程组，FFN 输入混合并入路由），普通访问调度 10 → 8；tg128 ≥ 52 tok/s（去掉两次混合的上限实测 54.4）。
-  - 探索结束（用户决定，不计入验收）：原定 tg128 ≥ 52 未达到。实测（`m5e bench -p 2 -n 128`，去掉调度的为临时副本，只看计时）：
+  - 探索结束（用户决定，不计入验收）：原定 tg128 ≥ 52 未达到。实测（`metine bench -p 2 -n 128`，去掉调度的为临时副本，只看计时）：
     - FFN 输入混合并入路由（`moe_route_mix`，已撤回）：49.57–49.58，改前 49.4–49.5，没有收益。只去掉这 24 次混合的上限为 50.3（+0.76，在热状态波动 49.4–50.4 之内）。
     - 注意力输入混合：只去掉非消息门访问的为 49.9–50.1，全部去掉为 50.7–51.0（同一热状态基线 48.5–49.5）。按计划并入上一次访问 `moe_down` 的末线程组（`moe_down_mix`，跨遍边界与第 0 层除外，已撤回）：43.21–43.26，改前 49.28–49.31，变慢。另试并入投影（`ink_q8_mix`，非消息门访问，每个投影线程组各算一遍混合，已撤回）：44.44–44.53，变慢。两者 `inkling_gpu_test ... 32` 都是 57/58、0 个参考差 ≥ 0.1 的分歧。
     - 注意力合并（`ink_attn_combine`）：去掉它的上限为 49.25–49.31 → 49.54 tok/s（+0.27，同一热状态）。
@@ -161,10 +161,10 @@
 
 ## M9 多芯片支持（PRD v3，5.6 与 6.2）
 
-- [x] T9.1 设备档案：GPU 家族、是否有神经加速器、GPU 核数、内存、推荐工作集上限；启动日志打印，`m5e device` 输出；环境变量 `M5E_WORKING_SET_GB` 改工作集上限（只用于测试）。T9.3 起 `M5E_NO_NA` 改为 `M5E_NO_TENSOR`（见 T9.3）。
-- [x] T9.2 内存预算：Qwen 与 Inkling 加载前估算 GPU 内存，超过工作集上限报错退出；Inkling 预填充块长按预算在 2048 / 1024 / 512 中取最大的可行值。估算与 `m5e serve` 日志的实际占用相差 ≤ 5%。
-- [x] T9.3 预填充参数化与回退：Inkling 稠密 / 注意力 / 专家的切换阈值、稠密投影内核（`ink_q8_m2d` / `ink_q8_mm`）、预填充块长改为运行时参数（测试用 `M5E_INK_TUNE` 覆盖）。`matmul2d` 内核建不了管线时（或测试用 `M5E_NO_TENSOR=1`）自动改走不用张量运算的内核：Inkling 用 simdgroup / GEMV / 逐 token 注意力，Qwen 用 8 行一块的批量 GEMV。本机在默认、`M5E_NO_TENSOR=1` 与各候选参数下正确性测试通过，记录速度。
-- [x] T9.4 `m5e tune`：在当前机器上实测预填充各候选（阈值、稠密内核、块长），写调参文件；加载时读取并打印来源。本机选出的参数不慢于默认值。（原定同时测 GPU 带宽，未做：带宽只影响 `m5e bench` 打印的百分比，移到“以后再说”。）
+- [x] T9.1 设备档案：GPU 家族、是否有神经加速器、GPU 核数、内存、推荐工作集上限；启动日志打印，`metine device` 输出；环境变量 `METINE_WORKING_SET_GB` 改工作集上限（只用于测试）。T9.3 起 `METINE_NO_NA` 改为 `METINE_NO_TENSOR`（见 T9.3）。
+- [x] T9.2 内存预算：Qwen 与 Inkling 加载前估算 GPU 内存，超过工作集上限报错退出；Inkling 预填充块长按预算在 2048 / 1024 / 512 中取最大的可行值。估算与 `metine serve` 日志的实际占用相差 ≤ 5%。
+- [x] T9.3 预填充参数化与回退：Inkling 稠密 / 注意力 / 专家的切换阈值、稠密投影内核（`ink_q8_m2d` / `ink_q8_mm`）、预填充块长改为运行时参数（测试用 `METINE_INK_TUNE` 覆盖）。`matmul2d` 内核建不了管线时（或测试用 `METINE_NO_TENSOR=1`）自动改走不用张量运算的内核：Inkling 用 simdgroup / GEMV / 逐 token 注意力，Qwen 用 8 行一块的批量 GEMV。本机在默认、`METINE_NO_TENSOR=1` 与各候选参数下正确性测试通过，记录速度。
+- [x] T9.4 `metine tune`：在当前机器上实测预填充各候选（阈值、稠密内核、块长），写调参文件；加载时读取并打印来源。本机选出的参数不慢于默认值。（原定同时测 GPU 带宽，未做：带宽只影响 `metine bench` 打印的百分比，移到“以后再说”。）
 - [x] T9.5 收尾：README、AGENTS.md、docs 写明支持范围与调参方法；本机按 PRD 6.2 跑回归，速度不退化。
 
 ## 以后再说
@@ -173,6 +173,6 @@
 - Inkling 可变循环次数研究版。
 - 多请求并发。
 - CPU SME2 路径（仅当 T0.6 显示 CPU 能分担且不拖慢 GPU）。
-- 各芯片的精细调参与推测解码草稿长度按芯片选择（需要真机或用户的 `m5e tune` 数据）。
+- 各芯片的精细调参与推测解码草稿长度按芯片选择（需要真机或用户的 `metine tune` 数据）。
 - Qwen 预填充按芯片调参（现在只做 Inkling）。
-- `m5e bench` 的带宽百分比按本机峰值 303.3 GB/s 计算，其他芯片应改为实测峰值。
+- `metine bench` 的带宽百分比按本机峰值 303.3 GB/s 计算，其他芯片应改为实测峰值。

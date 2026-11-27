@@ -7,7 +7,7 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-M5E = ROOT / "build/m5e"
+METINE = ROOT / "build/metine"
 LLAMA = ROOT / "third_party/llama.cpp/build/bin/llama-bench"
 OUT_MD, OUT_JSON = ROOT / "bench/regression.md", ROOT / "bench/regression.json"
 MODELS = [("qwen 4-bit (MLX)", "models/qwen3.8-27b-m5w", "models/lmstudio-community__Qwen3.8-27B-GGUF/Qwen3.8-27B-Q4_K_M.gguf"),
@@ -36,8 +36,8 @@ def need(pattern, text, what):
     return float(m.group(1))
 
 
-def m5e_bench(model, np, ng, qwen):
-    out = run([M5E, "bench", "-m", model, "-p", str(np + 1 if qwen else np), "-n", str(ng)])
+def metine_bench(model, np, ng, qwen):
+    out = run([METINE, "bench", "-m", model, "-p", str(np + 1 if qwen else np), "-n", str(ng)])
     return {f"pp{np}": need(rf"^pp{np}\t([0-9.]+)", out, f"pp{np}"), f"tg{ng}": need(rf"^tg{ng}\t([0-9.]+)", out, f"tg{ng}"),
             "bandwidth": need(r"^bandwidth\t([0-9.]+) GB/s", out, "bandwidth"), "overhead": need(r"^submit_sync_overhead\t(-?[0-9.]+)%", out, "overhead")}
 
@@ -58,37 +58,37 @@ args = ap.parse_args()
 results = {}
 for name, m5w, gguf in MODELS:
     qwen = name.startswith("qwen")
-    r = m5e_bench(m5w, 512, 128, qwen)
-    r["pp2048"] = m5e_bench(m5w, 2048, 16, qwen)["pp2048"]
+    r = metine_bench(m5w, 512, 128, qwen)
+    r["pp2048"] = metine_bench(m5w, 2048, 16, qwen)["pp2048"]
     if name == "qwen 4-bit (MLX)":
-        out = run([M5E, "run", "-m", m5w, "-p", CODE, "--temp", "0", "--no-think", "-n", "256", "--spec", "2"])
+        out = run([METINE, "run", "-m", m5w, "-p", CODE, "--temp", "0", "--no-think", "-n", "256", "--spec", "2"])
         if "mtp speculative" not in out:
             raise SystemExit("FAIL: the code-prompt run did not use mtp speculative decoding")
         r["tg_spec_code"] = need(r"decode \d+ tokens ([0-9.]+) tok/s", out, "decode rate")
     if name == "inkling":
-        out = run([M5E, "run", "-m", m5w, "-p", CODE, "--temp", "0", "-n", "256", "--dspark", DSPARK, "--spec", "2"])
+        out = run([METINE, "run", "-m", m5w, "-p", CODE, "--temp", "0", "-n", "256", "--dspark", DSPARK, "--spec", "2"])
         if "dspark speculative" not in out:
             raise SystemExit("FAIL: the code-prompt run did not use dspark speculative decoding")
         r["tg_spec_code"] = need(r"decode \d+ tokens ([0-9.]+) tok/s", out, "decode rate")
-    results[name] = {"m5e": r, "llama.cpp": llama(gguf) if args.llama else BASELINE[name]}
+    results[name] = {"metine": r, "llama.cpp": llama(gguf) if args.llama else BASELINE[name]}
     print(name, json.dumps(results[name]), flush=True)
 
 previous = json.loads(OUT_JSON.read_text()) if OUT_JSON.exists() else None
 commit = run(["git", "rev-parse", "--short", "HEAD"]).strip()
 lines = [f"# 回归基准（T7.4）", "", f"提交 {commit}，{time.strftime('%Y-%m-%d %H:%M')}，`python bench/regression.py{' --llama' if args.llama else ''}`。"
          f"llama.cpp 列{'为本次重跑 llama-bench（-fa 1 -r 2）' if args.llama else '取 T0.9 实测（bench/baseline.md）'}。", "",
-         "| 模型 | 指标 | m5e | llama.cpp | MLX | 相对最快现有实现 | 上次 m5e | 变化 |", "|---|---|---|---|---|---|---|---|"]
+         "| 模型 | 指标 | metine | llama.cpp | MLX | 相对最快现有实现 | 上次 metine | 变化 |", "|---|---|---|---|---|---|---|---|"]
 regressions = []
 for name, r in results.items():
     for key in ["pp512", "pp2048", "tg128", "tg_spec_code", "bandwidth", "overhead"]:
-        if key not in r["m5e"]:
+        if key not in r["metine"]:
             continue
-        v = r["m5e"][key]
+        v = r["metine"][key]
         ref = key if key != "tg_spec_code" else "tg128"
         base = r["llama.cpp"].get(ref)
         mlx = MLX.get(name, {}).get(ref)
         best = max([x for x in (base, mlx) if x] or [0])
-        prev = previous[name]["m5e"].get(key) if previous and name in previous else None
+        prev = previous[name]["metine"].get(key) if previous and name in previous else None
         change = ""
         if prev is not None:
             d = (v - prev) / prev * 100 if prev else 0.0
@@ -102,10 +102,10 @@ for name, r in results.items():
         unit = " GB/s" if key == "bandwidth" else "%" if key == "overhead" else " tok/s"
         lines.append(f"| {name} | {key} | {v:.2f}{unit} | {f'{base:.2f}' if base and rate else ''} | {f'{mlx:.2f}' if mlx and rate else ''} | {ratio} | "
                      f"{'' if prev is None else f'{prev:.2f}'} | {change} |")
-lines += ["", "llama.cpp 的文件：qwen 4-bit 行为 lmstudio Q4_K_M（m5e 读的是 MLX 4-bit 权重），qwen IQ3_S 行为同一份 ISTA IQ3_S，inkling 行为 ggml-org IQ4_NL。",
+lines += ["", "llama.cpp 的文件：qwen 4-bit 行为 lmstudio Q4_K_M（metine 读的是 MLX 4-bit 权重），qwen IQ3_S 行为同一份 ISTA IQ3_S，inkling 行为 ggml-org IQ4_NL。",
           "MLX 列取 T0.9 两次会话所有试验的最大值（bench/baseline.md），本脚本不重跑 MLX；mlx-lm 不支持 Inkling。“相对最快现有实现”除以 llama.cpp 与 MLX 中较大者。",
-          "Qwen 的 `m5e bench` 预填充 N − 1 个 token、最后一个走解码，脚本传 N + 1，所以 pp512 / pp2048 正好是 512 / 2048 个 token。",
-          "tg_spec_code：qwen 行为 `m5e run --temp 0 --no-think -n 256 --spec 2`，代码类提示，MTP 推测解码（k = 2，日志须显示 mtp speculative）；inkling 行为 `m5e run --temp 0 -n 256 --dspark <DSPARK Q8_0 gguf> --spec 2`（默认思考强度，日志须显示 dspark speculative）。都相对逐 token 解码的最快现有实现。",
+          "Qwen 的 `metine bench` 预填充 N − 1 个 token、最后一个走解码，脚本传 N + 1，所以 pp512 / pp2048 正好是 512 / 2048 个 token。",
+          "tg_spec_code：qwen 行为 `metine run --temp 0 --no-think -n 256 --spec 2`，代码类提示，MTP 推测解码（k = 2，日志须显示 mtp speculative）；inkling 行为 `metine run --temp 0 -n 256 --dspark <DSPARK Q8_0 gguf> --spec 2`（默认思考强度，日志须显示 dspark speculative）。都相对逐 token 解码的最快现有实现。",
           "qwen IQ3_S 的 pp 是逐 token 处理提示：批量预填充只为 MLX 4-bit 权重实现（T4.1–T4.4），GGUF 路径只有解码内核（T2.9）。",
           "inkling 的 pp 是批量预填充（块长 2048；块长 > 4 时专家、> 16 时稠密投影用 `matmul2d`，fp16 激活，见 docs/inkling.md；参数与调参见 docs/chips.md）。",
           "回归判据：吞吐比上次低 5% 以上，或提交开销高 1 个百分点以上。"]

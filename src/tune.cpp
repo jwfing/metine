@@ -51,9 +51,9 @@ struct Tuner {
 }
 
 int tune_inkling(const std::string &dir) {
-    if (getenv("M5E_INK_TUNE")) M5E_FAIL("tune: unset M5E_INK_TUNE first");
+    if (getenv("METINE_INK_TUNE")) METINE_FAIL("tune: unset METINE_INK_TUNE first");
     InklingGpu m(dir, kLong + 64, false);
-    if (!m.gpu.device.overrides.empty()) M5E_FAIL("tune: unset the test overrides (%s) first", m.gpu.device.overrides.c_str() + 1);
+    if (!m.gpu.device.overrides.empty()) METINE_FAIL("tune: unset the test overrides (%s) first", m.gpu.device.overrides.c_str() + 1);
     Tuner t{m, {}};
     uint32_t seed = 12345;
     for (uint32_t i = 0; i < kLong; i++) {
@@ -89,7 +89,7 @@ int tune_inkling(const std::string &dir) {
     std::ofstream f(path);
     f << spec << "\n";
     f.close();
-    if (!f) M5E_FAIL("tune: cannot write %s", path.c_str());
+    if (!f) METINE_FAIL("tune: cannot write %s", path.c_str());
     printf("tuning\t%s\nwritten\t%s\n", spec.c_str(), path.c_str());
     return 0;
 }
