@@ -1,3 +1,4 @@
+#import <IOKit/IOKitLib.h>
 #import <Metal/Metal.h>
 
 #include "gpu.h"
@@ -5,6 +6,7 @@
 #include "log.h"
 
 #include <algorithm>
+#include <cstring>
 #include <unistd.h>
 
 #define DEV ((__bridge id<MTLDevice>)dev)
@@ -23,12 +25,62 @@ const uint64_t kConstsBytes = 32 << 20;
 
 void *keep(id o) { return (__bridge_retained void *)o; }
 
+uint32_t gpu_cores() {
+    io_iterator_t it = 0;
+    if (IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("AGXAccelerator"), &it) != KERN_SUCCESS)
+        M5E_FAIL("gpu: no AGXAccelerator in the IO registry");
+    uint32_t cores = 0;
+    for (io_object_t s; (s = IOIteratorNext(it));) {
+        CFTypeRef v = IORegistryEntryCreateCFProperty(s, CFSTR("gpu-core-count"), kCFAllocatorDefault, 0);
+        if (v && CFGetTypeID(v) == CFNumberGetTypeID()) CFNumberGetValue((CFNumberRef)v, kCFNumberSInt32Type, &cores);
+        if (v) CFRelease(v);
+        IOObjectRelease(s);
+    }
+    IOObjectRelease(it);
+    if (!cores) M5E_FAIL("gpu: gpu-core-count not found in the IO registry");
+    return cores;
+}
+
+Device probe(id<MTLDevice> d) {
+    if (![d supportsFamily:MTLGPUFamilyMetal4]) M5E_FAIL("gpu: %s does not support Metal 4", d.name.UTF8String);
+    Device v;
+    v.name = d.name.UTF8String;
+    for (auto [f, n] : {std::pair{MTLGPUFamilyApple7, 7u}, {MTLGPUFamilyApple8, 8u}, {MTLGPUFamilyApple9, 9u}, {MTLGPUFamilyApple10, 10u}})
+        if ([d supportsFamily:f]) v.family = n;
+    if (!v.family) M5E_FAIL("gpu: %s is not an Apple7+ GPU", d.name.UTF8String);
+    v.neural = v.family >= 10;
+    v.cores = gpu_cores();
+    v.memory = NSProcessInfo.processInfo.physicalMemory;
+    v.working_set = d.recommendedMaxWorkingSetSize;
+    if (const char *e = getenv("M5E_NO_NA")) {
+        if (strcmp(e, "1")) M5E_FAIL("gpu: M5E_NO_NA must be 1, got '%s'", e);
+        v.neural = false;
+        v.overrides += " M5E_NO_NA=1";
+    }
+    if (const char *e = getenv("M5E_WORKING_SET_GB")) {
+        char *end = nullptr;
+        const double gb = strtod(e, &end);
+        if (end == e || *end || strspn(e, "0123456789.") != strlen(e) || !(gb > 0) || gb * 1e9 > v.memory) M5E_FAIL("gpu: bad M5E_WORKING_SET_GB '%s'", e);
+        v.working_set = (uint64_t)(gb * 1e9);
+        v.overrides += std::string(" M5E_WORKING_SET_GB=") + e;
+    }
+    return v;
+}
+
+}
+
+std::string Device::describe() const {
+    char b[160];
+    snprintf(b, sizeof(b), "Apple%u, %u GPU cores, neural accelerators %s, memory %.1f GB, working set %.1f GB", family, cores, neural ? "yes" : "no",
+             memory / 1e9, working_set / 1e9);
+    return name + ", " + b + (overrides.empty() ? "" : ", overrides:" + overrides);
 }
 
 Gpu::Gpu(const std::string &metallib) {
     @autoreleasepool {
         id<MTLDevice> d = MTLCreateSystemDefaultDevice();
         if (!d) M5E_FAIL("gpu: no Metal device");
+        device = probe(d);
         dev = keep(d);
         queue = keep([d newMTL4CommandQueue]);
         alloc = keep([d newCommandAllocator]);
@@ -46,7 +98,7 @@ Gpu::Gpu(const std::string &metallib) {
         lib = keep([d newLibraryWithURL:[NSURL fileURLWithPath:@(metallib.c_str())] error:&err]);
         if (!lib) M5E_FAIL("gpu: load %s: %s", metallib.c_str(), err.localizedDescription.UTF8String);
         consts = alloc_buffer(kConstsBytes);
-        M5E_LOG("gpu: %s, metallib %s", d.name.UTF8String, metallib.c_str());
+        M5E_LOG("gpu: %s; metallib %s", device.describe().c_str(), metallib.c_str());
     }
 }
 

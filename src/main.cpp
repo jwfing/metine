@@ -53,6 +53,14 @@ std::string shape_str(const std::vector<int64_t> &shape) {
     return s;
 }
 
+int cmd_device() {
+    Gpu gpu(M5E_METALLIB);
+    const Device &d = gpu.device;
+    printf("name\t%s\nfamily\tApple%u\ngpu_cores\t%u\nneural_accelerators\t%d\nmemory_gb\t%.2f\nworking_set_gb\t%.2f\noverrides\t%s\n",
+           d.name.c_str(), d.family, d.cores, d.neural, d.memory / 1e9, d.working_set / 1e9, d.overrides.empty() ? "-" : d.overrides.c_str() + 1);
+    return 0;
+}
+
 int cmd_info(const std::string &path) {
     WeightFile w = load_weights(path);
     printf("format\t%s\n", w.format.c_str());
@@ -455,6 +463,7 @@ int cmd_serve(int argc, char **argv) {
 void usage() {
     fprintf(stderr, "usage:\n"
                     "  m5e info <model.gguf | model.safetensors | model_dir>\n"
+                    "  m5e device\n"
                     "  m5e run -m <m5w_dir> -p <prompt> [--raw] [--no-think] [--effort none|minimal|low|medium|high|xhigh|max] [-n N] [--ctx N]\n"
                     "          [--temp T] [--top-k K] [--top-p P] [--min-p P] [--presence X] [--repeat X] [--seed S] [--spec K] [--prefill-chunk N]\n"
                     "          [--prompt-cache FILE]\n"
@@ -472,6 +481,7 @@ int main(int argc, char **argv) {
     if (argc < 2) usage();
     std::string cmd = argv[1];
     if (cmd == "info" && argc == 3) return cmd_info(argv[2]);
+    if (cmd == "device" && argc == 2) return cmd_device();
     if (cmd == "run") return cmd_run(argc, argv);
     if (cmd == "convert" && (argc == 4 || argc == 5)) {
         convert_model(argv[2], argv[3], argc == 5 ? argv[4] : "");

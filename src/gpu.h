@@ -13,7 +13,17 @@ struct GpuBuf {
     uint64_t bytes = 0;
 };
 
+struct Device {
+    std::string name, overrides;
+    uint32_t family = 0, cores = 0;
+    bool neural = false;
+    uint64_t memory = 0, working_set = 0;
+
+    std::string describe() const;
+};
+
 struct Gpu {
+    Device device;
     void *dev = nullptr, *queue = nullptr, *alloc = nullptr, *cb = nullptr, *enc = nullptr;
     void *table = nullptr, *residency = nullptr, *event = nullptr, *lib = nullptr;
     uint64_t event_value = 0;
