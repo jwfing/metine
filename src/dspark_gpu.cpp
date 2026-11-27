@@ -127,7 +127,7 @@ DsparkGpu::DsparkGpu(InklingGpu &target, const std::string &gguf) : t(target), w
     }
     Gpu &gpu = t.gpu;
     gpu.map_weights(wf, UINT64_MAX);
-    const uint64_t TM = kInkPrefill, S = kSpecMax;
+    const uint64_t TM = t.chunk, S = kSpecMax;
     for (int l = 0; l < nl; l++) {
         kc[l] = gpu.alloc_buffer((uint64_t)KV * t.max_ctx * 2);
         vc[l] = gpu.alloc_buffer((uint64_t)KV * t.max_ctx * 2);
@@ -151,6 +151,7 @@ DsparkGpu::DsparkGpu(InklingGpu &target, const std::string &gguf) : t(target), w
     markov = gpu.alloc_buffer(rank * 4);
     frnn = gpu.alloc_buffer(H * 4);
     t.feats = true;
+    t.gpu.check_budget("dspark");
     M5E_LOG("dspark: %d layers, block %u, markov rank %u, target features from visit slots %d %d %d + output, draft KV %.2f GB", nl, block, rank, t.feat_visit[0],
             t.feat_visit[1], t.feat_visit[2], (double)kc[0].bytes * 2 * nl / 1e9);
 }
@@ -165,7 +166,7 @@ void DsparkGpu::q8(const Tensor &w, uint64_t in, uint64_t out, uint32_t k, uint3
 void DsparkGpu::encode_inject(uint32_t pos0, uint32_t T) {
     Gpu &gpu = t.gpu;
     const uint32_t H = t.cfg.hidden, KV = kKvHeads * kHead;
-    const uint64_t TM = kInkPrefill;
+    const uint64_t TM = t.chunk;
     const DspMixParams mp{H, T, (uint32_t)TM, eps};
     gpu.dispatch("dsp_mix", 4, T, 256,
                  {t.pfeat.addr, gpu.addr(*layers[0].ctx_mix), gpu.addr(*layers[1].ctx_mix), gpu.addr(*layers[2].ctx_mix), gpu.addr(*mctx_mix),
@@ -255,15 +256,15 @@ int32_t DsparkGpu::prefill(const int32_t *toks, uint32_t n) {
     for (uint32_t i = 0; i < n; i++)
         if (toks[i] < 0 || toks[i] >= c.vocab_unpadded) M5E_FAIL("dspark: token %d out of range", toks[i]);
     const uint32_t H = c.hidden, V = (uint32_t)c.vocab_unpadded;
-    for (uint32_t t0 = 0; t0 < n; t0 += kInkPrefill) {
-        const uint32_t T = std::min(kInkPrefill, n - t0);
+    for (uint32_t t0 = 0; t0 < n; t0 += t.chunk) {
+        const uint32_t T = std::min(t.chunk, n - t0);
         memcpy(t.ptok.cpu, toks + t0, T * 4);
         t.gpu.begin();
         t.encode_chunk(T);
         t.encode_rows_out(T);
         encode_inject((uint32_t)t.pos, T);
         if (t0 + T == n) {
-            q8(*t.unembed, t.pfeat.addr + (3ull * kInkPrefill + T - 1) * H * 4, t.plog.addr, H, V, 1, H, V, 0);
+            q8(*t.unembed, t.pfeat.addr + (3ull * t.chunk + T - 1) * H * 4, t.plog.addr, H, V, 1, H, V, 0);
             t.gpu.barrier();
             const SampleParams sp{V, 1, kTopGroups, 0, 0.0f, 1.0f};
             t.gpu.dispatch("topk_partial", kTopGroups, 1, 128, {t.plog.addr, t.scratch_seen.addr, top.addr}, &sp, sizeof(sp));

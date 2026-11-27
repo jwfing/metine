@@ -112,6 +112,12 @@ Gpu::~Gpu() {
 
 uint64_t Gpu::allocated() const { return (uint64_t)DEV.currentAllocatedSize; }
 
+void Gpu::check_budget(const char *who) const {
+    if (allocated() > device.working_set)
+        M5E_FAIL("%s: GPU memory %.2f GB exceeds the working set %.2f GB; lower --ctx or use a machine with more memory", who, allocated() / 1e9,
+                 device.working_set / 1e9);
+}
+
 GpuBuf Gpu::alloc_buffer(uint64_t bytes) {
     @autoreleasepool {
         if (enc) M5E_FAIL("gpu: alloc_buffer called while encoding; allocate before begin()");

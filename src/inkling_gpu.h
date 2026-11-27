@@ -5,7 +5,7 @@
 #include <string>
 #include <vector>
 
-const uint32_t kInkPrefill = 2048, kInkSmallPrefill = 1, kSpecMax = 8;
+const uint32_t kInkPrefillMax = 2048, kInkSmallPrefill = 1, kSpecMax = 8;
 const uint32_t kRelPad = 160;
 const uint32_t kTopGroups = 128, kInkDenseGemv = 16;
 
@@ -35,7 +35,7 @@ struct InklingGpu {
     InklingConfig cfg;
     WeightFile wf;
     Gpu gpu;
-    uint32_t max_ctx;
+    uint32_t max_ctx, chunk = 0;
     std::vector<LayerW> layers;
     std::vector<VisitBufs> visits;
     const Tensor *embed = nullptr, *unembed = nullptr, *embed_norm = nullptr, *final_norm = nullptr, *out_query = nullptr;

@@ -4,6 +4,7 @@
 #include "log.h"
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <chrono>
 #include <cmath>
@@ -167,20 +168,20 @@ InklingGpu::InklingGpu(const std::string &dir, uint32_t max_ctx_)
     }
     gpu.map_weights(wf, UINT64_MAX);
     visits.resize(c.visits());
-    uint64_t kv_bytes = 0;
+    auto full = [&](int vi) { return layers[vi < c.layers ? vi : c.loop_start + (vi - c.layers) % (c.loop_end - c.loop_start)].full; };
+    auto cap = [&](int vi, uint64_t TM) { return (uint32_t)((full(vi) ? max_ctx : std::min<uint64_t>(max_ctx, c.window + TM)) + 31) / 32 * 32; };
     for (int vi = 0; vi < c.visits(); vi++) {
-        const int li = vi < c.layers ? vi : c.loop_start + (vi - c.layers) % (c.loop_end - c.loop_start);
         VisitBufs &V = visits[vi];
-        V.cap = ((layers[li].full ? max_ctx : std::min<uint32_t>(max_ctx, c.window + kInkPrefill)) + 31) / 32 * 32;
-        V.keep = layers[li].full ? V.cap : (uint32_t)c.window;
-        V.kc = gpu.alloc_buffer((uint64_t)c.kv_heads * V.cap * kHead * 2);
-        V.vc = gpu.alloc_buffer((uint64_t)c.kv_heads * V.cap * kHead * 2);
+        if (full(vi)) {
+            V.cap = V.keep = cap(vi, 0);
+            V.kc = gpu.alloc_buffer((uint64_t)c.kv_heads * V.cap * kHead * 2);
+            V.vc = gpu.alloc_buffer((uint64_t)c.kv_heads * V.cap * kHead * 2);
+        }
         V.hist[0] = gpu.alloc_buffer((uint64_t)(KC - 1) * KV * 4);
         V.hist[1] = gpu.alloc_buffer((uint64_t)(KC - 1) * KV * 4);
         V.hist[2] = gpu.alloc_buffer((uint64_t)(KC - 1) * H * 4);
         V.hist[3] = gpu.alloc_buffer((uint64_t)(KC - 1) * H * 4);
         for (int j = 0; j < 4; j++) V.hlog[j] = gpu.alloc_buffer((uint64_t)(KC - 1 + kSpecMax) * (j < 2 ? KV : H) * 4);
-        kv_bytes += V.kc.bytes * 2;
     }
     const uint32_t core = c.loop_end - c.loop_start, P = 2 * Q + 2 * KV + R + c.heads + 2 * DY;
     slots = gpu.alloc_buffer((uint64_t)kSlots * H * 4);
@@ -205,43 +206,60 @@ InklingGpu::InklingGpu(const std::string &dir, uint32_t max_ctx_)
     seen = gpu.alloc_buffer(c.vocab);
     scratch_seen = gpu.alloc_buffer(c.vocab);
     tokens = gpu.alloc_buffer(16);
-    const uint64_t TM = kInkPrefill;
-    pslots = gpu.alloc_buffer(kSlots * TM * H * 4);
-    pmixed = gpu.alloc_buffer(3 * TM * H * 4);
-    psrc = gpu.alloc_buffer(3 * TM * H * 4);
-    pproj = gpu.alloc_buffer(TM * P * 4);
-    pq = gpu.alloc_buffer(TM * Q * 4);
-    pr = gpu.alloc_buffer(TM * R * 4);
-    patt = gpu.alloc_buffer(TM * Q * 4);
-    pmsgs = gpu.alloc_buffer(TM * core * 4 * H * 4);
-    pz = gpu.alloc_buffer(TM * 3 * c.gate_rank * 4);
-    pscores = gpu.alloc_buffer(TM * c.experts * 4);
-    pcounter = gpu.alloc_buffer(TM * 4);
-    pids = gpu.alloc_buffer(TM * c.top_k * 4);
-    pwts = gpu.alloc_buffer(TM * c.top_k * 4);
-    pxn = gpu.alloc_buffer(TM * H * 4);
     offs = gpu.alloc_buffer((c.experts + 1) * 4);
-    list = gpu.alloc_buffer(TM * c.top_k * 4);
-    chunks = gpu.alloc_buffer((1 + 2 * (TM * c.top_k / 64 + c.experts)) * 4);
-    pact = gpu.alloc_buffer(TM * c.top_k * c.ffn * 4);
-    pxg = gpu.alloc_buffer((TM * c.top_k + 64) * H * 2);
-    pag = gpu.alloc_buffer((TM * c.top_k + 64) * c.ffn * 2);
-    ppart = gpu.alloc_buffer(TM * c.top_k * H * 4);
-    py = gpu.alloc_buffer(TM * H * 4);
-    pnorm = gpu.alloc_buffer(TM * 3 * H * 4);
-    pnorm_h = gpu.alloc_buffer(TM * 3 * H * 2);
-    pu = gpu.alloc_buffer(3 * TM * 2 * H * 4);
-    pfg = gpu.alloc_buffer(3 * TM * 2 * H * 4);
-    patt_h = gpu.alloc_buffer(TM * Q * 2);
-    ptok = gpu.alloc_buffer(TM * 4);
-    pfeat = gpu.alloc_buffer(4 * TM * H * 4);
     plog = gpu.alloc_buffer((uint64_t)kSpecMax * c.vocab_unpadded * 4);
     vtok = gpu.alloc_buffer(kSpecMax * 4);
+    GpuBuf *const pbufs[] = {&pslots, &pmixed, &psrc, &pproj, &pq,    &pr, &patt, &pmsgs, &pz, &pscores, &pcounter, &pids, &pwts, &pxn,
+                             &list,   &chunks, &pact, &pxg,   &pag,   &ppart, &py, &pnorm, &pnorm_h, &pu, &pfg, &patt_h, &ptok, &pfeat};
+    auto psizes = [&](uint64_t TM) {
+        return std::array<uint64_t, std::size(pbufs)>{kSlots * TM * H * 4, 3 * TM * H * 4, 3 * TM * H * 4, TM * P * 4, TM * Q * 4, TM * R * 4,
+                                                       TM * Q * 4, TM * core * 4 * H * 4, TM * 3 * c.gate_rank * 4, TM * c.experts * 4, TM * 4,
+                                                       TM * c.top_k * 4, TM * c.top_k * 4, TM * H * 4, TM * c.top_k * 4,
+                                                       (1 + 2 * (TM * c.top_k / 64 + c.experts)) * 4, TM * c.top_k * c.ffn * 4,
+                                                       (TM * c.top_k + 64) * H * 2, (TM * c.top_k + 64) * c.ffn * 2, TM * c.top_k * H * 4, TM * H * 4,
+                                                       TM * 3 * H * 4, TM * 3 * H * 2, 3 * TM * 2 * H * 4, 3 * TM * 2 * H * 4, TM * Q * 2, TM * 4,
+                                                       4 * TM * H * 4};
+    };
+    auto chunk_bytes = [&](uint64_t TM) {
+        uint64_t b = 0;
+        for (uint64_t x : psizes(TM)) b += x;
+        for (int vi = 0; vi < c.visits(); vi++)
+            if (!full(vi)) b += 2ull * c.kv_heads * cap(vi, TM) * kHead * 2;
+        return b;
+    };
+    const uint64_t base = gpu.allocated(), limit = gpu.device.working_set;
+    chunk = 0;
+    for (uint32_t TM : {kInkPrefillMax, kInkPrefillMax / 2, kInkPrefillMax / 4})
+        if (base + chunk_bytes(TM) <= limit) {
+            chunk = TM;
+            break;
+        }
+    if (!chunk)
+        M5E_FAIL("inkling gpu: needs %.2f GB (weights and fixed buffers %.2f GB, prefill chunk %u %.2f GB), GPU working set is %.2f GB; lower --ctx or use a "
+                 "machine with more memory",
+                 (base + chunk_bytes(kInkPrefillMax / 4)) / 1e9, base / 1e9, kInkPrefillMax / 4, chunk_bytes(kInkPrefillMax / 4) / 1e9, limit / 1e9);
+    const auto sizes = psizes(chunk);
+    for (size_t i = 0; i < sizes.size(); i++) *pbufs[i] = gpu.alloc_buffer(sizes[i]);
+    uint64_t kv_bytes = 0;
+    for (int vi = 0; vi < c.visits(); vi++) {
+        VisitBufs &V = visits[vi];
+        if (!full(vi)) {
+            V.cap = cap(vi, chunk);
+            V.keep = c.window;
+            V.kc = gpu.alloc_buffer((uint64_t)c.kv_heads * V.cap * kHead * 2);
+            V.vc = gpu.alloc_buffer((uint64_t)c.kv_heads * V.cap * kHead * 2);
+        }
+        kv_bytes += V.kc.bytes * 2;
+    }
+    const uint64_t estimate = base + chunk_bytes(chunk);
     for (int j = 0; j < (int)core; j++) {
         const Tensor *t = vec("l" + std::to_string(c.loop_start + j) + ".msg_query", 4 * (int64_t)H);
         memcpy(msgq.cpu + (uint64_t)j * 4 * H * 4, t->data, t->bytes);
     }
     reset();
+    gpu.check_budget("inkling gpu");
+    M5E_LOG("inkling gpu: prefill chunk %u, GPU memory %.2f GB (estimated %.2f GB), working set %.2f GB", chunk,
+            gpu.allocated() / 1e9, estimate / 1e9, limit / 1e9);
     M5E_LOG("inkling gpu: %d visits, ctx %u, KV caches %.2f GB", c.visits(), max_ctx, kv_bytes / 1e9);
 }
 
@@ -432,8 +450,8 @@ int32_t InklingGpu::prefill(const int32_t *toks, uint32_t n) {
     if ((uint64_t)pos + n > max_ctx) M5E_FAIL("inkling gpu: prefill of %u tokens at position %d exceeds context %u", n, pos, max_ctx);
     for (uint32_t i = 0; i < n; i++)
         if (toks[i] < 0 || toks[i] >= cfg.vocab_unpadded) M5E_FAIL("inkling gpu: token %d out of range", toks[i]);
-    for (uint32_t t0 = 0; t0 < n; t0 += kInkPrefill) {
-        const uint32_t T = std::min(kInkPrefill, n - t0);
+    for (uint32_t t0 = 0; t0 < n; t0 += chunk) {
+        const uint32_t T = std::min(chunk, n - t0);
         if (T <= kInkSmallPrefill) {
             for (uint32_t i = 0; i < T; i++) {
                 ((uint32_t *)tokens.cpu)[0] = (uint32_t)toks[t0 + i];
@@ -450,7 +468,7 @@ int32_t InklingGpu::prefill(const int32_t *toks, uint32_t n) {
         if (t0 + T == n) {
             const uint32_t H = cfg.hidden, n4 = H / 4;
             for (uint32_t s = 0; s < kSlots; s++)
-                gpu.dispatch("ink_copy", (n4 + 255) / 256, 1, 256, {pslots.addr + ((uint64_t)s * kInkPrefill + T - 1) * H * 4, slots.addr + (uint64_t)s * H * 4},
+                gpu.dispatch("ink_copy", (n4 + 255) / 256, 1, 256, {pslots.addr + ((uint64_t)s * chunk + T - 1) * H * 4, slots.addr + (uint64_t)s * H * 4},
                              &n4, 4);
             gpu.barrier();
             encode_final(false);
@@ -464,7 +482,7 @@ int32_t InklingGpu::prefill(const int32_t *toks, uint32_t n) {
 void InklingGpu::encode_chunk(uint32_t T) {
     const InklingConfig &c = cfg;
     const uint32_t H = c.hidden, core = c.loop_end - c.loop_start, n4 = T * H / 4;
-    const uint64_t TM = kInkPrefill, h_rows = pslots.addr + kSlotH * TM * H * 4, pre_rows = pslots.addr + kSlotPre * TM * H * 4;
+    const uint64_t TM = chunk, h_rows = pslots.addr + kSlotH * TM * H * 4, pre_rows = pslots.addr + kSlotPre * TM * H * 4;
     const uint32_t k = H;
     gpu.dispatch("ink_embed_b", (H / 32 + 63) / 64, T, 64, {gpu.addr(*embed), pmixed.addr, ptok.addr}, &k, 4);
     gpu.barrier();
@@ -491,7 +509,7 @@ void InklingGpu::encode_visit_b(int li, int vi, int msg_layer, uint32_t T) {
     const LayerW &L = layers[li];
     VisitBufs &V = visits[vi];
     const uint32_t H = c.hidden, Q = c.heads * kHead, KV = c.kv_heads * kHead, R = c.heads * c.d_rel, S = c.heads, KC = c.conv, DY = c.kv_heads * KC;
-    const uint32_t core = c.loop_end - c.loop_start, P = 2 * Q + 2 * KV + R + S + 2 * DY, TM = kInkPrefill;
+    const uint32_t core = c.loop_end - c.loop_start, P = 2 * Q + 2 * KV + R + S + 2 * DY, TM = chunk;
     const uint64_t h_rows = pslots.addr + (uint64_t)kSlotH * TM * H * 4;
     const uint32_t nb_attn = li == 0 ? 0 : (li - 1) / c.block + 1, nb_ffn = li / c.block + 1, nq = L.full ? 3 : 1;
     for (uint32_t k = 0; feats && k < 3; k++)
@@ -667,13 +685,13 @@ void InklingGpu::encode_visit_b(int li, int vi, int msg_layer, uint32_t T) {
 void InklingGpu::encode_rows_out(uint32_t T) {
     const InklingConfig &c = cfg;
     const uint32_t H = c.hidden, nb = c.layers / c.block;
-    MixParams mp{H, nb + 1, 1, 1, kInkPrefill, {}};
+    MixParams mp{H, nb + 1, 1, 1, chunk, {}};
     for (uint32_t b = 0; b < nb; b++) mp.idx[b] = b;
     mp.idx[nb] = kSlotH;
     gpu.dispatch("ink_mix", 1, T, 256, {pslots.addr, gpu.addr(*out_query), pmixed.addr}, &mp, sizeof(mp));
     gpu.barrier();
     const NormBParams np{H, 1, H, c.eps};
-    const uint64_t fn = gpu.addr(*final_norm), f3 = pfeat.addr + 3ull * kInkPrefill * H * 4;
+    const uint64_t fn = gpu.addr(*final_norm), f3 = pfeat.addr + 3ull * chunk * H * 4;
     gpu.dispatch("ink_norm_b", 1, T, 256, {pmixed.addr, fn, fn, fn, f3}, &np, sizeof(np));
     gpu.barrier();
 }
@@ -685,7 +703,7 @@ void InklingGpu::encode_verify(uint32_t T) {
     encode_chunk(T);
     encode_rows_out(T);
     const Q8MParams up{H, V, T, H, V, 0};
-    gpu.dispatch("ink_q8_gv", (V + 7) / 8, (T + 7) / 8, 64, {gpu.addr(*unembed), pfeat.addr + 3ull * kInkPrefill * H * 4, plog.addr}, &up, sizeof(up));
+    gpu.dispatch("ink_q8_gv", (V + 7) / 8, (T + 7) / 8, 64, {gpu.addr(*unembed), pfeat.addr + 3ull * chunk * H * 4, plog.addr}, &up, sizeof(up));
     gpu.barrier();
     for (uint32_t r = 0; r < T; r++) {
         const SampleParams sp{V, 1, kTopGroups, r, 0.0f, 1.0f};

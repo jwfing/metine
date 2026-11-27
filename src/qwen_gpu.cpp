@@ -219,6 +219,7 @@ QwenGpu::QwenGpu(const std::string &dir, uint32_t max_ctx_)
     }
     top_out.reserve((size_t)kTopGroups * kTopMax);
     greedy_out.reserve(kMaxSteps);
+    gpu.check_budget("qwen gpu");
     M5E_LOG("qwen gpu: %d layers, max_ctx %u, mtp %s", c.layers, max_ctx, has_mtp ? "yes" : "no");
 }
 
