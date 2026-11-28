@@ -1,5 +1,8 @@
 #include <metal_stdlib>
+#include <metal_tensor>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 using namespace metal;
+using namespace mpp::tensor_ops;
 
 constant uint HD = 256;
 constant uint CHUNK = 256;
@@ -125,48 +128,70 @@ kernel void attn_combine(device const float *part [[buffer(0)]], device const fl
     out[h * HD + t] = acc / ll / (1.0f + exp(-gate));
 }
 
-constant uint PQ = 4;
-
-kernel void attn_prefill(device const float *q [[buffer(0)]], device const half *kcache [[buffer(1)]],
-                         device const half *vcache [[buffer(2)]], device const float *in [[buffer(3)]],
-                         device float *out [[buffer(4)]], constant AttnParams &p [[buffer(5)]],
-                         uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
-                         uint lane [[thread_index_in_simdgroup]]) {
-    const uint h = tg.x, kvh = h / (p.hq / p.hkv), r0 = tg.y * PQ * 4 + sg * PQ;
-    if (r0 >= p.rows) return;
-    const uint nr = min(PQ, p.rows - r0);
-    float qv[PQ][8], m[PQ], l[PQ], o[PQ][8];
-    for (uint j = 0; j < PQ; j++) {
-        const uint r = r0 + min(j, nr - 1);
-        for (uint d = 0; d < 8; d++) {
-            qv[j][d] = q[((ulong)r * p.hq + h) * HD + lane * 8 + d] * p.scale;
-            o[j][d] = 0;
+kernel void attn_prefill(device float *q [[buffer(0)]], device half *kcache [[buffer(1)]], device half *vcache [[buffer(2)]],
+                         device const float *in [[buffer(3)]], device float *out [[buffer(4)]], constant AttnParams &p [[buffer(5)]],
+                         uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    using ext = dextents<int32_t, 2>;
+    constexpr uint BQ = 32, BK = 32, TPR = 128 / BQ, CPT = BK / TPR;
+    threadgroup float ss[BQ * 33], ms[BQ], ls[BQ], cs[BQ];
+    threadgroup half ps[BQ * 40];
+    const uint h = tg.x, t0 = tg.y * BQ, kvh = h / (p.hq / p.hkv), n = min(BQ, p.rows - t0), pos_lo = p.pos + t0, pos_hi = pos_lo + n - 1;
+    if (tid < BQ) ms[tid] = -1e30f, ls[tid] = 0.0f;
+    tensor<device float, ext, tensor_inline> Q(q + h * HD, ext(HD, int(p.rows)), array<int, 2>{1, int(p.hq * HD)});
+    tensor<device half, ext, tensor_inline> K(kcache + (ulong)kvh * p.max_ctx * HD, ext(HD, int(p.max_ctx)), array<int, 2>{1, int(HD)});
+    tensor<device half, ext, tensor_inline> V(vcache + (ulong)kvh * p.max_ctx * HD, ext(HD, int(p.max_ctx)), array<int, 2>{1, int(HD)});
+    tensor<threadgroup half, ext, tensor_inline> P(ps, ext(int(BK), int(BQ)), array<int, 2>{1, 40});
+    constexpr auto d1 = matmul2d_descriptor(BQ, BK, HD, false, true, false, matmul2d_descriptor::mode::multiply);
+    constexpr auto d2 = matmul2d_descriptor(BQ, HD, BK, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<d1, execution_simdgroups<4>> op1;
+    matmul2d<d2, execution_simdgroups<4>> op2;
+    auto qa = Q.slice(0, t0);
+    auto v0 = V.slice(0, 0);
+    auto o = op2.template get_destination_cooperative_tensor<decltype(P), decltype(v0), float>();
+#pragma unroll
+    for (uint16_t i = 0; i < o.get_capacity(); ++i)
+        if (o.is_valid_element(i)) o[i] = 0;
+    for (uint kb = 0; kb <= pos_hi; kb += BK) {
+        auto kt = K.slice(0, kb);
+        auto sc = op1.template get_destination_cooperative_tensor<decltype(qa), decltype(kt), float>();
+        op1.run(qa, kt, sc);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+#pragma unroll
+        for (uint16_t i = 0; i < sc.get_capacity(); ++i) {
+            if (!sc.is_valid_element(i)) continue;
+            const auto idx = sc.get_multidimensional_index(i);
+            const uint c = idx[0], row = idx[1];
+            ss[row * 33 + c] = row >= n || kb + c > pos_lo + row ? -INFINITY : sc[i] * p.scale;
         }
-        m[j] = -INFINITY;
-        l[j] = 0;
-    }
-    const uint last = p.pos + r0 + nr - 1;
-    for (uint t = 0; t <= last; t++) {
-        ulong base = ((ulong)kvh * p.max_ctx + t) * HD + lane * 8;
-        half4 k0 = *(device const half4 *)(kcache + base), k1 = *(device const half4 *)(kcache + base + 4);
-        half4 v0 = *(device const half4 *)(vcache + base), v1 = *(device const half4 *)(vcache + base + 4);
-        float kf[8] = {k0.x, k0.y, k0.z, k0.w, k1.x, k1.y, k1.z, k1.w};
-        float vf[8] = {v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w};
-        for (uint j = 0; j < PQ; j++) {
-            if (t > p.pos + r0 + j) continue;
-            float s = 0;
-            for (uint d = 0; d < 8; d++) s += qv[j][d] * kf[d];
-            s = simd_sum(s);
-            float mn = max(m[j], s), corr = exp(m[j] - mn), w = exp(s - mn);
-            l[j] = l[j] * corr + w;
-            for (uint d = 0; d < 8; d++) o[j][d] = o[j][d] * corr + w * vf[d];
-            m[j] = mn;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        {
+            const uint row = tid / TPR, c0 = tid % TPR * CPT;
+            float v[CPT], mx = -INFINITY, sum = 0;
+            for (uint j = 0; j < CPT; j++) v[j] = ss[row * 33 + c0 + j], mx = max(mx, v[j]);
+            for (uint s = 1; s < TPR; s *= 2) mx = max(mx, simd_shuffle_xor(mx, s));
+            const float m = ms[row], mn = max(m, mx);
+            for (uint j = 0; j < CPT; j++) v[j] = exp(v[j] - mn), sum += v[j];
+            for (uint j = 0; j < CPT; j += 4) *(threadgroup half4 *)(ps + row * 40 + c0 + j) = half4(v[j], v[j + 1], v[j + 2], v[j + 3]);
+            for (uint s = 1; s < TPR; s *= 2) sum += simd_shuffle_xor(sum, s);
+            if (c0 == 0) {
+                const float c = exp(m - mn);
+                cs[row] = c, ls[row] = ls[row] * c + sum, ms[row] = mn;
+            }
         }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+#pragma unroll
+        for (uint16_t i = 0; i < o.get_capacity(); ++i)
+            if (o.is_valid_element(i)) o[i] *= cs[o.get_multidimensional_index(i)[1]];
+        auto vt = V.slice(0, kb);
+        op2.run(P, vt, o);
     }
-    for (uint j = 0; j < nr; j++) {
-        const uint r = r0 + j;
-        device const float *gate = in + (ulong)r * p.stride + h * 2 * HD + HD + lane * 8;
-        device float *dst = out + ((ulong)r * p.hq + h) * HD + lane * 8;
-        for (uint d = 0; d < 8; d++) dst[d] = o[j][d] / l[j] / (1.0f + exp(-gate[d]));
+#pragma unroll
+    for (uint16_t i = 0; i < o.get_capacity(); ++i) {
+        if (!o.is_valid_element(i)) continue;
+        const auto idx = o.get_multidimensional_index(i);
+        const uint col = idx[0], row = idx[1];
+        if (row >= n) continue;
+        const float g = in[(ulong)(t0 + row) * p.stride + h * 2 * HD + HD + col];
+        out[((ulong)(t0 + row) * p.hq + h) * HD + col] = o[i] / ls[row] / (1.0f + exp(-g));
     }
 }

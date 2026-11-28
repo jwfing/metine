@@ -532,7 +532,7 @@ double test_attn_prefill(Gpu &gpu, int prior, uint32_t M) {
     gpu.dispatch("attn_prep", Hq + Hkv, M, D, {in.addr + (uint64_t)prior * IN * 4, qn.addr, kn.addr, q.addr, kc.addr, vc.addr}, &p,
                  sizeof(p));
     gpu.barrier();
-    gpu.dispatch("attn_prefill", Hq, (M + 15) / 16, 128, {q.addr, kc.addr, vc.addr, in.addr + (uint64_t)prior * IN * 4, out.addr}, &p,
+    gpu.dispatch("attn_prefill", Hq, (M + 31) / 32, 128, {q.addr, kc.addr, vc.addr, in.addr + (uint64_t)prior * IN * 4, out.addr}, &p,
                  sizeof(p));
     gpu.end_and_wait();
     return max_rel_err((const float *)out.cpu, ref);

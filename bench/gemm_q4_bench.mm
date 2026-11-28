@@ -57,7 +57,7 @@ int main() {
             gpu.begin();
             gpu.dispatch("attn_prep", Hq + Hkv, M, D, {in.addr, nw.addr, nw.addr, q.addr, kc.addr, vc.addr}, &p, sizeof(p));
             gpu.barrier();
-            gpu.dispatch("attn_prefill", Hq, (M + 15) / 16, 128, {q.addr, kc.addr, vc.addr, in.addr, out.addr}, &p, sizeof(p));
+            gpu.dispatch("attn_prefill", Hq, (M + 31) / 32, 128, {q.addr, kc.addr, vc.addr, in.addr, out.addr}, &p, sizeof(p));
             best = std::min(best, gpu.end_and_wait());
         }
         printf("| from position 0 | %u | %.2f | %.3f |\n", M, best * 1e3, best * 16e3 / M);

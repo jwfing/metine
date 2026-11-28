@@ -58,8 +58,8 @@ metine tune -m models/inkling-2-mini-mtw
 |---|---|---|---|---|
 | Qwen 4-bit 解码 tg128 | 17.5 tok/s（257 GB/s，提交开销 0.19%） | 16.1（Q4_K_M） | 18.4 | 0.95 |
 | Qwen 4-bit 推测解码，代码提示（MTP k = 2） | 30.4 tok/s | | | 1.66 |
-| Qwen 4-bit 预填充 pp512 / pp2048 | 402 / 363 tok/s | 309 / 307 | 392 / 411 | 1.03 / 0.88 |
-| Qwen IQ3_S 解码 tg128 | 15.7 tok/s | 18.2 | | 0.87 |
+| Qwen 4-bit 预填充 pp512 / pp2048 | 416 / 391 tok/s | 309 / 307 | 392 / 411 | 1.06 / 0.95 |
+| Qwen IQ3_S 解码 tg128 | 15.4 tok/s | 18.2 | | 0.85 |
 | Inkling 解码 tg128 | 49.0 tok/s（提交开销 1.6%） | 35.3（IQ4_NL） | 不支持 | 1.39 |
 | Inkling DSpark 推测解码，代码提示（草稿长度 2） | 57.3 tok/s | | 不支持 | 1.62 |
 | Inkling 预填充 pp512 / pp2048 | 1020 / 1130 tok/s | 435 / 373 | 不支持 | 2.34 / 3.03 |
@@ -73,8 +73,8 @@ metine tune -m models/inkling-2-mini-mtw
 
 | 模型 | 引擎（推测方式） | 权重 | 短提示解码 tok/s | 长提示解码 tok/s | 长提示首 token |
 |---|---|---|---|---|---|
-| Qwen3.8-27B | metine（MTP 草稿长度 2） | MLX 4-bit 重排，15.4 GB | 25.9 | 26.9 | 11.1 s |
-| | metine（不推测解码） | 同上 | 16.9 | 17.2 | 11.9 s |
+| Qwen3.8-27B | metine（MTP 草稿长度 2） | MLX 4-bit 重排，15.4 GB | 26.0 | 26.3 | 9.2 s |
+| | metine（不推测解码） | 同上 | 16.9 | 17.3 | 9.8 s |
 | | oMLX（不推测解码） | MLX 4-bit，15 GB | 17.3 | 17.1 | 9.5 s |
 | | oMLX（MTP，外挂同一 MTP 头） | 同上 | 27.5 | 27.4 | 9.0 s |
 | | ollama（MTP，自适应最多 7） | nvfp4，18.2 GB | 34.8 | 42.7 | 9.7 s |
@@ -84,7 +84,7 @@ metine tune -m models/inkling-2-mini-mtw
 | | ollama（MTP） | nvfp4，20.2 GB | 24.4 | 42.0 | 6.9 s |
 
 - Inkling：各项最快的都是 metine（短提示不推测解码，长提示 DSpark）。短提示是 oMLX 的 1.55 倍、ollama 的 2.1 倍；长提示（DSpark）是 ollama 的 1.24 倍、oMLX 的 1.49 倍；首 token 与 oMLX 相近，约为 ollama 的一半。
-- Qwen：不推测解码与同样用 MTP 时 metine 与 oMLX 解码持平；ollama 的自适应 MTP 最快（短提示 1.34 倍、长提示 1.58 倍于 metine），但它用自己的聊天模板，输出内容不同。长提示首 token metine 最慢（预填充约 320 tok/s，MLX 约 375）。
+- Qwen：不推测解码与同样用 MTP 时 metine 与 oMLX 解码持平；ollama 的自适应 MTP 最快（短提示 1.34 倍、长提示 1.62 倍于 metine），但它用自己的聊天模板，输出内容不同。长提示首 token 三家相近（metine 9.2 s、oMLX 9.0–9.5 s、ollama 9.7 s）；metine 两行是 T10.1 注意力预填充改用 `matmul2d` 后重测的（原为 11.1 / 11.9 s）。
 - 各家权重格式不同，只比速度，未比输出质量。
 
 ## 其他芯片

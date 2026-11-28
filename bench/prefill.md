@@ -45,11 +45,11 @@
 内核：`src/kernels/attention.metal`。
 
 - `attn_prep` 加了 token 维（网格 y）：一次调度对一段 M 个 token 做 q/k 的 RMSNorm、RoPE（位置 pos + y），把 K、V 写进 fp16 缓存；输入行步长 `stride`。逐 token 解码时 y = 0，行为不变。
-- `attn_prefill`：线程组对应 (q 头, 16 行)，4 个 SIMD 组各管 4 行；每个 SIMD 组按位置顺序读 K、V 一次，给 4 行同时做在线 softmax（因果掩码：第 r 行只看位置 ≤ pos + r）；每个线程管 8 个维度。结果乘 sigmoid(gate) 直接写出，不经合并步骤。
+- `attn_prefill`（T10.1 起）：线程组对应 (q 头, 32 行)，按 32 个位置一块走 K、V：QKᵀ（32 × 32，K = 256）与 P·V（32 × 256）用 `matmul2d`（fp32 Q × fp16 K、fp16 P × fp16 V，fp32 累加），每块的因果掩码与在线 softmax 在线程组内存里做。结果乘 sigmoid(gate) 直接写出。T4.2 原版是标量内核：线程组对应 (q 头, 16 行)，每个 SIMD 组逐位置读 K、V，给 4 行做在线 softmax。
 
 ## 正确性
 
-`kernel_test`：CPU 参考 `attention_step` 逐 token 计算；`attn_prefill` 37 行（从位置 0 起）最大相对误差 3.3e-4，300 行（缓存里已有 290 个位置）4.1e-4，容差 2e-3（fp16 KV 缓存）。
+`kernel_test`：CPU 参考 `attention_step` 逐 token 计算；`attn_prefill` 37 行（从位置 0 起）最大相对误差 3.4e-4，300 行（缓存里已有 290 个位置）3.7e-4（原标量版 3.3e-4、4.1e-4），容差 2e-3（fp16 KV 缓存）。
 
 ## 速度
 
@@ -59,6 +59,8 @@
 |---|---|---|
 | 512 | 3.21 | 0.100 |
 | 2048 | 44.94 | 0.351 |
+| 512（T10.1 `matmul2d`） | 0.81 | 0.025 |
+| 2048（T10.1 `matmul2d`） | 8.31 | 0.065 |
 
 pp2048 目标 520 tok/s 对应每 token 1.92 ms，注意力占 0.35 ms。
 

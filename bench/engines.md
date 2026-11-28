@@ -28,6 +28,7 @@ metine 提交 f94be04，oMLX 0.8.3，ollama 0.40.17。
 - 不推测解码时 metine 与 oMLX 解码持平（约 17 tok/s）；同样用 MTP 时两者也接近（metine 25.9–26.9，oMLX 25.7–29.2）。
 - ollama 最快：短提示约为 metine 的 1.34 倍，长提示 1.58 倍。它的草稿长度自适应、最多 7 个，接受率 61–82%；metine 固定 2 个。另外它用自己的聊天模板（短提示 15 个 token，metine 与 oMLX 为 57 个），输出内容不同，短提示生成满 256 个，metine 与 oMLX 在第 151–153 个 token 结束。
 - 长提示首 token metine 最慢：11.1 s，oMLX 约 9.0–9.5 s，ollama 9.7 s。metine 的 Qwen 预填充（3543 个 token 约 320 tok/s）比 MLX 慢，与 README 中 pp2048 的 0.88 倍大致一致。
+- T10.1（全注意力预填充改用 `matmul2d`）后重测 metine：serve MTP 短提示 26.0 / 26.0、长提示 26.3 / 26.3 tok/s，长提示首 token 9.12 / 9.20 s；`run --spec 0` 长提示首 token 9.82 / 9.83 s、解码 17.3 tok/s。
 - oMLX MTP 每轮 2.12–2.25 个 token（接受 56–63%）。
 
 ### Inkling 2 Mini
