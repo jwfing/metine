@@ -73,18 +73,18 @@ metine tune -m models/inkling-2-mini-mtw
 
 | 模型 | 引擎（推测方式） | 权重 | 短提示解码 tok/s | 长提示解码 tok/s | 长提示首 token |
 |---|---|---|---|---|---|
-| Qwen3.8-27B | metine（MTP 草稿长度 2） | MLX 4-bit 重排，15.4 GB | 26.0 | 26.3 | 9.2 s |
+| Qwen3.8-27B | metine（MTP 草稿长度 2） | MLX 4-bit 重排，15.4 GB | 25.8 | 26.0 | 9.4 s |
 | | metine（不推测解码） | 同上 | 16.9 | 17.3 | 9.8 s |
 | | oMLX（不推测解码） | MLX 4-bit，15 GB | 17.3 | 17.1 | 9.5 s |
 | | oMLX（MTP，外挂同一 MTP 头） | 同上 | 27.5 | 27.4 | 9.0 s |
-| | ollama（MTP，自适应最多 7） | nvfp4，18.2 GB | 34.8 | 42.7 | 9.7 s |
+| | ollama（MTP，自适应最多 7） | nvfp4，18.2 GB | 33.9 | 39.4 | 9.8 s |
 | Inkling 2 Mini | metine（不推测解码） | 稠密 Q8_0 + 专家原生，17.5 GB | 51.2 | 48.4 | 3.2 s |
 | | metine（DSpark 草稿长度 2） | 同上 | 44.8 | 52.0 | 3.2 s |
 | | oMLX（MTP） | 稠密 bf16 + 专家原生，19 GB | 33.0 | 35.0 | 3.4 s |
 | | ollama（MTP） | nvfp4，20.2 GB | 24.4 | 42.0 | 6.9 s |
 
 - Inkling：各项最快的都是 metine（短提示不推测解码，长提示 DSpark）。短提示是 oMLX 的 1.55 倍、ollama 的 2.1 倍；长提示（DSpark）是 ollama 的 1.24 倍、oMLX 的 1.49 倍；首 token 与 oMLX 相近，约为 ollama 的一半。
-- Qwen：不推测解码与同样用 MTP 时 metine 与 oMLX 解码持平；ollama 的自适应 MTP 最快（短提示 1.34 倍、长提示 1.62 倍于 metine），但它用自己的聊天模板，输出内容不同。长提示首 token 三家相近（metine 9.2 s、oMLX 9.0–9.5 s、ollama 9.7 s）；metine 两行是 T10.1 注意力预填充改用 `matmul2d` 后重测的（原为 11.1 / 11.9 s）。
+- Qwen：不推测解码与同样用 MTP 时 metine 与 oMLX 解码持平；ollama 的自适应 MTP 最快（短提示 1.31 倍、长提示 1.51 倍于 metine），但它用自己的聊天模板，输出内容不同。长提示首 token 三家相近（metine 9.4 s、oMLX 9.0–9.5 s、ollama 9.8 s）。metine 与 ollama 两行是 T10.1、T10.3 后同一时段重测的，其余行为 11-27 首轮。
 - 各家权重格式不同，只比速度，未比输出质量。
 
 ## 其他芯片
