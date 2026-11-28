@@ -39,7 +39,7 @@ Inkling 的稠密矩阵转换时重量化为 Q8_0，专家保留原生字节（d
 ## 使用
 
 ```
-metine run -m models/qwen3.8-27b-mtw -p "写一个快速排序" [--no-think] [--temp 0] [-n 512] [--spec 2] [--prompt-cache FILE]
+metine run -m models/qwen3.8-27b-mtw -p "写一个快速排序" [--no-think] [--temp 0] [-n 512] [--spec 4] [--prompt-cache FILE]
 metine run -m models/inkling-2-mini-mtw -p "Explain RAID 5" [--effort low] [--temp 0] [--prompt-cache FILE]
 metine run -m models/inkling-2-mini-mtw -p "..." --temp 0 --dspark models/unsloth__Inkling-2-Mini-GGUF/dspark-Inkling-2-Mini-Q8_0.gguf [--spec 2]
 metine bench -m <mtw 目录> -p 512 -n 128
@@ -49,20 +49,20 @@ metine device
 metine tune -m models/inkling-2-mini-mtw
 ```
 
-- `run`：按模型的对话模板包装提示（`--raw` 跳过）。Qwen 有 MTP 头时默认 `--spec 2` 推测解码；`--prompt-cache` 保存或复用提示的模型状态：完全命中时首 token 约 0.05–0.1 s；命中后还剩新 token 时，Inkling 在 4 个新 token 时约 0.13–0.18 s，Qwen 剩 ≤ 8 个时约 0.15 s，更多时要先预填充剩余部分（Qwen 几十个 token 约 0.36 s，见 T4.5）。
+- `run`：按模型的对话模板包装提示（`--raw` 跳过）。Qwen 有 MTP 头时默认 `--spec 4` 推测解码；`--prompt-cache` 保存或复用提示的模型状态：完全命中时首 token 约 0.05–0.1 s；命中后还剩新 token 时，Inkling 在 4 个新 token 时约 0.13–0.18 s，Qwen 剩 ≤ 8 个时约 0.15 s，更多时要先预填充剩余部分（Qwen 几十个 token 约 0.36 s，见 T4.5）。
 - `serve`：OpenAI 兼容 `POST /v1/chat/completions`（流式 SSE、`reasoning_content` 单独字段、工具调用），`GET /v1/models`，`GET /health`；一次驻留一个模型，请求的 `model` 不同就切换（约 0.4–0.5 s）。见 [docs/server.md](./docs/server.md)。
 
 ## 性能（本机实测，`bench/regression.md`）
 
 | 指标 | metine | llama.cpp | MLX | 相对最快现有实现 |
 |---|---|---|---|---|
-| Qwen 4-bit 解码 tg128 | 17.4 tok/s（255 GB/s，提交开销 0.19%） | 16.1（Q4_K_M） | 18.4 | 0.95 |
-| Qwen 4-bit 推测解码，代码提示（MTP k = 2） | 29.3 tok/s | | | 1.60 |
-| Qwen 4-bit 预填充 pp512 / pp2048 | 455 / 419 tok/s | 309 / 307 | 392 / 411 | 1.16 / 1.02 |
-| Qwen IQ3_S 解码 tg128 | 15.0 tok/s | 18.2 | | 0.83 |
-| Inkling 解码 tg128 | 48.8 tok/s（提交开销 1.6%） | 35.3（IQ4_NL） | 不支持 | 1.38 |
-| Inkling DSpark 推测解码，代码提示（草稿长度 2） | 56.2 tok/s | | 不支持 | 1.59 |
-| Inkling 预填充 pp512 / pp2048 | 1013 / 1116 tok/s | 435 / 373 | 不支持 | 2.33 / 3.00 |
+| Qwen 4-bit 解码 tg128 | 17.3 tok/s（254 GB/s，提交开销 0.19%） | 16.1（Q4_K_M） | 18.4 | 0.95 |
+| Qwen 4-bit 推测解码，代码提示（MTP k = 4） | 39.8 tok/s | | | 2.17 |
+| Qwen 4-bit 预填充 pp512 / pp2048 | 458 / 448 tok/s | 309 / 307 | 392 / 411 | 1.17 / 1.09 |
+| Qwen IQ3_S 解码 tg128 | 15.5 tok/s | 18.2 | | 0.85 |
+| Inkling 解码 tg128 | 49.2 tok/s（提交开销 1.6%） | 35.3（IQ4_NL） | 不支持 | 1.39 |
+| Inkling DSpark 推测解码，代码提示（草稿长度 2） | 56.6 tok/s | | 不支持 | 1.60 |
+| Inkling 预填充 pp512 / pp2048 | 1007 / 1113 tok/s | 435 / 373 | 不支持 | 2.31 / 2.99 |
 | Inkling 短提示预填充 pp16 / pp48（专家阈值 4，T9.4） | 169 / 346 tok/s | | 不支持 | |
 
 `python bench/regression.py [--llama]` 重跑 metine 的全部基准（llama.cpp 只在加 `--llama` 时重跑，否则取 T0.9 的数；MLX 不重跑），写入 `bench/regression.md` 与 `.json`，与上次结果比较：吞吐下降超过 5% 或提交开销升高超过 1 个百分点时退出码为 1。
@@ -73,7 +73,7 @@ metine tune -m models/inkling-2-mini-mtw
 
 | 模型 | 引擎（推测方式） | 权重 | 短提示解码 tok/s | 长提示解码 tok/s | 长提示首 token |
 |---|---|---|---|---|---|
-| Qwen3.8-27B | metine（MTP 草稿长度 2） | MLX 4-bit 重排，15.4 GB | 25.8 | 26.1 | 8.3 s |
+| Qwen3.8-27B | metine（MTP 草稿长度 4） | MLX 4-bit 重排，15.4 GB | 29.0 | 28.7 | 8.4 s |
 | | metine（不推测解码） | 同上 | 16.9 | 17.3 | 9.8 s |
 | | oMLX（不推测解码） | MLX 4-bit，15 GB | 17.3 | 17.1 | 9.4 s |
 | | oMLX（MTP，外挂同一 MTP 头） | 同上 | 29.6 | 28.0 | 9.3 s |
@@ -84,7 +84,7 @@ metine tune -m models/inkling-2-mini-mtw
 | | ollama（MTP） | nvfp4，20.2 GB | 24.4 | 42.0 | 6.9 s |
 
 - Inkling：各项最快的都是 metine（短提示不推测解码，长提示 DSpark）。短提示是 oMLX 的 1.55 倍、ollama 的 2.1 倍；长提示（DSpark）是 ollama 的 1.24 倍、oMLX 的 1.49 倍；首 token 与 oMLX 相近，约为 ollama 的一半。
-- Qwen（2026-11-28 三家同一时段重测，metine 含 T10.1 注意力、T10.4 GEMM）：长提示首 token metine 最快（8.3 s，oMLX 9.3–9.4 s，ollama 9.6 s）。解码：不推测时 metine 与 oMLX 持平；同样的 MTP 头、每轮约 2.2 个 token 时 oMLX 快 7–15%；ollama 的自适应 MTP 最快（短提示 1.33 倍、长提示 1.70 倍于 metine），但它用自己的聊天模板，输出内容不同。“不推测解码”一行的 metine 仍是 11-27 T10.1 后的数据。
+- Qwen（2026-11-28 三家同一时段重测；metine 一行为随后 T10.6 后重测）：长提示首 token metine 最快（8.4 s，oMLX 9.3–9.4 s，ollama 9.6 s）。解码：不推测时 metine 与 oMLX 持平；MTP 草稿长度改为 4（T10.6）后 metine 与 oMLX 的 MTP 持平（29.0 / 28.7 对 29.6 / 28.0）；ollama 的自适应 MTP 最快（短提示 1.18 倍、长提示 1.54 倍于 metine），但它用自己的聊天模板，输出内容不同。“不推测解码”一行的 metine 仍是 11-27 T10.1 后的数据。
 - 各家权重格式不同，只比速度，未比输出质量。
 
 ## 其他芯片

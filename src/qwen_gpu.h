@@ -7,6 +7,8 @@
 #include <string>
 #include <vector>
 
+const uint32_t kMtpDraft = 4;
+
 struct QwenGpu {
     QwenConfig cfg;
     WeightFile wf;

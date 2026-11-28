@@ -269,7 +269,7 @@ int cmd_run(int argc, char **argv) {
     model.warmup();
     Sampler sampler(sp);
     const bool greedy = sp.temperature == 0, gpu_top = !greedy && sp.top_k >= 1 && sp.top_k <= 32;
-    const int spec_k = (int)integer(a, "--spec", model.has_mtp ? "2" : "0", 0, 7);
+    const int spec_k = (int)integer(a, "--spec", model.has_mtp ? std::to_string(kMtpDraft) : "0", 0, 7);
     if (spec_k && !model.has_mtp) METINE_FAIL("--spec needs a model with mtp weights (metine convert with the MTP directory)");
     const bool spec_fast = spec_k && greedy && sp.presence_penalty == 0 && sp.repetition_penalty == 1;
     if (prompt.size() + (size_t)n_max + 2 * (size_t)spec_k > model.max_ctx)

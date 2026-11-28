@@ -177,6 +177,7 @@
   - int4 分块量化（块长 32）在任何尺寸都不上 ANE（`MLComputePlan` 显示全在 CPU）；fp16、int8 按通道上 ANE，1024 × 1024 这种小矩阵仍在 CPU。
   - int8 按通道：1 / 4 / 8 个 token 都是 13.8 ms（约 104 GB/s）；4-bit 调色板（uniform，每 16 通道一组）：1 / 8 个 token 都是 10.8 ms。耗时不随 token 数变，但同样的权重 metine GPU 单 token 约 3.2 ms、8 个 token 约 13 ms（按 T10.2 的验证成本推算）。
   - 按 Qwen MTP 每轮最多约 3.3–3.7 个 token 估算，ANE 每 token 约为 GPU（k = 2）的 1.4 倍，且 DeltaNet 的逐 token 递归与回滚不适合 ANE。功耗未测。
+- [x] T10.6 批量验证改用矩阵单元（T10.2 中“权重先解成 half 再用 `matmul2d`”的路线）：nb ≥ 4 时 `half_rows` 把输入行（需要时先 RMSNorm）转成 half，每 8 个值按 0,4,1,5,2,6,3,7 排列；`verify_h4` 每个线程组 32 行、K 每段 64：4-bit 权重用 half2 一次解两个半字节、乘尺度加偏置后写进线程组内存（双缓冲），`matmul2d`（16 × 32 × 64，half × half，fp32 累加）跨整个 K 连续累加，最后一次写出（无逐组尾处理）；SwiGLU 模式先写 gate|up 再逐行激活。nb ≤ 3 仍用 fp32 批量 GEMV。`verify_bench` nb = 4–8：107 / 125 / 148 / 197 / 235 → 86 / 87 / 88 / 89 / 91 ms。与逐 token 的 logits 最大差 1.6e-3（原 1.9e-4），`check_spec.py` k = 2–5 128/128、k = 4 256/256 一致。MTP 默认草稿长度 2 → 4（`run`、`serve`）：代码提示 29.3 → 39.8 tok/s（`bench/regression.md`）；端到端短 / 长提示 25.8 / 26.1 → 29.0 / 28.7 tok/s（bench/engines.md）。输入转 half 时截断到 ±65504（超出 half 范围的激活会被截断，int8 预填充按行缩放没有这个问题）。试过：fp32 输入 172 ms（`matmul2d` fp32 慢）；64 × 64 块 172 ms、64 × 64 半精度 92–105 ms（线程组内存大，每核并发少）；2 个 SIMD 组更慢。
 
 ## 以后再说
 

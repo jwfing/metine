@@ -15,7 +15,7 @@ const uint32_t kChunk = 256;
 const uint32_t kTopGroups = 128;
 const uint32_t kTopMax = 32;
 const uint32_t kMaxSteps = 256;
-const uint32_t kMaxBatch = 8;
+const uint32_t kMaxBatch = 8, kVerifyMin = 4;
 const uint32_t kPrefillMax = 1024;
 
 struct QuantParams {
@@ -31,6 +31,12 @@ struct GemmParams {
 struct GemvParams {
     uint32_t rows, k;
     float eps;
+};
+
+struct RmsRowsParams {
+    uint32_t k;
+    float eps;
+    uint32_t norm;
 };
 
 struct DeltaNetParams {
@@ -278,6 +284,21 @@ void QwenGpu::encode_embed(uint32_t slot, uint64_t out) {
 void QwenGpu::gemv_batch(const char *mode, const QMat &m, uint64_t in, uint64_t out, const Tensor *norm, uint32_t nb) {
     if (nb == 1) return gemv(mode, m, in, out, norm);
     if (!m.sb) METINE_FAIL("qwen gpu: batched forward needs the MLX 4-bit model (%s is %s)", m.w->name.c_str(), m.type.c_str());
+    if (tensor && nb >= kVerifyMin) {
+        if (m.k % 64) METINE_FAIL("qwen gpu: batched forward needs k divisible by 64 (%s has %u)", m.w->name.c_str(), m.k);
+        const bool swiglu = !strcmp(mode, "swiglu_norm");
+        RmsRowsParams rp{m.k, cfg.eps, norm != nullptr};
+        gpu.dispatch("half_rows", nb, 1, 256, {in, norm ? gpu.addr(*norm) : in, pf_a.addr}, &rp, sizeof(rp));
+        gpu.barrier();
+        const uint64_t a = pf_a.addr;
+        GemmParams vp{(int32_t)nb, (int32_t)m.rows, (int32_t)m.k, !strcmp(mode, "add")};
+        gpu.dispatch("verify_h4", (m.rows + 31) / 32, 1, 128, {a, gpu.addr(*m.w), gpu.addr(*m.sb), swiglu ? pf_ffn.addr : out}, &vp, sizeof(vp));
+        if (!swiglu) return;
+        gpu.barrier();
+        const uint32_t n = m.rows / 2;
+        gpu.dispatch("swiglu_rows", (n + 255) / 256, nb, 256, {pf_ffn.addr, out}, &n, sizeof(n));
+        return;
+    }
     std::string kernel = "gemv_q4_batch" + std::to_string(nb) + "_" + (*mode ? mode : "store");
     GemvParams p{!strcmp(mode, "swiglu_norm") ? m.rows / 2 : m.rows, m.k, cfg.eps};
     uint32_t per_group = nb == 4 ? 4 : 8, groups = (p.rows + per_group - 1) / per_group;

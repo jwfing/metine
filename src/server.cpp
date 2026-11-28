@@ -205,7 +205,7 @@ void chat(int fd, Engine &e, const Json &req, const std::map<std::string, std::s
     const int64_t mt_v = mt && mt->kind != Json::Null ? mt->as_int() : 2048;
     if (mt_v < 1 || mt_v > (int64_t)e.ctx) throw std::runtime_error("max_tokens must be between 1 and the context " + std::to_string(e.ctx));
     const int max_tokens = (int)mt_v;
-    if (prompt.size() + (size_t)max_tokens + 5 > e.ctx)
+    if (prompt.size() + (size_t)max_tokens + 2 * kMtpDraft + 1 > e.ctx)
         throw std::runtime_error("prompt (" + std::to_string(prompt.size()) + " tokens) plus max_tokens exceeds the context " + std::to_string(e.ctx));
     SamplerParams sp;
     sp.temperature = (float)opt_num(req, "temperature", e.inkling || thinking ? 1.0 : 0.7);
@@ -355,7 +355,7 @@ void chat(int fd, Engine &e, const Json &req, const std::map<std::string, std::s
             tokid = greedy ? next : sampler.sample(e.ink->read_logits());
         } else if (spec) {
             if (pending.empty() && spec_in.empty()) {
-                spec_in = e.qwen->greedy_draft(last, 2);
+                spec_in = e.qwen->greedy_draft(last, kMtpDraft);
                 pending.assign(1, spec_in[0]);
             } else if (pending.empty()) {
                 const QwenGpu::SpecResult &r = e.qwen->spec_step(spec_in);

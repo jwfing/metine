@@ -205,3 +205,18 @@ DFlash 重估（每次验证的产出取 T3.5 在 llama.cpp 上测的 DFlash2 7 
 - 若验证改走 GEMM（8 行按不超过 16 行一块的 154 ms 估，不含 8 行的 lm_head 与逐位置状态保存，偏乐观）：约 6.1 / 0.168 s ≈ 36 tok/s，高于 MTP。
 
 结论：DFlash 只有在验证改用矩阵单元后才可能更快，而 DFlash 草稿模型（5 层块扩散，读主模型第 6/20/34/48/62 层输入（GGUF `dflash.target_layers`））与矩阵单元验证（逐行 logits、按位置的 DeltaNet 回滚）都没有实现。保留 MTP k = 2；T4.6 标 [!]（PRD 6.1 修订后按现有验证路径复核为 [x]，DFlash 加矩阵单元验证移到 M8 T8.2）。
+
+# 批量验证改用矩阵单元（T10.6）
+
+`QwenGpu::gemv_batch` 在有 `matmul2d` 且 nb ≥ 4 时：`half_rows`（每行一个线程组，可选 RMSNorm × 权重，输出 half，每 8 个值按 0,4,1,5,2,6,3,7 排列）→ `verify_h4`（`src/kernels/verify.metal`）：每个线程组 32 行、128 线程，K 每段 64；每个线程读 2 个权重字，`(v >> 4e) & 0x000F000F | 0x64006400` 得到两个 half（半字节 e、e + 4），减 1024 后乘尺度加偏置（half2），写进线程组内存，双缓冲、每段一次屏障；`matmul2d`（16 × 32 × 64，half × half，`multiply_accumulate`）跨整个 K 累加，最后一次写出。SwiGLU 模式先把 gate|up 写进 `pf_ffn` 再用 `swiglu_rows`。nb ≤ 3 仍用 T3.2 的 fp32 批量 GEMV（更快：65 / 79 ms）。
+
+`build/verify_bench`（位置 64，12 次取最小）：
+
+| nb | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 |
+|---|---|---|---|---|---|---|---|---|
+| T3.2 批量 GEMV | 56 | 65 | 79 | 107 | 125 | 148 | 197 | 235 |
+| T10.6 | 56 | 65 | 79 | 86 | 87 | 88 | 89 | 91 |
+
+- 精度：`batch_test` 与逐 token 相比 logits 最大差 1.0e-3 – 1.6e-3（T3.2 为 1.9e-4），argmax 一致；`check_spec.py` k = 2、3、4、5 各 128 个 token、k = 4 256 个 token 与非推测输出一致。
+- 拆分：去掉 `matmul2d` 约 70 ms（读权重与解码），去掉解码约 152 ms（fp32 输入时）；输入改 half 后 `matmul2d` 不再是瓶颈。fp32 输入 172 ms；64 × 64 块（18 KB 线程组内存）92–105 ms，32 × 64（9 KB）86–93 ms，每核能并发的线程组数影响大；2 个 SIMD 组更慢。
+- 草稿长度扫描（`metine run --temp 0 -n 256 --spec k`，短提示 "Why does ice float?" / 3543 token 长提示）：k = 2 24.9 / 24.5，3 26.4 / 27.4，4 29.3 / 28.9，5 28.0 / 30.1，7 25.8 / 29.2 tok/s。默认改为 4；代码提示（回归基准）29.3 → 39.8 tok/s。

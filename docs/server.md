@@ -21,7 +21,7 @@ metine serve --models inkling=models/inkling-2-mini-mtw,qwen=models/qwen3.8-27b-
 
 思考与正文的切分按特殊 token：Qwen 的 `<think>` / `</think>`（模板以 `<think>\n` 结尾，所以开始时处于思考段），Inkling 的 `<|content_thinking|>` / `<|content_text|>`；其它特殊 token（`<|message_model|>`、`<|end_message|>` 等）不输出。正文开头的换行去掉。
 
-生成路径：Inkling 预填充除最后一个 token 外的提示，再逐 token 解码（贪心用 GPU argmax 并在 GPU 上施加惩罚，否则 CPU 抽样）。Qwen 预填充同样处理；贪心且无惩罚时用 MTP 推测解码（k = 2，同 `metine run` 的快速路径：预填充时同时填 MTP 层的 KV），其余贪心按 16 个一批，采样用 CPU。
+生成路径：Inkling 预填充除最后一个 token 外的提示，再逐 token 解码（贪心用 GPU argmax 并在 GPU 上施加惩罚，否则 CPU 抽样）。Qwen 预填充同样处理；贪心且无惩罚时用 MTP 推测解码（k = 4，T10.6 起；同 `metine run` 的快速路径：预填充时同时填 MTP 层的 KV），其余贪心按 16 个一批，采样用 CPU。
 
 ## 错误
 
