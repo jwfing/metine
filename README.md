@@ -112,13 +112,35 @@ Mac mini M5 Pro, 48 GB. From [bench/regression.md](bench/regression.md) (2026-11
 
 Submit and sync overhead per token is 0.18% (Qwen) and 1.6% (Inkling) of decode time. Speculative rows are compared against the fastest non-speculative decode.
 
-End-to-end through each engine's OpenAI-compatible streaming API, Qwen3.8-27B, `temperature=0`, 256 tokens, long prompt of about 3,500 tokens (2026-11-28, [docs/performance.md](docs/performance.md)):
+### End-to-end: mINF vs. ollama vs. oMLX
 
-- mINF (MTP, adaptive drafts): 29.2 tok/s short prompt, 31.5 tok/s long prompt, 8.3 s time to first token on the long prompt.
-- oMLX 0.8.3 with the same MTP head: 29.6 / 27.8 tok/s, about 9.5 s. mINF ties on the short prompt and is 13% faster on the long one, with the fastest first token of the three.
-- ollama 0.40.17 (nvfp4, its own adaptive MTP): 34.7 / 36.4 tok/s, 9.8 s, about 1.2x mINF's decode speed. It uses a different chat template and different weights; only speed was compared.
+One client drives each engine's OpenAI-compatible streaming API (`temperature=0`, 256 output tokens). Short prompt: "Why does ice float?"; long prompt: a document of about 3,300–3,500 tokens plus a summary request. Decode rates are averages of 2 runs; time to first token (TTFT) is for the long prompt. Only one engine runs at a time. ollama 0.40.17, oMLX 0.8.3.
 
-Methodology, Inkling results and more detail: [docs/performance.md](docs/performance.md).
+**Qwen3.8-27B** (2026-11-28)
+
+| Engine (speculation) | Weights | Short decode | Long decode | Long TTFT |
+|---|---|---|---|---|
+| mINF (MTP, adaptive ≤ 7) | mtw (MLX 4-bit), 15.4 GB | 29.2 tok/s | 31.5 tok/s | **8.3 s** |
+| ollama (MTP, adaptive ≤ 7) | nvfp4, 18.2 GB | **34.7 tok/s** | **36.4 tok/s** | 9.8 s |
+| oMLX (MTP, same MTP head as mINF) | MLX 4-bit, 15 GB | 29.6 tok/s | 27.8 tok/s | 9.5 s |
+| oMLX (none) | MLX 4-bit, 15 GB | 17.3 tok/s | 17.1 tok/s | 9.5 s |
+
+mINF has the fastest first token, ties oMLX on short-prompt decode and is 13% faster on the long prompt. ollama decodes about 1.2× faster; its long-prompt rate varies between runs (35–47 tok/s) with its adaptive draft depth.
+
+**Inkling 2 Mini** (2026-11-27)
+
+| Engine (speculation) | Weights | Short decode | Long decode | Long TTFT |
+|---|---|---|---|---|
+| mINF (none) | Q8_0 dense + native NVFP4 / MXFP8 experts, 17.5 GB | **51.2 tok/s** | 48.4 tok/s | **3.2 s** |
+| mINF (DSpark, draft 2)¹ | same | 44.8 tok/s | **52.0 tok/s** | 3.2 s |
+| ollama (MTP) | nvfp4, 20.2 GB | 24.4 tok/s | 42.0 tok/s | 6.9 s |
+| oMLX (MTP) | bf16 dense + native experts, 19 GB | 33.0 tok/s | 35.0 tok/s | 3.4 s |
+
+¹ `minf run --dspark ... --spec 2`, timed from its log; `minf serve` does not run DSpark.
+
+mINF leads every column: 1.55× oMLX and 2.1× ollama on short-prompt decode, 1.24× ollama on the long prompt with DSpark, and about half of ollama's TTFT.
+
+The engines use different weight formats, and ollama uses its own chat template, so only speed is compared, not output quality. Method, caveats and the full numbers: [docs/performance.md](docs/performance.md).
 
 ## Documentation
 
