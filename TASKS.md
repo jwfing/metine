@@ -10,7 +10,7 @@
 
 查不到资料时取的默认做法。
 
-- A1 远端仓库：本地仓库无 remote。创建 GitHub 私有仓库 `metal-reference` 作为 push 目标。
+- A1 远端仓库：本地仓库无 remote。创建 GitHub 私有仓库 `metal-reference` 作为 push 目标（2026-11-27 改名 `metine`）。
 - A2 着色器编译：Xcode 已安装，构建时用 `xcrun metal` 离线编译 metallib，不做运行时编译。
 - A3 Qwen 主权重：`mlx-community/Qwen3.8-27B-4bit`（affine 4-bit，组 64，每 token 读 14.42 GB）；MTP 草稿用 `mlx-community/Qwen3.8-27B-MTP-4bit`。T0.9 实测后改定：GGUF Q4_K_M（`lmstudio-community`，每 token 15.82 GB）达不到 MLX 基线，只作 llama.cpp 基线与对照。
 - A4 Inkling 权重：`ggml-org/Inkling-2-Mini-GGUF` 的 IQ4_NL 作为对照与退路；官方 safetensors 作为原生 NVFP4 路径。
