@@ -66,6 +66,21 @@ metine 提交 fdabe6e（T10.1 注意力预填充改用 `matmul2d`、T10.3 预填
 - 解码：ollama 短提示 1.31 倍、长提示 1.51 倍于 metine。ollama 日志：短提示每轮平均起草 2.1 个、接受 1.4–1.5 个（每轮约 2.45 个 token），长提示每轮起草 2.6–4.6 个、接受 2.3–2.7 个（每轮约 3.3–3.7 个 token）；metine 固定起草 2 个，每轮约 2.2 个 token。
 - 按每轮 token 数与速度推算每轮耗时：ollama 短提示约 74 ms（起草约 2 个），长提示约 93 ms（起草约 4.6 个）；metine 起草 2 个、验证 3 个约 86 ms，验证 6 个约 150 ms（T10.2）。差距主要在验证多个 token 的成本随个数增长更慢，其次是聊天模板不同带来的接受率差异（ollama 短提示 15 个 token，metine 57 个）。
 
+## 2026-11-28（二）：Qwen3.8-27B，metine、oMLX、ollama 重测
+
+metine 提交 18e0ff2（T10.4 GEMM 改写之后），oMLX 0.8.3（隔离实例，模型同 11-27），ollama 0.40.17（`qwen3.8:27b`，nvfp4）。依次测 metine、oMLX 不推测、oMLX MTP、ollama，每次只运行一个引擎。
+
+| 配置 | 短提示解码 (tok/s) | 长提示解码 (tok/s) | 长提示首 token (s) |
+|---|---|---|---|
+| metine serve，MTP 草稿长度 2 | 25.8 / 25.8 | 26.1 / 26.1 | 8.29 / 8.29 |
+| oMLX，不推测 | 17.2 / 17.3 | 17.1 / 17.1 | 9.24 / 9.50 |
+| oMLX，MTP（外挂同一 MTP 头） | 29.5 / 29.6 | 27.8 / 28.1 | 9.11 / 9.55 |
+| ollama，MTP | 32.8 / 35.7 | 41.7 / 47.0 | 9.57 |
+
+- 首 token：metine 8.29 s，比 11-27 首轮（11.1 s）快 25%，现在三家最快。
+- oMLX MTP 每轮 2.12–2.25 个 token（接受 56–63%），与 metine 相近，但解码快 7–15%：同样每轮验证 3 个 token，oMLX 每轮更便宜；另外 oMLX 成批推送 token（256 个约 53 次），数字略偏高。
+- ollama 长提示第二次（提示词命中缓存）每轮起草 6.2 个、接受 3.65 个，解码 47.0；第一次起草 2.9 个、接受 2.5 个，41.7。短提示每轮约 2.45 个 token。按两次平均，短提示 1.33 倍、长提示 1.70 倍于 metine。
+
 ## 2026-11-24/25：Inkling，含 Atomic Engine
 
 Atomic Engine、ollama、oMLX 来自 Atomic Engine 仓库 `.work/engine-compare` 的测试，metine 按同一测法补测（提交 9285dd8 之后）。客户端与提示词同上；oMLX 与 ollama 第二次复用提示词缓存，首 token 只列第一次。
