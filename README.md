@@ -67,6 +67,26 @@ metine tune -m models/inkling-2-mini-mtw
 
 `python bench/regression.py [--llama]` 重跑 metine 的全部基准（llama.cpp 只在加 `--llama` 时重跑，否则取 T0.9 的数；MLX 不重跑），写入 `bench/regression.md` 与 `.json`，与上次结果比较：吞吐下降超过 5% 或提交开销升高超过 1 个百分点时退出码为 1。
 
+## 与 ollama、oMLX 端到端对比（2026-11-27，`bench/engines.md`）
+
+同一客户端走各家 OpenAI 兼容流式接口，`temperature=0`、`max_tokens=256`；短提示 "Why does ice float?"，长提示约 3300–3500 个 token。数字为两次平均（首 token 不计 ollama 的缓存命中）。oMLX 0.8.3，ollama 0.40.17。
+
+| 模型 | 引擎（推测方式） | 权重 | 短提示解码 tok/s | 长提示解码 tok/s | 长提示首 token |
+|---|---|---|---|---|---|
+| Qwen3.8-27B | metine（MTP 草稿长度 2） | MLX 4-bit 重排，15.4 GB | 25.9 | 26.9 | 11.1 s |
+| | metine（不推测） | 同上 | 16.9 | 17.2 | 11.9 s |
+| | oMLX（不推测） | MLX 4-bit，15 GB | 17.3 | 17.1 | 9.5 s |
+| | oMLX（MTP，外挂同一 MTP 头） | 同上 | 27.5 | 27.4 | 9.0 s |
+| | ollama（MTP，自适应最多 7） | nvfp4，18.2 GB | 34.8 | 42.7 | 9.7 s |
+| Inkling 2 Mini | metine（不推测） | 稠密 Q8_0 + 专家原生，17.5 GB | 51.2 | 48.4 | 3.2 s |
+| | metine（DSpark 草稿长度 2） | 同上 | 44.8 | 52.0 | 3.2 s |
+| | oMLX（MTP） | 稠密 bf16 + 专家原生，19 GB | 33.0 | 35.0 | 3.4 s |
+| | ollama（MTP） | nvfp4，20.2 GB | 24.4 | 42.0 | 6.9 s |
+
+- Inkling：各项最快的都是 metine（短提示不推测，长提示 DSpark）。短提示是 oMLX 的 1.55 倍、ollama 的 2.1 倍；长提示（DSpark）是 ollama 的 1.24 倍、oMLX 的 1.49 倍；首 token 与 oMLX 相近，约为 ollama 的一半。
+- Qwen：不推测与同样用 MTP 时 metine 与 oMLX 解码持平；ollama 的自适应 MTP 最快（短提示 1.34 倍、长提示 1.58 倍于 metine），但它用自己的聊天模板，输出内容不同。长提示首 token metine 最慢（预填充约 320 tok/s，MLX 约 375）。
+- 各家权重格式不同，只比速度，未比输出质量。
+
 ## 其他芯片
 
 - M4、M4 Pro、M5 等有 Metal 4 的芯片复用同一套内核，只在本机（M5 Pro）实测过；其他芯片能否跑满、参数是否最优未验证。构建用了 `-mcpu=native`，请在目标机器上自己构建。
