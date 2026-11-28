@@ -15,7 +15,7 @@ struct Parser {
     std::string_view t;
     size_t p = 0;
 
-    [[noreturn]] void fail(const char *what) const { METINE_FAIL("json: %s at offset %zu", what, p); }
+    [[noreturn]] void fail(const char *what) const { MINF_FAIL("json: %s at offset %zu", what, p); }
 
     void ws() {
         while (p < t.size() && (t[p] == ' ' || t[p] == '\n' || t[p] == '\r' || t[p] == '\t')) p++;
@@ -196,22 +196,22 @@ const Json *Json::find(std::string_view key) const {
 
 const Json &Json::at(std::string_view key) const {
     const Json *v = find(key);
-    if (!v) METINE_FAIL("json: missing key '%.*s'", (int)key.size(), key.data());
+    if (!v) MINF_FAIL("json: missing key '%.*s'", (int)key.size(), key.data());
     return *v;
 }
 
 int64_t Json::as_int() const {
-    if (kind != Number || !is_int) METINE_FAIL("json: value is not an integer");
+    if (kind != Number || !is_int) MINF_FAIL("json: value is not an integer");
     return i;
 }
 
 double Json::as_double() const {
-    if (kind != Number) METINE_FAIL("json: value is not a number");
+    if (kind != Number) MINF_FAIL("json: value is not a number");
     return d;
 }
 
 const std::string &Json::as_string() const {
-    if (kind != String) METINE_FAIL("json: value is not a string");
+    if (kind != String) MINF_FAIL("json: value is not a string");
     return s;
 }
 
@@ -225,7 +225,7 @@ Json json_parse(std::string_view text) {
 
 Json json_parse_file(const std::string &path) {
     std::ifstream f(path, std::ios::binary);
-    if (!f) METINE_FAIL("cannot open %s", path.c_str());
+    if (!f) MINF_FAIL("cannot open %s", path.c_str());
     std::stringstream ss;
     ss << f.rdbuf();
     return json_parse(ss.str());
@@ -293,5 +293,5 @@ std::string json_dump(const Json &j, bool compact, bool sort_keys) {
         return o + "}";
     }
     }
-    METINE_FAIL("json: bad kind");
+    MINF_FAIL("json: bad kind");
 }

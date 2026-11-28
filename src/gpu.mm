@@ -28,7 +28,7 @@ void *keep(id o) { return (__bridge_retained void *)o; }
 uint32_t gpu_cores() {
     io_iterator_t it = 0;
     if (IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("AGXAccelerator"), &it) != KERN_SUCCESS)
-        METINE_FAIL("gpu: no AGXAccelerator in the IO registry");
+        MINF_FAIL("gpu: no AGXAccelerator in the IO registry");
     uint32_t cores = 0;
     for (io_object_t s; (s = IOIteratorNext(it));) {
         CFTypeRef v = IORegistryEntryCreateCFProperty(s, CFSTR("gpu-core-count"), kCFAllocatorDefault, 0);
@@ -37,32 +37,32 @@ uint32_t gpu_cores() {
         IOObjectRelease(s);
     }
     IOObjectRelease(it);
-    if (!cores) METINE_FAIL("gpu: gpu-core-count not found in the IO registry");
+    if (!cores) MINF_FAIL("gpu: gpu-core-count not found in the IO registry");
     return cores;
 }
 
 Device probe(id<MTLDevice> d) {
-    if (![d supportsFamily:MTLGPUFamilyMetal4]) METINE_FAIL("gpu: %s does not support Metal 4", d.name.UTF8String);
+    if (![d supportsFamily:MTLGPUFamilyMetal4]) MINF_FAIL("gpu: %s does not support Metal 4", d.name.UTF8String);
     Device v;
     v.name = d.name.UTF8String;
     for (auto [f, n] : {std::pair{MTLGPUFamilyApple7, 7u}, {MTLGPUFamilyApple8, 8u}, {MTLGPUFamilyApple9, 9u}, {MTLGPUFamilyApple10, 10u}})
         if ([d supportsFamily:f]) v.family = n;
-    if (!v.family) METINE_FAIL("gpu: %s is not an Apple7+ GPU", d.name.UTF8String);
+    if (!v.family) MINF_FAIL("gpu: %s is not an Apple7+ GPU", d.name.UTF8String);
     v.neural = v.family >= 10;
     v.cores = gpu_cores();
     v.memory = NSProcessInfo.processInfo.physicalMemory;
     v.working_set = d.recommendedMaxWorkingSetSize;
-    if (const char *e = getenv("METINE_NO_TENSOR")) {
-        if (strcmp(e, "1")) METINE_FAIL("gpu: METINE_NO_TENSOR must be 1, got '%s'", e);
+    if (const char *e = getenv("MINF_NO_TENSOR")) {
+        if (strcmp(e, "1")) MINF_FAIL("gpu: MINF_NO_TENSOR must be 1, got '%s'", e);
         v.tensor = false;
-        v.overrides += " METINE_NO_TENSOR=1";
+        v.overrides += " MINF_NO_TENSOR=1";
     }
-    if (const char *e = getenv("METINE_WORKING_SET_GB")) {
+    if (const char *e = getenv("MINF_WORKING_SET_GB")) {
         char *end = nullptr;
         const double gb = strtod(e, &end);
-        if (end == e || *end || strspn(e, "0123456789.") != strlen(e) || !(gb > 0) || gb * 1e9 > v.memory) METINE_FAIL("gpu: bad METINE_WORKING_SET_GB '%s'", e);
+        if (end == e || *end || strspn(e, "0123456789.") != strlen(e) || !(gb > 0) || gb * 1e9 > v.memory) MINF_FAIL("gpu: bad MINF_WORKING_SET_GB '%s'", e);
         v.working_set = (uint64_t)(gb * 1e9);
-        v.overrides += std::string(" METINE_WORKING_SET_GB=") + e;
+        v.overrides += std::string(" MINF_WORKING_SET_GB=") + e;
     }
     return v;
 }
@@ -79,7 +79,7 @@ std::string Device::describe() const {
 Gpu::Gpu(const std::string &metallib) {
     @autoreleasepool {
         id<MTLDevice> d = MTLCreateSystemDefaultDevice();
-        if (!d) METINE_FAIL("gpu: no Metal device");
+        if (!d) MINF_FAIL("gpu: no Metal device");
         device = probe(d);
         dev = keep(d);
         queue = keep([d newMTL4CommandQueue]);
@@ -89,16 +89,16 @@ Gpu::Gpu(const std::string &metallib) {
         MTL4ArgumentTableDescriptor *atd = [MTL4ArgumentTableDescriptor new];
         atd.maxBufferBindCount = kMaxBindings;
         table = keep([d newArgumentTableWithDescriptor:atd error:&err]);
-        if (!table) METINE_FAIL("gpu: argument table: %s", err.localizedDescription.UTF8String);
+        if (!table) MINF_FAIL("gpu: argument table: %s", err.localizedDescription.UTF8String);
         residency = keep([d newResidencySetWithDescriptor:[MTLResidencySetDescriptor new] error:&err]);
-        if (!residency) METINE_FAIL("gpu: residency set: %s", err.localizedDescription.UTF8String);
+        if (!residency) MINF_FAIL("gpu: residency set: %s", err.localizedDescription.UTF8String);
         event = keep([d newSharedEvent]);
-        if (!queue || !alloc || !cb || !event) METINE_FAIL("gpu: Metal 4 queue setup failed");
+        if (!queue || !alloc || !cb || !event) MINF_FAIL("gpu: Metal 4 queue setup failed");
         [QUEUE addResidencySet:RS];
         lib = keep([d newLibraryWithURL:[NSURL fileURLWithPath:@(metallib.c_str())] error:&err]);
-        if (!lib) METINE_FAIL("gpu: load %s: %s", metallib.c_str(), err.localizedDescription.UTF8String);
+        if (!lib) MINF_FAIL("gpu: load %s: %s", metallib.c_str(), err.localizedDescription.UTF8String);
         consts = alloc_buffer(kConstsBytes);
-        METINE_LOG("gpu: %s; metallib %s", device.describe().c_str(), metallib.c_str());
+        MINF_LOG("gpu: %s; metallib %s", device.describe().c_str(), metallib.c_str());
     }
 }
 
@@ -116,12 +116,12 @@ void *Gpu::pipeline(const std::string &kernel, bool must) {
     auto it = pipelines.find(kernel);
     if (it != pipelines.end()) return it->second;
     id<MTLFunction> fn = [(__bridge id<MTLLibrary>)lib newFunctionWithName:@(kernel.c_str())];
-    if (!fn) METINE_FAIL("gpu: kernel %s not in metallib", kernel.c_str());
+    if (!fn) MINF_FAIL("gpu: kernel %s not in metallib", kernel.c_str());
     NSError *err = nil;
     id<MTLComputePipelineState> p = [DEV newComputePipelineStateWithFunction:fn error:&err];
     if (!p) {
-        if (must) METINE_FAIL("gpu: pipeline %s: %s", kernel.c_str(), err.localizedDescription.UTF8String);
-        METINE_LOG("gpu: pipeline %s unavailable: %s", kernel.c_str(), err.localizedDescription.UTF8String);
+        if (must) MINF_FAIL("gpu: pipeline %s: %s", kernel.c_str(), err.localizedDescription.UTF8String);
+        MINF_LOG("gpu: pipeline %s unavailable: %s", kernel.c_str(), err.localizedDescription.UTF8String);
         return nullptr;
     }
     return pipelines.emplace(kernel, keep(p)).first->second;
@@ -135,15 +135,15 @@ bool Gpu::has_pipeline(const std::string &kernel) {
 
 void Gpu::check_budget(const char *who) const {
     if (allocated() > device.working_set)
-        METINE_FAIL("%s: GPU memory %.2f GB exceeds the working set %.2f GB; lower --ctx or use a machine with more memory", who, allocated() / 1e9,
+        MINF_FAIL("%s: GPU memory %.2f GB exceeds the working set %.2f GB; lower --ctx or use a machine with more memory", who, allocated() / 1e9,
                  device.working_set / 1e9);
 }
 
 GpuBuf Gpu::alloc_buffer(uint64_t bytes) {
     @autoreleasepool {
-        if (enc) METINE_FAIL("gpu: alloc_buffer called while encoding; allocate before begin()");
+        if (enc) MINF_FAIL("gpu: alloc_buffer called while encoding; allocate before begin()");
         id<MTLBuffer> b = [DEV newBufferWithLength:bytes options:MTLResourceStorageModeShared];
-        if (!b) METINE_FAIL("gpu: cannot allocate %llu bytes", (unsigned long long)bytes);
+        if (!b) MINF_FAIL("gpu: cannot allocate %llu bytes", (unsigned long long)bytes);
         [RS addAllocation:b];
         residency_dirty = true;
         owned.push_back(keep(b));
@@ -153,7 +153,7 @@ GpuBuf Gpu::alloc_buffer(uint64_t bytes) {
 
 void Gpu::map_weights(const WeightFile &w, uint64_t window) {
     @autoreleasepool {
-        if (enc) METINE_FAIL("gpu: map_weights called while encoding");
+        if (enc) MINF_FAIL("gpu: map_weights called while encoding");
         const uint64_t page = (uint64_t)getpagesize();
         window = std::min<uint64_t>(window, DEV.maxBufferLength) / page * page;
         for (const auto &mf : w.files) {
@@ -165,7 +165,7 @@ void Gpu::map_weights(const WeightFile &w, uint64_t window) {
                     largest = std::max(largest, t.bytes);
                 }
             uint64_t stride = mapped <= window ? mapped : (window - std::min(window, largest + page)) / page * page;
-            if (stride == 0) METINE_FAIL("gpu: window %llu too small for tensor of %llu bytes", (unsigned long long)window,
+            if (stride == 0) MINF_FAIL("gpu: window %llu too small for tensor of %llu bytes", (unsigned long long)window,
                                       (unsigned long long)largest);
             uint64_t n = mapped <= window ? 1 : (mapped - window + stride - 1) / stride + 1;
             std::vector<id<MTLBuffer>> bufs;
@@ -175,7 +175,7 @@ void Gpu::map_weights(const WeightFile &w, uint64_t window) {
                                                          length:len
                                                         options:MTLResourceStorageModeShared
                                                     deallocator:nil];
-                if (!b) METINE_FAIL("gpu: no-copy buffer failed for %s at %llu+%llu", mf->path.c_str(), (unsigned long long)off,
+                if (!b) MINF_FAIL("gpu: no-copy buffer failed for %s at %llu+%llu", mf->path.c_str(), (unsigned long long)off,
                                  (unsigned long long)len);
                 [RS addAllocation:b];
                 owned.push_back(keep(b));
@@ -184,24 +184,24 @@ void Gpu::map_weights(const WeightFile &w, uint64_t window) {
             for (const Tensor *t : ts) {
                 uint64_t o = (uint64_t)(t->data - mf->base), k = std::min<uint64_t>(o / stride, n - 1);
                 if (o + t->bytes > k * stride + bufs[k].length)
-                    METINE_FAIL("gpu: tensor %s does not fit in window %llu", t->name.c_str(), (unsigned long long)k);
+                    MINF_FAIL("gpu: tensor %s does not fit in window %llu", t->name.c_str(), (unsigned long long)k);
                 tensor_addr[t] = bufs[k].gpuAddress + (o - k * stride);
             }
             residency_dirty = true;
-            METINE_LOG("gpu: mapped %s as %llu no-copy buffer(s), %zu tensors", mf->path.c_str(), (unsigned long long)n, ts.size());
+            MINF_LOG("gpu: mapped %s as %llu no-copy buffer(s), %zu tensors", mf->path.c_str(), (unsigned long long)n, ts.size());
         }
     }
 }
 
 uint64_t Gpu::addr(const Tensor &t) const {
     auto it = tensor_addr.find(&t);
-    if (it == tensor_addr.end()) METINE_FAIL("gpu: tensor %s is not mapped", t.name.c_str());
+    if (it == tensor_addr.end()) MINF_FAIL("gpu: tensor %s is not mapped", t.name.c_str());
     return it->second;
 }
 
 void Gpu::begin() {
     @autoreleasepool {
-        if (enc) METINE_FAIL("gpu: begin() called twice without end_and_wait()");
+        if (enc) MINF_FAIL("gpu: begin() called twice without end_and_wait()");
         if (residency_dirty) {
             [RS commit];
             residency_dirty = false;
@@ -217,19 +217,19 @@ void Gpu::begin() {
 void Gpu::dispatch(const std::string &kernel, uint32_t groups_x, uint32_t groups_y, uint32_t threads,
                    std::initializer_list<uint64_t> addrs, const void *params, uint32_t params_bytes) {
     @autoreleasepool {
-        if (!enc) METINE_FAIL("gpu: dispatch %s outside begin()/end_and_wait()", kernel.c_str());
+        if (!enc) MINF_FAIL("gpu: dispatch %s outside begin()/end_and_wait()", kernel.c_str());
         if (addrs.size() + (params_bytes ? 1 : 0) > kMaxBindings)
-            METINE_FAIL("gpu: kernel %s uses %zu bindings, max %u", kernel.c_str(), addrs.size() + (params_bytes ? 1 : 0),
+            MINF_FAIL("gpu: kernel %s uses %zu bindings, max %u", kernel.c_str(), addrs.size() + (params_bytes ? 1 : 0),
                      kMaxBindings);
         id<MTLComputePipelineState> pso = (__bridge id<MTLComputePipelineState>)pipeline(kernel, true);
         if (threads == 0 || threads > pso.maxTotalThreadsPerThreadgroup)
-            METINE_FAIL("gpu: kernel %s: %u threads per group, pipeline max %lu", kernel.c_str(), threads,
+            MINF_FAIL("gpu: kernel %s: %u threads per group, pipeline max %lu", kernel.c_str(), threads,
                      (unsigned long)pso.maxTotalThreadsPerThreadgroup);
         uint32_t slot = 0;
         for (uint64_t a : addrs) [TABLE setAddress:a atIndex:slot++];
         if (params_bytes) {
             uint64_t off = (consts_used + 255) / 256 * 256;
-            if (off + params_bytes > consts.bytes) METINE_FAIL("gpu: constant buffer full");
+            if (off + params_bytes > consts.bytes) MINF_FAIL("gpu: constant buffer full");
             memcpy(consts.cpu + off, params, params_bytes);
             [TABLE setAddress:consts.addr + off atIndex:slot++];
             consts_used = off + params_bytes;
@@ -241,7 +241,7 @@ void Gpu::dispatch(const std::string &kernel, uint32_t groups_x, uint32_t groups
 
 void Gpu::barrier() {
     @autoreleasepool {
-        if (!enc) METINE_FAIL("gpu: barrier outside begin()/end_and_wait()");
+        if (!enc) MINF_FAIL("gpu: barrier outside begin()/end_and_wait()");
         [ENC barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch
                      visibilityOptions:MTL4VisibilityOptionDevice];
     }
@@ -249,7 +249,7 @@ void Gpu::barrier() {
 
 double Gpu::end_and_wait() {
     @autoreleasepool {
-        if (!enc) METINE_FAIL("gpu: end_and_wait() without begin()");
+        if (!enc) MINF_FAIL("gpu: end_and_wait() without begin()");
         [ENC endEncoding];
         CFRelease(enc);
         enc = nullptr;
@@ -266,10 +266,10 @@ double Gpu::end_and_wait() {
         id<MTL4CommandBuffer> cbs[1] = {CB};
         [QUEUE commit:cbs count:1 options:opts];
         [QUEUE signalEvent:EVENT value:++event_value];
-        if (![EVENT waitUntilSignaledValue:event_value timeoutMS:60000]) METINE_FAIL("gpu: command buffer timed out");
+        if (![EVENT waitUntilSignaledValue:event_value timeoutMS:60000]) MINF_FAIL("gpu: command buffer timed out");
         if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC)) != 0)
-            METINE_FAIL("gpu: commit feedback timed out");
-        if (gpu_err) METINE_FAIL("gpu: command buffer failed: %s", gpu_err.localizedDescription.UTF8String);
+            MINF_FAIL("gpu: commit feedback timed out");
+        if (gpu_err) MINF_FAIL("gpu: command buffer failed: %s", gpu_err.localizedDescription.UTF8String);
         gpu_seconds += gpu_time;
         return gpu_time;
     }

@@ -7,7 +7,7 @@
 #include <vector>
 
 int main(int argc, char **argv) {
-    if (argc != 2) METINE_FAIL("usage: batch_test <mtw_dir>");
+    if (argc != 2) MINF_FAIL("usage: batch_test <mtw_dir>");
     QwenGpu m(argv[1], 512);
     const size_t V = (size_t)m.cfg.vocab;
     std::vector<int32_t> seq;

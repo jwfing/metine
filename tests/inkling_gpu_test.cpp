@@ -8,12 +8,12 @@
 
 int main(int argc, char **argv) {
     if (argc != 3 && (argc != 4 || (strcmp(argv[3], "--prefill") != 0 && strcmp(argv[3], "--prefill-vs-step") != 0)))
-        METINE_FAIL("usage: inkling_gpu_test <inkling_mtw_dir> <n> [--prefill | --prefill-vs-step]  (prompt token ids on stdin)");
+        MINF_FAIL("usage: inkling_gpu_test <inkling_mtw_dir> <n> [--prefill | --prefill-vs-step]  (prompt token ids on stdin)");
     const bool batched = argc == 4;
     std::vector<int32_t> prompt;
     int32_t id;
     while (std::cin >> id) prompt.push_back(id);
-    if (prompt.empty()) METINE_FAIL("inkling_gpu_test: empty prompt");
+    if (prompt.empty()) MINF_FAIL("inkling_gpu_test: empty prompt");
     const int n_gen = atoi(argv[2]);
     if (batched && strcmp(argv[3], "--prefill-vs-step") == 0) {
         std::vector<int32_t> toks;
@@ -50,7 +50,7 @@ int main(int argc, char **argv) {
         for (size_t i = 0; i < lr.size(); i++) num = std::max(num, (double)std::fabs(lg[i] - lr[i])), den = std::max(den, (double)std::fabs(lr[i]));
         const int32_t ref_next = (int32_t)(std::max_element(lr.begin(), lr.end()) - lr.begin());
         const int32_t gpu_arg = (int32_t)(std::max_element(lg.begin(), lg.end()) - lg.begin());
-        if (gpu_arg != gpu_next) METINE_FAIL("inkling_gpu_test: GPU argmax token %d differs from host argmax %d of the same logits", gpu_next, gpu_arg);
+        if (gpu_arg != gpu_next) MINF_FAIL("inkling_gpu_test: GPU argmax token %d differs from host argmax %d of the same logits", gpu_next, gpu_arg);
         worst = std::max(worst, num / den);
         agree += gpu_next == ref_next;
         total++;

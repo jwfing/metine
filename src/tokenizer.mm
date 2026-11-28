@@ -57,16 +57,16 @@ std::vector<unichar> utf8_to_utf16(const std::string &s) {
     for (size_t i = 0; i < s.size();) {
         unsigned char c = (unsigned char)s[i];
         size_t n = c < 0x80 ? 1 : (c >> 5) == 6 ? 2 : (c >> 4) == 14 ? 3 : (c >> 3) == 30 ? 4 : 0;
-        if (n == 0 || i + n > s.size()) METINE_FAIL("tokenizer: invalid UTF-8 at byte %zu", i);
+        if (n == 0 || i + n > s.size()) MINF_FAIL("tokenizer: invalid UTF-8 at byte %zu", i);
         uint32_t cp = n == 1 ? c : c & (0xFF >> (n + 1));
         for (size_t k = 1; k < n; k++) {
             unsigned char t = (unsigned char)s[i + k];
-            if ((t >> 6) != 2) METINE_FAIL("tokenizer: invalid UTF-8 at byte %zu", i + k);
+            if ((t >> 6) != 2) MINF_FAIL("tokenizer: invalid UTF-8 at byte %zu", i + k);
             cp = cp << 6 | (t & 0x3F);
         }
         static const uint32_t min_cp[5] = {0, 0, 0x80, 0x800, 0x10000};
         if (cp < min_cp[n] || cp > 0x10FFFF || (cp >= 0xD800 && cp < 0xE000))
-            METINE_FAIL("tokenizer: invalid UTF-8 at byte %zu", i);
+            MINF_FAIL("tokenizer: invalid UTF-8 at byte %zu", i);
         if (cp >= 0x10000) {
             out.push_back((unichar)(0xD800 + ((cp - 0x10000) >> 10)));
             out.push_back((unichar)(0xDC00 + ((cp - 0x10000) & 0x3FF)));
@@ -88,28 +88,28 @@ size_t utf8_len(unsigned char c) {
 }
 
 Tokenizer::Tokenizer(const std::string &path) {
-    METINE_LOG("load tokenizer %s", path.c_str());
+    MINF_LOG("load tokenizer %s", path.c_str());
     Json j = json_parse_file(path);
     const Json &norm = j.at("normalizer");
     if (norm.kind == Json::Object) {
-        if (norm.at("type").as_string() != "NFC") METINE_FAIL("tokenizer: unsupported normalizer %s", norm.at("type").as_string().c_str());
+        if (norm.at("type").as_string() != "NFC") MINF_FAIL("tokenizer: unsupported normalizer %s", norm.at("type").as_string().c_str());
         nfc = true;
     }
     const Json &pre = j.at("pre_tokenizer");
     if (pre.at("type").as_string() != "Sequence" || pre.at("pretokenizers").arr.size() != 2)
-        METINE_FAIL("tokenizer: expected Sequence[Split, ByteLevel] pre_tokenizer");
+        MINF_FAIL("tokenizer: expected Sequence[Split, ByteLevel] pre_tokenizer");
     const Json &split = pre.at("pretokenizers").arr[0], &bl = pre.at("pretokenizers").arr[1];
     if (split.at("type").as_string() != "Split" || split.at("behavior").as_string() != "Isolated" ||
         split.at("invert").b || bl.at("type").as_string() != "ByteLevel" || bl.at("use_regex").b || bl.at("add_prefix_space").b)
-        METINE_FAIL("tokenizer: unsupported pre_tokenizer configuration");
+        MINF_FAIL("tokenizer: unsupported pre_tokenizer configuration");
     const std::string &pattern = split.at("pattern").at("Regex").as_string();
     NSError *err = nil;
     NSRegularExpression *re = [NSRegularExpression regularExpressionWithPattern:@(pattern.c_str()) options:0 error:&err];
-    if (!re) METINE_FAIL("tokenizer: regex compile failed: %s", err.localizedDescription.UTF8String);
+    if (!re) MINF_FAIL("tokenizer: regex compile failed: %s", err.localizedDescription.UTF8String);
     regex = (__bridge_retained void *)re;
 
     const Json &model = j.at("model");
-    if (model.at("type").as_string() != "BPE" || model.at("byte_fallback").b) METINE_FAIL("tokenizer: unsupported BPE model options");
+    if (model.at("type").as_string() != "BPE" || model.at("byte_fallback").b) MINF_FAIL("tokenizer: unsupported BPE model options");
     ignore_merges = model.at("ignore_merges").b;
     for (const auto &kv : model.at("vocab").obj) {
         int32_t id = (int32_t)kv.second.as_int();
@@ -124,7 +124,7 @@ Tokenizer::Tokenizer(const std::string &path) {
     }
     for (const auto &a : j.at("added_tokens").arr) {
         if (a.at("lstrip").b || a.at("rstrip").b || a.at("single_word").b || a.at("normalized").b)
-            METINE_FAIL("tokenizer: unsupported added token flags for %s", a.at("content").as_string().c_str());
+            MINF_FAIL("tokenizer: unsupported added token flags for %s", a.at("content").as_string().c_str());
         int32_t id = (int32_t)a.at("id").as_int();
         const std::string &c = a.at("content").as_string();
         if (id >= (int32_t)id_to_token.size()) id_to_token.resize(id + 1);
@@ -132,7 +132,7 @@ Tokenizer::Tokenizer(const std::string &path) {
         token_to_id[c] = id;
         added.emplace_back(c, id);
     }
-    METINE_LOG("tokenizer: %zu tokens, %zu merges, %zu added", id_to_token.size(), merge_rank.size(), added.size());
+    MINF_LOG("tokenizer: %zu tokens, %zu merges, %zu added", id_to_token.size(), merge_rank.size(), added.size());
 }
 
 Tokenizer::~Tokenizer() { CFRelease(regex); }
@@ -167,7 +167,7 @@ void Tokenizer::bpe(const std::string &word, std::vector<int32_t> &out) const {
     }
     for (const auto &p : parts) {
         auto it = token_to_id.find(p);
-        if (it == token_to_id.end()) METINE_FAIL("tokenizer: BPE piece not in vocabulary");
+        if (it == token_to_id.end()) MINF_FAIL("tokenizer: BPE piece not in vocabulary");
         out.push_back(it->second);
     }
 }
@@ -227,7 +227,7 @@ std::string Tokenizer::decode(const std::vector<int32_t> &ids) const {
 }
 
 void Tokenizer::decode_append(int32_t id, std::string &out) const {
-    if (id < 0 || id >= (int32_t)id_to_token.size()) METINE_FAIL("tokenizer: id %d out of range", id);
+    if (id < 0 || id >= (int32_t)id_to_token.size()) MINF_FAIL("tokenizer: id %d out of range", id);
     const std::string &t = id_to_token[id];
     for (const auto &a : added)
         if (a.second == id) {
@@ -237,7 +237,7 @@ void Tokenizer::decode_append(int32_t id, std::string &out) const {
     for (size_t i = 0; i < t.size();) {
         size_t n = utf8_len((unsigned char)t[i]);
         auto it = u2b().find(t.substr(i, n));
-        if (it == u2b().end()) METINE_FAIL("tokenizer: token %d has a non byte-level character", id);
+        if (it == u2b().end()) MINF_FAIL("tokenizer: token %d has a non byte-level character", id);
         out += (char)it->second;
         i += n;
     }

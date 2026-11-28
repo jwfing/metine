@@ -1,12 +1,12 @@
 {
  "qwen 4-bit (MLX)": {
-  "metine": {
-   "pp512": 457.64,
-   "tg128": 17.29,
-   "bandwidth": 253.6,
+  "minf": {
+   "pp512": 455.46,
+   "tg128": 17.51,
+   "bandwidth": 256.7,
    "overhead": 0.18,
-   "pp2048": 448.06,
-   "tg_spec_code": 44.69
+   "pp2048": 455.95,
+   "tg_spec_code": 45.37
   },
   "llama.cpp": {
    "pp512": 308.91,
@@ -15,12 +15,12 @@
   }
  },
  "qwen IQ3_S": {
-  "metine": {
-   "pp512": 15.82,
-   "tg128": 15.97,
-   "bandwidth": 181.3,
+  "minf": {
+   "pp512": 16.08,
+   "tg128": 16.0,
+   "bandwidth": 181.7,
    "overhead": 0.31,
-   "pp2048": 15.88
+   "pp2048": 15.96
   },
   "llama.cpp": {
    "pp512": 317.1,
@@ -29,13 +29,13 @@
   }
  },
  "inkling": {
-  "metine": {
-   "pp512": 1018.02,
-   "tg128": 49.3,
-   "bandwidth": 185.3,
-   "overhead": 1.58,
-   "pp2048": 1119.36,
-   "tg_spec_code": 57.14
+  "minf": {
+   "pp512": 1020.74,
+   "tg128": 49.29,
+   "bandwidth": 185.2,
+   "overhead": 1.57,
+   "pp2048": 1125.73,
+   "tg_spec_code": 57.25
   },
   "llama.cpp": {
    "pp512": 435.26,

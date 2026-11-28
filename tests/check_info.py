@@ -10,11 +10,11 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "third_party/llama.cpp/gguf-py"))
 from gguf import GGUFReader
 
-METINE = ROOT / "build/metine"
+MINF = ROOT / "build/minf"
 
 
-def metine_info(path):
-    out = subprocess.run([str(METINE), "info", str(path)], check=True, capture_output=True, text=True).stdout
+def minf_info(path):
+    out = subprocess.run([str(MINF), "info", str(path)], check=True, capture_output=True, text=True).stdout
     tensors, meta = {}, {}
     for line in out.splitlines():
         f = line.split("\t")
@@ -107,18 +107,18 @@ def compare(label, got, ref):
 
 ok = True
 for g in sorted((ROOT / "models").glob("*/*.gguf")):
-    got, meta = metine_info(g)
+    got, meta = minf_info(g)
     ref, ref_meta = ref_gguf(g)
     ok &= compare(g.name, got, ref)
     ok &= compare(g.name + " metadata", norm_meta(meta), ref_meta)
 for d in sorted((ROOT / "models").glob("*/model.safetensors.index.json")):
     shards = sorted(set(json.load(open(d))["weight_map"].values()))
-    got, meta = metine_info(d.parent)
+    got, meta = minf_info(d.parent)
     ref, ref_meta = ref_safetensors([d.parent / s for s in shards])
     ok &= compare(d.parent.name, got, ref)
     ok &= compare(d.parent.name + " metadata", norm_meta(meta), ref_meta)
 for f in sorted((ROOT / "models").glob("*/mtp.safetensors")):
-    got, meta = metine_info(f)
+    got, meta = minf_info(f)
     ref, ref_meta = ref_safetensors([f])
     ok &= compare(f.parent.name + "/" + f.name, got, ref)
     ok &= compare(f.parent.name + "/" + f.name + " metadata", norm_meta(meta), ref_meta)

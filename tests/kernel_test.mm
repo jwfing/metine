@@ -382,7 +382,7 @@ double test_moe_route(Gpu &gpu) {
     std::stable_sort(order.begin(), order.end(), [&](int a, int c) { return (float)s[a] + b[a] > (float)s[c] + b[c]; });
     bool tie_in_top = false;
     for (uint32_t t = 0; t + 1 < top; t++) tie_in_top = tie_in_top || ((float)s[order[t]] + b[order[t]] == (float)s[order[t + 1]] + b[order[t + 1]]);
-    if (!tie_in_top) METINE_FAIL("moe_route test: no tie among the selected experts; change the seed");
+    if (!tie_in_top) MINF_FAIL("moe_route test: no tie among the selected experts; change the seed");
     double wsum = 0;
     for (uint32_t t = 0; t < top; t++) wsum += s[order[t]];
     memset(counter.cpu, 0, 4);
@@ -597,7 +597,7 @@ struct Case {
 }
 
 int main(int argc, char **argv) {
-    Gpu gpu(METINE_METALLIB);
+    Gpu gpu(MINF_METALLIB);
     std::vector<Case> cases = {
         {"gemv_q4 16480x5120", 1e-5, [](Gpu &g) { return test_gemv_q4(g, 16480, 5120, kPlain); }},
         {"gemv_q4 5120x17408", 1e-5, [](Gpu &g) { return test_gemv_q4(g, 5120, 17408, kPlain); }},
@@ -660,6 +660,6 @@ int main(int argc, char **argv) {
         ran++;
         printf("%s %-28s max_rel_err=%.3g tol=%.1g\n", ok ? "OK  " : "FAIL", c.name, e, c.tol);
     }
-    if (ran == 0) METINE_FAIL("no kernel test matches '%s'", argv[1]);
+    if (ran == 0) MINF_FAIL("no kernel test matches '%s'", argv[1]);
     return fails ? 1 : 0;
 }

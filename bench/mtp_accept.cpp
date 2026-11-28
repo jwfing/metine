@@ -25,10 +25,10 @@ double now() { return std::chrono::duration<double>(std::chrono::steady_clock::n
 }
 
 int main(int argc, char **argv) {
-    if (argc != 4) METINE_FAIL("usage: mtp_accept <mtw_dir> <n_gen> <k_max>");
+    if (argc != 4) MINF_FAIL("usage: mtp_accept <mtw_dir> <n_gen> <k_max>");
     const std::string dir = argv[1];
     const int n_gen = atoi(argv[2]), kmax = atoi(argv[3]);
-    if (n_gen < 8 || kmax < 1 || kmax > 8) METINE_FAIL("n_gen >= 8 and 1 <= k_max <= 8");
+    if (n_gen < 8 || kmax < 1 || kmax > 8) MINF_FAIL("n_gen >= 8 and 1 <= k_max <= 8");
     Tokenizer tok(dir + "/tokenizer.json");
     const int32_t im_end = tok.token_to_id.at("<|im_end|>");
     std::vector<double> accepted[2], steps[2];
@@ -73,7 +73,7 @@ int main(int argc, char **argv) {
             steps[cls][0] += 1;
             scored++;
         }
-        METINE_LOG("%s prompt: %zu tokens generated, %d steps scored", pr[0], gen.size(), scored);
+        MINF_LOG("%s prompt: %zu tokens generated, %d steps scored", pr[0], gen.size(), scored);
     }
     double ms_main = 1e3 * t_step / n_step, ms_mtp = (1e3 * t_draft / n_draft - ms_main) / kmax;
     printf("main step %.2f ms, mtp draft step %.2f ms (from %d main steps, %d draft calls with k=%d)\n\n", ms_main, ms_mtp, n_step,

@@ -1,31 +1,31 @@
-# 回归基准（T7.4）
+# Regression benchmark
 
-提交 b33dd16 加 T10.7 改动（提交前运行），2026-11-27 22:03，`python bench/regression.py`。llama.cpp 列取 T0.9 实测（bench/baseline.md）。
+Commit 340e1e2 plus the mINF rename (run before committing), 2026-11-27 22:59, `python bench/regression.py`. llama.cpp column: baseline measurement in docs/performance.md.
 
-| 模型 | 指标 | metine | llama.cpp | MLX | 相对最快现有实现 | 上次 metine | 变化 |
+| Model | Metric | minf | llama.cpp | MLX | vs fastest existing | Previous minf | Change |
 |---|---|---|---|---|---|---|---|
-| qwen 4-bit (MLX) | pp512 | 457.64 tok/s | 308.91 | 391.60 | 1.17 | 457.80 | -0.0% |
-| qwen 4-bit (MLX) | pp2048 | 448.06 tok/s | 306.92 | 411.20 | 1.09 | 448.10 | -0.0% |
-| qwen 4-bit (MLX) | tg128 | 17.29 tok/s | 16.06 | 18.36 | 0.94 | 17.30 | -0.1% |
-| qwen 4-bit (MLX) | tg_spec_code | 44.69 tok/s | 16.06 | 18.36 | 2.43 | 39.33 | +13.6% |
-| qwen 4-bit (MLX) | bandwidth | 253.60 GB/s |  |  |  | 253.60 | +0.0% |
-| qwen 4-bit (MLX) | overhead | 0.18% |  |  |  | 0.20 | -0.02 个百分点 |
-| qwen IQ3_S | pp512 | 15.82 tok/s | 317.10 |  | 0.05 | 15.82 | +0.0% |
-| qwen IQ3_S | pp2048 | 15.88 tok/s | 304.91 |  | 0.05 | 15.72 | +1.0% |
-| qwen IQ3_S | tg128 | 15.97 tok/s | 18.15 |  | 0.88 | 15.75 | +1.4% |
-| qwen IQ3_S | bandwidth | 181.30 GB/s |  |  |  | 178.80 | +1.4% |
-| qwen IQ3_S | overhead | 0.31% |  |  |  | 0.31 | +0.00 个百分点 |
-| inkling | pp512 | 1018.02 tok/s | 435.26 |  | 2.34 | 1004.04 | +1.4% |
-| inkling | pp2048 | 1119.36 tok/s | 372.62 |  | 3.00 | 1112.29 | +0.6% |
-| inkling | tg128 | 49.30 tok/s | 35.33 |  | 1.40 | 48.29 | +2.1% |
-| inkling | tg_spec_code | 57.14 tok/s | 35.33 |  | 1.62 | 56.59 | +1.0% |
-| inkling | bandwidth | 185.30 GB/s |  |  |  | 181.50 | +2.1% |
-| inkling | overhead | 1.58% |  |  |  | 1.54 | +0.04 个百分点 |
+| qwen 4-bit (MLX) | pp512 | 455.46 tok/s | 308.91 | 391.60 | 1.16 | 457.64 | -0.5% |
+| qwen 4-bit (MLX) | pp2048 | 455.95 tok/s | 306.92 | 411.20 | 1.11 | 448.06 | +1.8% |
+| qwen 4-bit (MLX) | tg128 | 17.51 tok/s | 16.06 | 18.36 | 0.95 | 17.29 | +1.3% |
+| qwen 4-bit (MLX) | tg_spec_code | 45.37 tok/s | 16.06 | 18.36 | 2.47 | 44.69 | +1.5% |
+| qwen 4-bit (MLX) | bandwidth | 256.70 GB/s |  |  |  | 253.60 | +1.2% |
+| qwen 4-bit (MLX) | overhead | 0.18% |  |  |  | 0.18 | +0.00 pp |
+| qwen IQ3_S | pp512 | 16.08 tok/s | 317.10 |  | 0.05 | 15.82 | +1.6% |
+| qwen IQ3_S | pp2048 | 15.96 tok/s | 304.91 |  | 0.05 | 15.88 | +0.5% |
+| qwen IQ3_S | tg128 | 16.00 tok/s | 18.15 |  | 0.88 | 15.97 | +0.2% |
+| qwen IQ3_S | bandwidth | 181.70 GB/s |  |  |  | 181.30 | +0.2% |
+| qwen IQ3_S | overhead | 0.31% |  |  |  | 0.31 | +0.00 pp |
+| inkling | pp512 | 1020.74 tok/s | 435.26 |  | 2.35 | 1018.02 | +0.3% |
+| inkling | pp2048 | 1125.73 tok/s | 372.62 |  | 3.02 | 1119.36 | +0.6% |
+| inkling | tg128 | 49.29 tok/s | 35.33 |  | 1.40 | 49.30 | -0.0% |
+| inkling | tg_spec_code | 57.25 tok/s | 35.33 |  | 1.62 | 57.14 | +0.2% |
+| inkling | bandwidth | 185.20 GB/s |  |  |  | 185.30 | -0.1% |
+| inkling | overhead | 1.57% |  |  |  | 1.58 | -0.01 pp |
 
-llama.cpp 的文件：qwen 4-bit 行为 lmstudio Q4_K_M（metine 读的是 MLX 4-bit 权重），qwen IQ3_S 行为同一份 ISTA IQ3_S，inkling 行为 ggml-org IQ4_NL。
-MLX 列取 T0.9 两次会话所有试验的最大值（bench/baseline.md），本脚本不重跑 MLX；mlx-lm 不支持 Inkling。“相对最快现有实现”除以 llama.cpp 与 MLX 中较大者。
-Qwen 的 `metine bench` 预填充 N − 1 个 token、最后一个走解码，脚本传 N + 1，所以 pp512 / pp2048 正好是 512 / 2048 个 token。
-tg_spec_code：qwen 行为 `metine run --temp 0 --no-think -n 256 --spec 7`，代码类提示，MTP 推测解码（T10.7 起草稿长度按置信度自适应、最多 7；T10.6 为固定 4，之前为 2；日志须显示 mtp speculative）；inkling 行为 `metine run --temp 0 -n 256 --dspark <DSPARK Q8_0 gguf> --spec 2`（默认思考强度，日志须显示 dspark speculative）。都相对逐 token 解码的最快现有实现。
-qwen IQ3_S 的 pp 是逐 token 处理提示：批量预填充只为 MLX 4-bit 权重实现（T4.1–T4.4），GGUF 路径只有解码内核（T2.9）。
-inkling 的 pp 是批量预填充（块长 2048；块长 > 4 时专家、> 16 时稠密投影用 `matmul2d`，fp16 激活，见 docs/inkling.md；参数与调参见 docs/chips.md）。
-回归判据：吞吐比上次低 5% 以上，或提交开销高 1 个百分点以上。
+llama.cpp files: qwen 4-bit rows use lmstudio Q4_K_M (minf reads the MLX 4-bit weights), qwen IQ3_S rows use the same ISTA IQ3_S file, inkling rows use ggml-org IQ4_NL.
+The MLX column is the maximum over all trials of two baseline sessions (docs/performance.md); this script does not rerun MLX. mlx-lm does not support Inkling. "vs fastest existing" divides by the larger of llama.cpp and MLX.
+For Qwen, `minf bench` prefills N − 1 tokens and decodes the last one; the script passes N + 1, so pp512 / pp2048 are exactly 512 / 2048 tokens.
+tg_spec_code: the qwen row is `minf run --temp 0 --no-think -n 256 --spec 7` on a code prompt with MTP speculative decoding (confidence-adaptive draft length, at most 7; the log must show mtp speculative). The inkling row is `minf run --temp 0 -n 256 --dspark <DSPARK Q8_0 gguf> --spec 2` (default effort; the log must show dspark speculative). Both are compared with the fastest existing token-by-token decode.
+qwen IQ3_S pp processes the prompt token by token: batched prefill exists only for MLX 4-bit weights; the GGUF path has decode kernels only.
+inkling pp is batched prefill (chunk 2048; experts use `matmul2d` above 4 rows and dense projections above 16 rows, fp16 activations; see docs/inkling.md, and docs/chips.md for parameters and tuning).
+Regression rule: throughput more than 5% below the previous run, or submit overhead more than 1 percentage point higher.

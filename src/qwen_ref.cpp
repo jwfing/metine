@@ -54,8 +54,8 @@ QwenConfig load_qwen_config(const std::string &model_dir) {
     const Json &rp = t.at("rope_parameters");
     c.rope_theta = (float)rp.at("rope_theta").as_double();
     c.rope_dims = (int)std::lround(c.head_dim * rp.at("partial_rotary_factor").as_double());
-    if (t.at("tie_word_embeddings").b) METINE_FAIL("qwen: tied embeddings not supported");
-    if (t.at("attn_output_gate").b == false) METINE_FAIL("qwen: expected attn_output_gate");
+    if (t.at("tie_word_embeddings").b) MINF_FAIL("qwen: tied embeddings not supported");
+    if (t.at("attn_output_gate").b == false) MINF_FAIL("qwen: expected attn_output_gate");
     return c;
 }
 
@@ -68,7 +68,7 @@ QwenRef::QwenRef(const std::string &dir, const std::string &mtp_dir) : cfg(load_
     }
     auto get = [&](const std::string &n) {
         auto it = by.find(n);
-        if (it == by.end()) METINE_FAIL("qwen: missing tensor %s", n.c_str());
+        if (it == by.end()) MINF_FAIL("qwen: missing tensor %s", n.c_str());
         return it->second;
     };
     auto ql = [&](const std::string &p) {
@@ -129,9 +129,9 @@ QwenRef::QwenRef(const std::string &dir, const std::string &mtp_dir) : cfg(load_
         mtp.o = ql(p + "self_attn.o_proj");
         mtp.q_norm = get(p + "self_attn.q_norm.weight");
         mtp.k_norm = get(p + "self_attn.k_norm.weight");
-        if (mtp_fc.in != 2 * cfg.hidden || mtp_fc.out != cfg.hidden) METINE_FAIL("qwen: mtp fc is not %d -> %d", 2 * cfg.hidden, cfg.hidden);
+        if (mtp_fc.in != 2 * cfg.hidden || mtp_fc.out != cfg.hidden) MINF_FAIL("qwen: mtp fc is not %d -> %d", 2 * cfg.hidden, cfg.hidden);
     }
-    METINE_LOG("qwen ref: %d layers, hidden %d, vocab %d", cfg.layers, cfg.hidden, cfg.vocab);
+    MINF_LOG("qwen ref: %d layers, hidden %d, vocab %d", cfg.layers, cfg.hidden, cfg.vocab);
 }
 
 void QwenRef::layer_step(Layer &L, std::vector<float> &x, int p) {
@@ -195,7 +195,7 @@ std::vector<float> QwenRef::forward(int32_t token, std::vector<float> *layer_out
 }
 
 std::vector<float> QwenRef::mtp_forward(int32_t token, int slot, bool chain) {
-    if (!mtp_wf) METINE_FAIL("qwen: no mtp weights loaded");
+    if (!mtp_wf) MINF_FAIL("qwen: no mtp weights loaded");
     const QwenConfig &c = cfg;
     const int H = c.hidden;
     std::vector<float> e(H), cat(2 * (size_t)H), x(H), logits(c.vocab);

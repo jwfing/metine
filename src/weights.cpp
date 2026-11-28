@@ -42,29 +42,29 @@ const TypeInfo kTypes[] = {
 const TypeInfo &info(DType t) {
     for (const auto &ti : kTypes)
         if (ti.t == t) return ti;
-    METINE_FAIL("dtype %d has no type info", (int)t);
+    MINF_FAIL("dtype %d has no type info", (int)t);
 }
 
 DType from_gguf(uint32_t id, const std::string &tensor) {
     for (const auto &ti : kTypes)
         if (ti.gguf_id == (int)id) return ti.t;
-    METINE_FAIL("tensor %s: unsupported ggml type %u", tensor.c_str(), id);
+    MINF_FAIL("tensor %s: unsupported ggml type %u", tensor.c_str(), id);
 }
 
 DType from_safetensors(const std::string &s, const std::string &tensor) {
     for (const auto &ti : kTypes)
         if (s == ti.name) return ti.t;
-    METINE_FAIL("tensor %s: unsupported safetensors dtype %s", tensor.c_str(), s.c_str());
+    MINF_FAIL("tensor %s: unsupported safetensors dtype %s", tensor.c_str(), s.c_str());
 }
 
 uint64_t expected_bytes(const Tensor &t) {
     const TypeInfo &ti = info(t.dtype);
     int64_t n = 1;
     for (int64_t d : t.shape)
-        if (d < 0 || __builtin_mul_overflow(n, d, &n)) METINE_FAIL("tensor %s: bad shape", t.name.c_str());
+        if (d < 0 || __builtin_mul_overflow(n, d, &n)) MINF_FAIL("tensor %s: bad shape", t.name.c_str());
     int64_t inner = t.shape.empty() ? 1 : t.shape.back();
     if (inner % ti.block_elems != 0)
-        METINE_FAIL("tensor %s: inner dim not a multiple of %s block %lld", t.name.c_str(), ti.name,
+        MINF_FAIL("tensor %s: inner dim not a multiple of %s block %lld", t.name.c_str(), ti.name,
                  (long long)ti.block_elems);
     return (uint64_t)(n / ti.block_elems * ti.block_bytes);
 }
@@ -74,7 +74,7 @@ struct Reader {
     size_t p = 0;
 
     void need(uint64_t n) {
-        if (n > f.size - p) METINE_FAIL("%s: truncated at offset %zu", f.path.c_str(), p);
+        if (n > f.size - p) MINF_FAIL("%s: truncated at offset %zu", f.path.c_str(), p);
     }
     template <typename T> T get() {
         need(sizeof(T));
@@ -107,7 +107,7 @@ GgufValue read_value(Reader &r, uint32_t type) {
     case 8: v.s = r.str(); break;
     case 9: {
         v.arr_type = r.get<uint32_t>();
-        if (v.arr_type > 12) METINE_FAIL("%s: unknown gguf array type %u at offset %zu", r.f.path.c_str(), v.arr_type, r.p);
+        if (v.arr_type > 12) MINF_FAIL("%s: unknown gguf array type %u at offset %zu", r.f.path.c_str(), v.arr_type, r.p);
         uint64_t n = r.get<uint64_t>();
         r.need(n);
         v.arr.reserve(n);
@@ -117,16 +117,16 @@ GgufValue read_value(Reader &r, uint32_t type) {
     case 10: v.u = r.get<uint64_t>(); break;
     case 11: v.i = r.get<int64_t>(); break;
     case 12: v.f = r.get<double>(); break;
-    default: METINE_FAIL("%s: unknown gguf value type %u at offset %zu", r.f.path.c_str(), type, r.p);
+    default: MINF_FAIL("%s: unknown gguf value type %u at offset %zu", r.f.path.c_str(), type, r.p);
     }
     return v;
 }
 
 void load_gguf(WeightFile &w, const MappedFile &f) {
     Reader r{f};
-    if (r.get<uint32_t>() != 0x46554747u) METINE_FAIL("%s: bad gguf magic", f.path.c_str());
+    if (r.get<uint32_t>() != 0x46554747u) MINF_FAIL("%s: bad gguf magic", f.path.c_str());
     w.gguf_version = r.get<uint32_t>();
-    if (w.gguf_version != 3) METINE_FAIL("%s: unsupported gguf version %u", f.path.c_str(), w.gguf_version);
+    if (w.gguf_version != 3) MINF_FAIL("%s: unsupported gguf version %u", f.path.c_str(), w.gguf_version);
     uint64_t n_tensors = r.get<uint64_t>(), n_kv = r.get<uint64_t>();
     uint64_t alignment = 32;
     for (uint64_t k = 0; k < n_kv; k++) {
@@ -134,7 +134,7 @@ void load_gguf(WeightFile &w, const MappedFile &f) {
         GgufValue v = read_value(r, r.get<uint32_t>());
         if (key == "general.alignment") {
             if (v.type != 4 || v.u == 0 || (v.u & (v.u - 1)) != 0)
-                METINE_FAIL("%s: general.alignment must be a non-zero power of two u32", f.path.c_str());
+                MINF_FAIL("%s: general.alignment must be a non-zero power of two u32", f.path.c_str());
             alignment = v.u;
         }
         w.gguf_meta.emplace_back(std::move(key), std::move(v));
@@ -156,7 +156,7 @@ void load_gguf(WeightFile &w, const MappedFile &f) {
         Tensor &t = w.tensors[k];
         t.bytes = expected_bytes(t);
         if (data_start > f.size || offsets[k] > f.size - data_start || t.bytes > f.size - data_start - offsets[k])
-            METINE_FAIL("%s: tensor %s exceeds file size", f.path.c_str(), t.name.c_str());
+            MINF_FAIL("%s: tensor %s exceeds file size", f.path.c_str(), t.name.c_str());
         t.data = f.base + data_start + offsets[k];
     }
 }
@@ -166,7 +166,7 @@ void load_safetensors(WeightFile &w, const MappedFile &f) {
     uint64_t n = r.get<uint64_t>();
     r.need(n);
     Json h = json_parse(std::string_view((const char *)f.base + 8, n));
-    if (h.kind != Json::Object) METINE_FAIL("%s: safetensors header is not an object", f.path.c_str());
+    if (h.kind != Json::Object) MINF_FAIL("%s: safetensors header is not an object", f.path.c_str());
     size_t data_start = 8 + n;
     for (const auto &kv : h.obj) {
         if (kv.first == "__metadata__") {
@@ -175,7 +175,7 @@ void load_safetensors(WeightFile &w, const MappedFile &f) {
                 bool seen = false;
                 for (const auto &e : w.st_meta) {
                     if (e.first != m.first) continue;
-                    if (e.second != val) METINE_FAIL("%s: __metadata__ %s differs between shards", f.path.c_str(), m.first.c_str());
+                    if (e.second != val) MINF_FAIL("%s: __metadata__ %s differs between shards", f.path.c_str(), m.first.c_str());
                     seen = true;
                 }
                 if (!seen) w.st_meta.emplace_back(m.first, val);
@@ -187,15 +187,15 @@ void load_safetensors(WeightFile &w, const MappedFile &f) {
         t.dtype = from_safetensors(kv.second.at("dtype").as_string(), t.name);
         for (const auto &d : kv.second.at("shape").arr) t.shape.push_back(d.as_int());
         const Json &off = kv.second.at("data_offsets");
-        if (off.arr.size() != 2) METINE_FAIL("%s: tensor %s data_offsets must have 2 entries", f.path.c_str(), t.name.c_str());
+        if (off.arr.size() != 2) MINF_FAIL("%s: tensor %s data_offsets must have 2 entries", f.path.c_str(), t.name.c_str());
         int64_t ob = off.arr[0].as_int(), oe = off.arr[1].as_int();
-        if (ob < 0 || oe < ob) METINE_FAIL("%s: tensor %s has bad data_offsets", f.path.c_str(), t.name.c_str());
+        if (ob < 0 || oe < ob) MINF_FAIL("%s: tensor %s has bad data_offsets", f.path.c_str(), t.name.c_str());
         uint64_t b = (uint64_t)ob, e = (uint64_t)oe;
         t.bytes = e - b;
         if (t.bytes != expected_bytes(t))
-            METINE_FAIL("%s: tensor %s has %llu bytes, expected %llu", f.path.c_str(), t.name.c_str(),
+            MINF_FAIL("%s: tensor %s has %llu bytes, expected %llu", f.path.c_str(), t.name.c_str(),
                      (unsigned long long)t.bytes, (unsigned long long)expected_bytes(t));
-        if (e > f.size - data_start) METINE_FAIL("%s: tensor %s exceeds file size", f.path.c_str(), t.name.c_str());
+        if (e > f.size - data_start) MINF_FAIL("%s: tensor %s exceeds file size", f.path.c_str(), t.name.c_str());
         t.data = f.base + data_start + b;
         w.tensors.push_back(std::move(t));
     }
@@ -212,13 +212,13 @@ const char *dtype_name(DType t) { return info(t).name; }
 
 MappedFile::MappedFile(const std::string &p) : path(p) {
     int fd = open(p.c_str(), O_RDONLY);
-    if (fd < 0) METINE_FAIL("cannot open %s", p.c_str());
+    if (fd < 0) MINF_FAIL("cannot open %s", p.c_str());
     struct stat st;
-    if (fstat(fd, &st) != 0) METINE_FAIL("cannot stat %s", p.c_str());
+    if (fstat(fd, &st) != 0) MINF_FAIL("cannot stat %s", p.c_str());
     size = (size_t)st.st_size;
     void *m = mmap(nullptr, size, PROT_READ, MAP_SHARED, fd, 0);
     close(fd);
-    if (m == MAP_FAILED) METINE_FAIL("cannot mmap %s", p.c_str());
+    if (m == MAP_FAILED) MINF_FAIL("cannot mmap %s", p.c_str());
     base = (const uint8_t *)m;
 }
 
@@ -227,9 +227,9 @@ MappedFile::~MappedFile() { munmap((void *)base, size); }
 WeightFile load_weights(const std::string &path) {
     WeightFile w;
     struct stat st;
-    if (stat(path.c_str(), &st) != 0) METINE_FAIL("cannot stat %s", path.c_str());
+    if (stat(path.c_str(), &st) != 0) MINF_FAIL("cannot stat %s", path.c_str());
     if (S_ISDIR(st.st_mode) && stat((path + "/model.mtw").c_str(), &st) == 0) {
-        METINE_LOG("mmap %s/model.mtw", path.c_str());
+        MINF_LOG("mmap %s/model.mtw", path.c_str());
         w.format = "mtw";
         w.files.push_back(std::make_unique<MappedFile>(path + "/model.mtw"));
         load_safetensors(w, *w.files.back());
@@ -240,24 +240,24 @@ WeightFile load_weights(const std::string &path) {
         for (const auto &kv : j.at("weight_map").obj) shards.insert(kv.second.as_string());
         w.format = "safetensors";
         for (const auto &s : shards) {
-            METINE_LOG("mmap %s/%s", path.c_str(), s.c_str());
+            MINF_LOG("mmap %s/%s", path.c_str(), s.c_str());
             w.files.push_back(std::make_unique<MappedFile>(path + "/" + s));
             load_safetensors(w, *w.files.back());
         }
     } else if (ends_with(path, ".gguf")) {
-        METINE_LOG("mmap %s", path.c_str());
+        MINF_LOG("mmap %s", path.c_str());
         w.format = "gguf";
         w.files.push_back(std::make_unique<MappedFile>(path));
         load_gguf(w, *w.files.back());
     } else if (ends_with(path, ".safetensors")) {
-        METINE_LOG("mmap %s", path.c_str());
+        MINF_LOG("mmap %s", path.c_str());
         w.format = "safetensors";
         w.files.push_back(std::make_unique<MappedFile>(path));
         load_safetensors(w, *w.files.back());
     } else {
-        METINE_FAIL("%s: expected a .gguf file, a .safetensors file or a directory with model.safetensors.index.json",
+        MINF_FAIL("%s: expected a .gguf file, a .safetensors file or a directory with model.safetensors.index.json",
                  path.c_str());
     }
-    METINE_LOG("loaded %zu tensors from %zu file(s)", w.tensors.size(), w.files.size());
+    MINF_LOG("loaded %zu tensors from %zu file(s)", w.tensors.size(), w.files.size());
     return w;
 }

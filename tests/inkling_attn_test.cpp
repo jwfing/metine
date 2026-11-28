@@ -9,13 +9,13 @@
 #include <random>
 
 int main(int argc, char **argv) {
-    if (argc != 3) METINE_FAIL("usage: inkling_attn_test <inkling_model> <positions>");
+    if (argc != 3) MINF_FAIL("usage: inkling_attn_test <inkling_model> <positions>");
     InklingRef m(argv[1]);
     const InklingConfig &c = m.cfg;
     const uint32_t T = (uint32_t)atoi(argv[2]), D = c.head_dim, Hq = c.heads, Hkv = c.kv_heads, Q = Hq * D, KV = Hkv * D, R = Hq * c.d_rel,
                    KC = c.conv;
-    if (D != 128 || Hq != 3 * Hkv || c.d_rel > 32 || T == 0) METINE_FAIL("inkling_attn_test: unsupported sizes");
-    Gpu gpu(METINE_METALLIB);
+    if (D != 128 || Hq != 3 * Hkv || c.d_rel > 32 || T == 0) MINF_FAIL("inkling_attn_test: unsupported sizes");
+    Gpu gpu(MINF_METALLIB);
     struct Params {
         uint32_t hq, hkv, pos, lo, cap, n_chunks, ext, d_rel, full, conv;
         uint32_t off_q, off_k, off_v, off_gate, off_r, off_sink, off_kd, off_vd;
@@ -100,10 +100,10 @@ int main(int argc, char **argv) {
             }
             const double t = gpu.end_and_wait();
             if (stages > 3)
-                METINE_LOG("layer %d at position %u: %s %.1f us per visit (GPU time)", li, T - 1, stages == 4 ? "prep" : stages == 5 ? "prep + partial" : "prep + partial + combine",
+                MINF_LOG("layer %d at position %u: %s %.1f us per visit (GPU time)", li, T - 1, stages == 4 ? "prep" : stages == 5 ? "prep + partial" : "prep + partial + combine",
                         t * 1e6 / 200);
         }
-        METINE_LOG("layer %d (%s): %u positions, GPU attention vs InklingRef::attend max rel err %.3g", li, L.full ? "full" : "sliding", T, worst);
+        MINF_LOG("layer %d (%s): %u positions, GPU attention vs InklingRef::attend max rel err %.3g", li, L.full ? "full" : "sliding", T, worst);
         const uint32_t TB = 2048, cap_b = ((L.full ? T : c.window + TB) + 31) / 32 * 32;
         GpuBuf pb = gpu.alloc_buffer((uint64_t)TB * P * 4), qb = gpu.alloc_buffer((uint64_t)TB * Q * 4), rb = gpu.alloc_buffer((uint64_t)TB * R * 4),
                kcb = gpu.alloc_buffer((uint64_t)Hkv * cap_b * D * 2), vcb = gpu.alloc_buffer((uint64_t)Hkv * cap_b * D * 2), hkb = gpu.alloc_buffer(hk.bytes),
@@ -149,10 +149,10 @@ int main(int argc, char **argv) {
                 gpu.begin();
                 for (int n = 0; n < 10; n++)
                     gpu.dispatch("ink_attn_b", Hq, (bp.T + 31) / 32, 128, {qb.addr, rb.addr, relp.addr, kcb.addr, vcb.addr, pb.addr, ob.addr}, &bp, sizeof(bp));
-                METINE_LOG("layer %d: batched attention, %u queries at positions %u-%u: %.2f ms (GPU time)", li, bp.T, bp.pos0, bp.pos0 + bp.T - 1,
+                MINF_LOG("layer %d: batched attention, %u queries at positions %u-%u: %.2f ms (GPU time)", li, bp.T, bp.pos0, bp.pos0 + bp.T - 1,
                         gpu.end_and_wait() * 1e3 / 10);
             }
-            METINE_LOG("layer %d (%s): %u positions in chunks of %u (%s), batched GPU attention vs InklingRef::attend max rel err %.3g", li, L.full ? "full" : "sliding",
+            MINF_LOG("layer %d (%s): %u positions in chunks of %u (%s), batched GPU attention vs InklingRef::attend max rel err %.3g", li, L.full ? "full" : "sliding",
                     T, tb, small ? "ink_attn_bs" : "ink_attn_b", worst_k);
             worst_b = std::max(worst_b, worst_k);
         }

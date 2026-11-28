@@ -8,19 +8,19 @@
 #include <unordered_map>
 
 int main(int argc, char **argv) {
-    if (argc != 2) METINE_FAIL("usage: inkling_moe_test <inkling_mtw_dir>");
+    if (argc != 2) MINF_FAIL("usage: inkling_moe_test <inkling_mtw_dir>");
     InklingRef m(argv[1]);
-    if (m.wf.format != "mtw") METINE_FAIL("inkling_moe_test: %s is not an mtw directory", argv[1]);
+    if (m.wf.format != "mtw") MINF_FAIL("inkling_moe_test: %s is not an mtw directory", argv[1]);
     const InklingConfig &c = m.cfg;
     const uint32_t H = c.hidden, F = c.ffn, E = c.experts, K = c.top_k;
-    if (E > 256 || K > 32 || H % 32 || F % 32) METINE_FAIL("inkling_moe_test: unsupported sizes");
-    Gpu gpu(METINE_METALLIB);
+    if (E > 256 || K > 32 || H % 32 || F % 32) MINF_FAIL("inkling_moe_test: unsupported sizes");
+    Gpu gpu(MINF_METALLIB);
     gpu.map_weights(m.wf, UINT64_MAX);
     std::unordered_map<std::string, const Tensor *> by;
     for (const Tensor &t : m.wf.tensors) by[t.name] = &t;
     auto get = [&](const std::string &n) {
         auto it = by.find(n);
-        if (it == by.end()) METINE_FAIL("inkling_moe_test: missing tensor %s", n.c_str());
+        if (it == by.end()) MINF_FAIL("inkling_moe_test: missing tensor %s", n.c_str());
         return it->second;
     };
     GpuBuf x = gpu.alloc_buffer(H * 4), scores = gpu.alloc_buffer(E * 4), counter = gpu.alloc_buffer(4), ids = gpu.alloc_buffer(K * 4),
@@ -91,10 +91,10 @@ int main(int argc, char **argv) {
             if (same_ids) worst = std::max(worst, num / den);
             else if (near_tie) ties++;
             else id_miss++;
-            if (!same_ids) METINE_LOG("layer %d trial %d: GPU routing differs from the CPU order (%s)", li, trial, near_tie ? "near tie" : "real");
+            if (!same_ids) MINF_LOG("layer %d trial %d: GPU routing differs from the CPU order (%s)", li, trial, near_tie ? "near tie" : "real");
         }
     }
-    METINE_LOG("moe route+gate_up+down vs InklingRef::moe: %d runs, %d routing mismatches, %d near ties, max rel err %.3g", runs, id_miss, ties, worst);
+    MINF_LOG("moe route+gate_up+down vs InklingRef::moe: %d runs, %d routing mismatches, %d near ties, max rel err %.3g", runs, id_miss, ties, worst);
     const int N = 20;
     for (bool route_only : {true, false}) {
         gpu.begin();
@@ -105,7 +105,7 @@ int main(int argc, char **argv) {
                     gpu.barrier();
                 }
         const double t = gpu.end_and_wait();
-        METINE_LOG("moe decode, %d visits per token: %.3f ms per token (%s, GPU time over %d tokens)", c.visits(), t * 1e3 / N,
+        MINF_LOG("moe decode, %d visits per token: %.3f ms per token (%s, GPU time over %d tokens)", c.visits(), t * 1e3 / N,
                 route_only ? "route only" : "route + gate_up + down", N);
     }
     const uint32_t TB = 2048;
@@ -178,7 +178,7 @@ int main(int argc, char **argv) {
             }
         }
         ok_b &= pm == 0 && pw < tol;
-        METINE_LOG("grouped moe (%s), %u tokens per layer: %d checked tokens off (rel err > %.0e or not finite), %u checked per layer, max rel err %.3g (limit %.0e); "
+        MINF_LOG("grouped moe (%s), %u tokens per layer: %d checked tokens off (rel err > %.0e or not finite), %u checked per layer, max rel err %.3g (limit %.0e); "
                 "experts %.2f ms per layer (GPU time, mean of 10)",
                 gemv ? "gemv, fp32" : "matmul2d, fp16 activations", T, pm, cutoff, T / step, pw, tol, tb * 1e3 / c.layers);
     }

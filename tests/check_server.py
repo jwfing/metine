@@ -42,7 +42,7 @@ def stream(body):
 
 LOG.parent.mkdir(exist_ok=True)
 log = open(LOG, "w")
-srv = subprocess.Popen([str(ROOT / "build/metine"), "serve", "--models", "inkling=models/inkling-2-mini-mtw,qwen=models/qwen3.8-27b-mtw",
+srv = subprocess.Popen([str(ROOT / "build/minf"), "serve", "--models", "inkling=models/inkling-2-mini-mtw,qwen=models/qwen3.8-27b-mtw",
                         "--port", str(PORT), "--ctx", "8192"], cwd=ROOT, stderr=log, stdout=log)
 ok = True
 

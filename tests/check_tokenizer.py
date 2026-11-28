@@ -48,7 +48,7 @@ texts = [
     "\x01\x02\x1f\x7f control",
     "\u3000全角空格\u3000 \xa0nbsp\u2028sep\x85nel",
 ]
-texts.append((ROOT / "PRD.md").read_text())
+texts.append((ROOT / "docs/PRD.md").read_text())
 texts.append((MODEL / "chat_template.jinja").read_text())
 texts += ["<|message_user|><|content_text|>hi<|end_message|><|content_model_end_sampling|>", "x<|end_message|>y<|begin_of_text|>",
           "tool_declare<|content_xml|>{\"a\":1}", "It's  DONE'S done's ABC'LL"]
