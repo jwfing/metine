@@ -59,6 +59,7 @@ struct QwenGpu {
     void warmup();
     void prefill(const int32_t *toks, uint32_t n, const int32_t *next);
     void snapshot(const std::vector<int32_t> &toks, bool with_mtp);
+    void prepare_snapshot(uint32_t tokens, bool with_mtp);
     void write_snapshot(const std::string &path);
     uint32_t load_state(const std::string &path, const std::vector<int32_t> &prompt, bool need_mtp);
 
@@ -68,7 +69,8 @@ private:
     SpecResult spec;
     std::vector<uint8_t> snap;
     void encode_embed(uint32_t slot, uint64_t out);
-    void state_segments(bool with_mtp, const std::function<void(uint8_t *, uint64_t)> &f);
+    void state_segments(bool with_mtp, uint32_t n, const std::function<void(uint8_t *, uint64_t)> &f);
+    uint64_t snapshot_bytes(uint32_t tokens, bool with_mtp);
     void encode_layer(Layer &L, uint64_t xa, uint32_t p, uint32_t nb);
     void encode_batch(const int32_t *toks, uint32_t nb);
     void encode_prefill_layer(Layer &L, uint64_t xa, uint32_t p, uint32_t rows);

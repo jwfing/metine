@@ -83,6 +83,13 @@ kernel void gemm_q4(device int8_t *a [[buffer(0)]], device const float2 *as [[bu
     gemm_q4_body<64, 64, 4>(a, as, w, sb, c, p, tg, t, wsc, xsc);
 }
 
+kernel void gemm_q4_16(device int8_t *a [[buffer(0)]], device const float2 *as [[buffer(1)]], device uchar *w [[buffer(2)]],
+                       device const bfloat2 *sb [[buffer(3)]], device float *c [[buffer(4)]], constant GemmParams &p [[buffer(5)]],
+                       uint2 tg [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]]) {
+    threadgroup float2 wsc[8 * 64], xsc[8 * 16];
+    gemm_q4_body<16, 64, 4>(a, as, w, sb, c, p, tg, t, wsc, xsc);
+}
+
 kernel void quant_act(device const float *x [[buffer(0)]], device const float *nw [[buffer(1)]], device int8_t *q [[buffer(2)]],
                       device float2 *as [[buffer(3)]], constant QuantParams &p [[buffer(4)]],
                       uint row [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]],

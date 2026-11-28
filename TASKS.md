@@ -171,7 +171,7 @@
 
 - [x] T10.1 Qwen 全注意力预填充改用 `matmul2d`（32 个查询 × 32 个位置一块，QKᵀ 与 P·V 走张量单元，在线 softmax）：2048 行每层 44.9 → 8.3 ms；pp2048 363 → 391（`bench/regression.md`；单独 `metine bench` 409）、pp4096 316 → 399 tok/s（同一次 `metine bench` 前后对比）；长提示（3543 token）首 token 11.1 → 9.2 s。`kernel_test`、`batch_test`、`check_spec`、`check_spec_run`、`check_server` 通过。
 - [!] T10.2 MTP 草稿长度自适应与批量验证内核，未采用：固定草稿长度 k = 2 最快（k = 3–7 逐步变慢）；按上一轮接受数调 k，范围 1–2 时长提示只快约 2%，上限 3–5 时更慢。验证（nb = 2–8）试了 simdgroup 矩阵（half）与 `matmul2d`（half 激活 × int4，8 × 128 分块），都约 100–116 ms 且基本不随 nb 变，起点约为单 token 的 1.8–2 倍：simdgroup 矩阵在本机走普通 ALU；`matmul2d` 受每 64 个元素一组的尺度所限，每段 K = 64 都要读出结果。按实测接受数估算，长提示 k = 7 只比现在快约 5%，短提示不快。可能有效的路线是把权重先解码成 half 放进线程组内存、再用 `matmul2d` 跨大 K 计算，未做。
-- [ ] T10.3 `check_prompt_cache.py qwen` 的“剩余 4 个 token 合并起步”两项输出与不带缓存时不同（改 PRD 开头后出现，T10.1 前后都失败）：合并起步走 fp32 批量 GEMV，不带缓存时这几个 token 在 int8 GEMM 预填充里，数值不同，贪心在近似并列处分叉。需要决定是改测试还是改合并起步的路径。
+- [x] T10.3 提示缓存命中时输出与不带缓存时相同：有 `matmul2d` 时预填充所有段都走 int8 GEMM（≤ 16 行用 `gemm_q4_16`），删除合并起步；快照缓冲在预填充期间预先分配。`check_prompt_cache.py qwen` 6 项全部相同，剩余 4 个 token 首 token 194–197 ms（bench/prefill.md）。另：一次 `check_spec_run.py` 失败（`metine run` 退出码 1，错误行被我的输出过滤掉，原因未知），之后连续 8 次通过、12 次长提示预填充无错误，未复现。
 
 ## 以后再说
 

@@ -559,8 +559,9 @@ void QwenGpu::gemm(const QMat &m, uint64_t in, uint32_t in_stride, const Tensor 
     gpu.dispatch("quant_act", rows, 1, 256, {in, norm ? gpu.addr(*norm) : in, pf_a.addr, pf_as.addr}, &qp, sizeof(qp));
     gpu.barrier();
     GemmParams gp{(int32_t)rows, (int32_t)m.rows, (int32_t)k, add};
-    gpu.dispatch("gemm_q4", (m.rows + 63) / 64, (rows + 63) / 64, 128, {pf_a.addr, pf_as.addr, gpu.addr(*m.w), gpu.addr(*m.sb), out}, &gp,
-                 sizeof(gp));
+    const uint32_t tm = rows <= 16 ? 16 : 64;
+    gpu.dispatch(tm == 16 ? "gemm_q4_16" : "gemm_q4", (m.rows + 63) / 64, (rows + tm - 1) / tm, 128,
+                 {pf_a.addr, pf_as.addr, gpu.addr(*m.w), gpu.addr(*m.sb), out}, &gp, sizeof(gp));
     gpu.barrier();
 }
 
@@ -615,7 +616,7 @@ void QwenGpu::prefill(const int32_t *toks, uint32_t n, const int32_t *next) {
             t[i] = (uint32_t)toks[s0 + i];
             t[kPrefillMax + i] = next ? (uint32_t)next[s0 + i] : 0;
         }
-        if (rows <= kMaxBatch) {
+        if (!tensor) {
             for (uint32_t i = 0; i < rows; i++) t[rows + i] = t[kPrefillMax + i];
             gpu.begin();
             for (uint32_t b = 0; b < rows; b++) encode_embed(b, x.addr + b * H * 4);
@@ -648,12 +649,12 @@ void QwenGpu::prefill(const int32_t *toks, uint32_t n, const int32_t *next) {
     }
 }
 
-void QwenGpu::state_segments(bool with_mtp, const std::function<void(uint8_t *, uint64_t)> &f) {
+void QwenGpu::state_segments(bool with_mtp, uint32_t n, const std::function<void(uint8_t *, uint64_t)> &f) {
     const uint64_t row = (uint64_t)cfg.head_dim * 2;
     auto kv = [&](Layer &L) {
         for (int h = 0; h < cfg.kv_heads; h++) {
-            f(L.kcache.cpu + (uint64_t)h * max_ctx * row, (uint64_t)pos * row);
-            f(L.vcache.cpu + (uint64_t)h * max_ctx * row, (uint64_t)pos * row);
+            f(L.kcache.cpu + (uint64_t)h * max_ctx * row, (uint64_t)n * row);
+            f(L.vcache.cpu + (uint64_t)h * max_ctx * row, (uint64_t)n * row);
         }
     };
     for (Layer &L : layers) {
@@ -673,9 +674,26 @@ void QwenGpu::snapshot(const std::vector<int32_t> &toks, bool with_mtp) {
     if (with_mtp && !has_mtp) METINE_FAIL("qwen gpu: cannot save mtp state without mtp weights");
     const uint64_t ident = wf.files[0]->size;
     uint32_t hdr[6] = {0x5345354d, pos, (uint32_t)toks.size(), with_mtp, (uint32_t)ident, (uint32_t)(ident >> 32)};
-    snap.assign((const uint8_t *)hdr, (const uint8_t *)hdr + sizeof(hdr));
-    snap.insert(snap.end(), (const uint8_t *)toks.data(), (const uint8_t *)(toks.data() + toks.size()));
-    state_segments(with_mtp, [&](uint8_t *p, uint64_t n) { snap.insert(snap.end(), p, p + n); });
+    snap.resize(snapshot_bytes(pos, with_mtp));
+    memcpy(snap.data(), hdr, sizeof(hdr));
+    memcpy(snap.data() + sizeof(hdr), toks.data(), toks.size() * 4);
+    uint64_t off = sizeof(hdr) + toks.size() * 4;
+    state_segments(with_mtp, pos, [&](uint8_t *p, uint64_t n) {
+        if (off + n > snap.size()) METINE_FAIL("qwen gpu: snapshot larger than its computed size");
+        memcpy(snap.data() + off, p, n), off += n;
+    });
+    if (off != snap.size()) METINE_FAIL("qwen gpu: snapshot is %llu bytes, computed %zu", (unsigned long long)off, snap.size());
+}
+
+uint64_t QwenGpu::snapshot_bytes(uint32_t tokens, bool with_mtp) {
+    const uint64_t kv = (uint64_t)cfg.kv_heads * 2 * tokens * cfg.head_dim * 2;
+    uint64_t total = 6 * 4 + (uint64_t)tokens * 4 + (with_mtp ? kv : 0);
+    for (const Layer &L : layers) total += L.linear ? sizeof(L.cur) + L.conv_state[0].bytes + L.ssm[0].bytes : kv;
+    return total;
+}
+
+void QwenGpu::prepare_snapshot(uint32_t tokens, bool with_mtp) {
+    snap.assign(snapshot_bytes(tokens, with_mtp), 0);
 }
 
 void QwenGpu::write_snapshot(const std::string &path) {
@@ -712,7 +730,7 @@ uint32_t QwenGpu::load_state(const std::string &path, const std::vector<int32_t>
     reset();
     pos = hdr[1];
     bool ok = true;
-    state_segments(hdr[3] && has_mtp, [&](uint8_t *p, uint64_t n) { ok = ok && fread(p, 1, n, f) == n; });
+    state_segments(hdr[3] && has_mtp, pos, [&](uint8_t *p, uint64_t n) { ok = ok && fread(p, 1, n, f) == n; });
     uint8_t extra;
     ok = ok && fread(&extra, 1, 1, f) == 0;
     fclose(f);

@@ -34,8 +34,9 @@ ref_base, t_nc, _ = run(BASE, False)
 ref_long, _, _ = run(LONGER, False)
 ref_turn, _, _ = run(TURN, False)
 cases = [("miss, saves state", BASE, ref_base, False, 0), ("exact hit", BASE, ref_base, True, 200),
-         ("prefix hit, 4 remaining tokens (fused start, cache file kept)", LONGER, ref_long, True, 200),
-         ("same prefix hit again", LONGER, ref_long, True, 200),
+         ("prefix hit, 4 remaining tokens, saves the longer prefix", LONGER, ref_long, True, 200),
+         ("exact hit on the longer prefix", LONGER, ref_long, True, 200),
+         ("cache no longer a prefix, miss, saves state", BASE, ref_base, False, 0),
          ("prefix hit, 31 remaining tokens", TURN, ref_turn, True, 400)]
 if MODEL == "inkling":
     cases = [("miss, saves state", BASE, ref_base, False, 0), ("exact hit", BASE, ref_base, True, 200),

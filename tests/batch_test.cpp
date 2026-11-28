@@ -67,7 +67,7 @@ int main(int argc, char **argv) {
         bool ok = argmax(l, V) == argmax(ref[39].data(), V) && err <= 0.05 * scale;
         fails += !ok;
         printf("%s prefill (%s, chunk %u) of 39 tokens then 1 step vs token-by-token: max_abs_diff=%.3g (range %.3g), argmax %s\n",
-               ok ? "OK  " : "FAIL", chunk <= 8 ? "batched GEMV path" : "int8 GEMM path", chunk, err, scale, argmax(l, V) == argmax(ref[39].data(), V) ? "equal" : "DIFFERS");
+               ok ? "OK  " : "FAIL", m.tensor ? "int8 GEMM path" : "batched GEMV path", chunk, err, scale, argmax(l, V) == argmax(ref[39].data(), V) ? "equal" : "DIFFERS");
     }
     m.prefill_chunk = 512;
     {
