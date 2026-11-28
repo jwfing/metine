@@ -172,6 +172,11 @@
 - [x] T10.1 Qwen 全注意力预填充改用 `matmul2d`（32 个查询 × 32 个位置一块，QKᵀ 与 P·V 走张量单元，在线 softmax）：2048 行每层 44.9 → 8.3 ms；pp2048 363 → 391（`bench/regression.md`；单独 `metine bench` 409）、pp4096 316 → 399 tok/s（同一次 `metine bench` 前后对比）；长提示（3543 token）首 token 11.1 → 9.2 s。`kernel_test`、`batch_test`、`check_spec`、`check_spec_run`、`check_server` 通过。
 - [!] T10.2 MTP 草稿长度自适应与批量验证内核，未采用：固定草稿长度 k = 2 最快（k = 3–7 逐步变慢）；按上一轮接受数调 k，范围 1–2 时长提示只快约 2%，上限 3–5 时更慢。验证（nb = 2–8）试了 simdgroup 矩阵（half）与 `matmul2d`（half 激活 × int4，8 × 128 分块），都约 100–116 ms 且基本不随 nb 变，起点约为单 token 的 1.8–2 倍：simdgroup 矩阵在本机走普通 ALU；`matmul2d` 受每 64 个元素一组的尺度所限，每段 K = 64 都要读出结果。按实测接受数估算，长提示 k = 7 只比现在快约 5%，短提示不快。可能有效的路线是把权重先解码成 half 放进线程组内存、再用 `matmul2d` 跨大 K 计算，未做。
 - [x] T10.3 提示缓存命中时输出与不带缓存时相同：有 `matmul2d` 时预填充所有段都走 int8 GEMM（≤ 16 行用 `gemm_q4_16`），删除合并起步；快照缓冲在预填充期间预先分配。`check_prompt_cache.py qwen` 6 项全部相同，剩余 4 个 token 首 token 194–197 ms（bench/prefill.md）。另：一次 `check_spec_run.py` 失败（`metine run` 退出码 1，错误行被我的输出过滤掉，原因未知），之后连续 8 次通过、12 次长提示预填充无错误，未复现。
+- [x] T10.4 Qwen 预填充 GEMM 按 MLX PR #4802（int8 NAX 路径）改写：64 行一块时每个 SIMD 组独立做 16 × 64 × 32 的 `matmul2d`，x 按其寄存器布局从显存预取，4-bit 权重在线程组内存里解成 int8（每 32 个值先偶数半字节、后奇数，`quant_act` 按同样顺序写 x），双缓冲、每组一次屏障。`gemm_q4_bench` 23.9 → 26.5 TOPS；pp512 416 → 455、pp2048 391 → 419 tok/s（`bench/regression.md`）。≤ 16 行仍用原来直接读 int4 的内核（新结构每个权重都要解码，少行时更慢：3 行 77 → 92 ms），`quant_act` 按标志选顺序。数值不变（`kernel_test` 精确对照 ≤ 2.4e-7，各段长 logits 相同）。没做 MLX 的“偏置项最后用一次矩阵乘补上”与尺度向量读取：照写的两版尾处理反而慢到 13–18 TOPS。
+- [!] T10.5 ANE 验证可行性（参考“GPU 起草、ANE 跑主模型批量验证”的做法），本机不采用。用 Core ML（coremltools 9.0，MIL 构图）测 8 个 FFN 块（5120 → 17408 → 5120，共 1.43 B 参数），`CPU_AND_NE`：
+  - int4 分块量化（块长 32）在任何尺寸都不上 ANE（`MLComputePlan` 显示全在 CPU）；fp16、int8 按通道上 ANE，1024 × 1024 这种小矩阵仍在 CPU。
+  - int8 按通道：1 / 4 / 8 个 token 都是 13.8 ms（约 104 GB/s）；4-bit 调色板（uniform，每 16 通道一组）：1 / 8 个 token 都是 10.8 ms。耗时不随 token 数变，但同样的权重 metine GPU 单 token 约 3.2 ms、8 个 token 约 13 ms（按 T10.2 的验证成本推算）。
+  - 按 Qwen MTP 每轮最多约 3.3–3.7 个 token 估算，ANE 每 token 约为 GPU（k = 2）的 1.4 倍，且 DeltaNet 的逐 token 递归与回滚不适合 ANE。功耗未测。
 
 ## 以后再说
 

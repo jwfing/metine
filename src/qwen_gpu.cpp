@@ -21,7 +21,7 @@ const uint32_t kPrefillMax = 1024;
 struct QuantParams {
     uint32_t m, k;
     float eps;
-    uint32_t norm, stride, swiglu;
+    uint32_t norm, stride, swiglu, perm;
 };
 
 struct GemmParams {
@@ -555,11 +555,12 @@ void QwenGpu::gemm(const QMat &m, uint64_t in, uint32_t in_stride, const Tensor 
                    uint32_t rows) {
     if (!m.sb) METINE_FAIL("qwen gpu: prefill gemm needs MLX 4-bit weights (%s is %s)", m.w->name.c_str(), m.type.c_str());
     const uint32_t k = m.k;
-    QuantParams qp{rows, k, cfg.eps, norm != nullptr, in_stride, swiglu};
+    if (k % 64) METINE_FAIL("qwen gpu: prefill gemm needs k divisible by 64 (%s has %u)", m.w->name.c_str(), k);
+    const uint32_t tm = rows <= 16 ? 16 : 64;
+    QuantParams qp{rows, k, cfg.eps, norm != nullptr, in_stride, swiglu, tm == 64};
     gpu.dispatch("quant_act", rows, 1, 256, {in, norm ? gpu.addr(*norm) : in, pf_a.addr, pf_as.addr}, &qp, sizeof(qp));
     gpu.barrier();
     GemmParams gp{(int32_t)rows, (int32_t)m.rows, (int32_t)k, add};
-    const uint32_t tm = rows <= 16 ? 16 : 64;
     gpu.dispatch(tm == 16 ? "gemm_q4_16" : "gemm_q4", (m.rows + 63) / 64, (rows + tm - 1) / tm, 128,
                  {pf_a.addr, pf_as.addr, gpu.addr(*m.w), gpu.addr(*m.sb), out}, &gp, sizeof(gp));
     gpu.barrier();

@@ -249,22 +249,24 @@ double test_gemm_q4(Gpu &gpu, uint32_t M, uint32_t N, uint32_t K, bool norm, boo
     struct {
         uint32_t m, k;
         float eps;
-        uint32_t norm, stride, swiglu;
-    } qp{M, K, 1e-6f, norm, K, 0};
+        uint32_t norm, stride, swiglu, perm;
+    } qp{M, K, 1e-6f, norm, K, 0, M > 16};
     struct {
         int32_t m, n, k, add;
     } gp{(int32_t)M, (int32_t)N, (int32_t)K, add};
     gpu.begin();
     gpu.dispatch("quant_act", M, 1, 256, {x.addr, nw.addr, a.addr, as.addr}, &qp, sizeof(qp));
     gpu.barrier();
-    gpu.dispatch("gemm_q4", (N + 63) / 64, (M + 63) / 64, 128, {a.addr, as.addr, w.addr, sb.addr, y.addr}, &gp, sizeof(gp));
+    const uint32_t tm = M <= 16 ? 16 : 64;
+    gpu.dispatch(tm == 16 ? "gemm_q4_16" : "gemm_q4", (N + 63) / 64, (M + tm - 1) / tm, 128, {a.addr, as.addr, w.addr, sb.addr, y.addr}, &gp,
+                 sizeof(gp));
     gpu.end_and_wait();
     std::vector<float> ref((uint64_t)M * N), xin(K);
     const int8_t *aq = (const int8_t *)a.cpu;
     const float *asf = (const float *)as.cpu;
     for (uint32_t m = 0; m < M; m++) {
         if (exact) {
-            for (uint32_t k = 0; k < K; k++) xin[k] = (float)aq[(uint64_t)m * K + k] * asf[2 * ((uint64_t)m * G + k / 64)];
+            for (uint32_t k = 0; k < K; k++) xin[k] = (float)aq[(uint64_t)m * K + (qp.perm ? (k & ~7u) + (k & 1 ? 4 : 0) + (k & 7) / 2 : k)] * asf[2 * ((uint64_t)m * G + k / 64)];
         } else {
             std::copy(xf + (uint64_t)m * K, xf + (uint64_t)(m + 1) * K, xin.begin());
             if (norm) rms_norm(xin.data(), nf, (int)K, 1e-6f, xin.data());
@@ -620,6 +622,7 @@ int main(int argc, char **argv) {
         {"gemm_q4 exact 128x256x512", 1e-5, [](Gpu &g) { return test_gemm_q4(g, 128, 256, 512, false, false, true); }},
         {"gemm_q4 exact norm add 77x200x1024 (ragged)", 1e-5, [](Gpu &g) { return test_gemm_q4(g, 77, 200, 1024, true, true, true); }},
         {"gemm_q4 exact 50x130x576 (9 groups, plain act)", 1e-5, [](Gpu &g) { return test_gemm_q4(g, 50, 130, 576, false, false, true); }},
+        {"gemm_q4_16 exact norm add 13x200x1024", 1e-5, [](Gpu &g) { return test_gemm_q4(g, 13, 200, 1024, true, true, true); }},
         {"gemm_q4 vs float act 96x320x5120 norm", 2e-2, [](Gpu &g) { return test_gemm_q4(g, 96, 320, 5120, true, false, false); }},
         {"moe NVFP4 gate_up+down, 8 of 16 experts", 1e-5, [](Gpu &g) { return test_moe(g, false); }},
         {"moe MXFP8 gate_up+down, 8 of 16 experts", 1e-5, [](Gpu &g) { return test_moe(g, true); }},

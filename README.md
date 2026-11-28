@@ -56,13 +56,13 @@ metine tune -m models/inkling-2-mini-mtw
 
 | 指标 | metine | llama.cpp | MLX | 相对最快现有实现 |
 |---|---|---|---|---|
-| Qwen 4-bit 解码 tg128 | 17.5 tok/s（257 GB/s，提交开销 0.19%） | 16.1（Q4_K_M） | 18.4 | 0.95 |
-| Qwen 4-bit 推测解码，代码提示（MTP k = 2） | 30.4 tok/s | | | 1.66 |
-| Qwen 4-bit 预填充 pp512 / pp2048 | 416 / 391 tok/s | 309 / 307 | 392 / 411 | 1.06 / 0.95 |
-| Qwen IQ3_S 解码 tg128 | 15.4 tok/s | 18.2 | | 0.85 |
-| Inkling 解码 tg128 | 49.0 tok/s（提交开销 1.6%） | 35.3（IQ4_NL） | 不支持 | 1.39 |
-| Inkling DSpark 推测解码，代码提示（草稿长度 2） | 57.3 tok/s | | 不支持 | 1.62 |
-| Inkling 预填充 pp512 / pp2048 | 1020 / 1130 tok/s | 435 / 373 | 不支持 | 2.34 / 3.03 |
+| Qwen 4-bit 解码 tg128 | 17.4 tok/s（255 GB/s，提交开销 0.19%） | 16.1（Q4_K_M） | 18.4 | 0.95 |
+| Qwen 4-bit 推测解码，代码提示（MTP k = 2） | 29.3 tok/s | | | 1.60 |
+| Qwen 4-bit 预填充 pp512 / pp2048 | 455 / 419 tok/s | 309 / 307 | 392 / 411 | 1.16 / 1.02 |
+| Qwen IQ3_S 解码 tg128 | 15.0 tok/s | 18.2 | | 0.83 |
+| Inkling 解码 tg128 | 48.8 tok/s（提交开销 1.6%） | 35.3（IQ4_NL） | 不支持 | 1.38 |
+| Inkling DSpark 推测解码，代码提示（草稿长度 2） | 56.2 tok/s | | 不支持 | 1.59 |
+| Inkling 预填充 pp512 / pp2048 | 1013 / 1116 tok/s | 435 / 373 | 不支持 | 2.33 / 3.00 |
 | Inkling 短提示预填充 pp16 / pp48（专家阈值 4，T9.4） | 169 / 346 tok/s | | 不支持 | |
 
 `python bench/regression.py [--llama]` 重跑 metine 的全部基准（llama.cpp 只在加 `--llama` 时重跑，否则取 T0.9 的数；MLX 不重跑），写入 `bench/regression.md` 与 `.json`，与上次结果比较：吞吐下降超过 5% 或提交开销升高超过 1 个百分点时退出码为 1。

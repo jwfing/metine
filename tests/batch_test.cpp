@@ -79,8 +79,8 @@ int main(int argc, char **argv) {
         struct {
             uint32_t m, k;
             float eps;
-            uint32_t norm, stride, swiglu;
-        } qp{M, K, m.cfg.eps, 1, K, 0};
+            uint32_t norm, stride, swiglu, perm;
+        } qp{M, K, m.cfg.eps, 1, K, 0, 1};
         struct {
             int32_t m, n, k, add;
         } gp{(int32_t)M, (int32_t)N, (int32_t)K, 0};
