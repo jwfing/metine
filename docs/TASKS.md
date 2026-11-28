@@ -123,6 +123,10 @@ Status: `[ ]` open, `[x]` done, `[!]` tried and not adopted or not achieved (rea
 - [x] T10.6 Batch verification on matrix units (half weights in threadgroup memory, `matmul2d` across full K) for nb >= 4.
 - [x] T10.7 Confidence-adaptive MTP draft length (code prompt 44.7 tok/s).
 
+## M11 Documentation
+
+- [x] T11.1 Restructure the README around models, per-model benchmark charts, source installation, use, and contribution paths.
+
 ## Later
 
 - Vision input.
