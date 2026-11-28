@@ -10,13 +10,13 @@ from compare_layers import compare, read_dump
 
 ROOT = Path(__file__).resolve().parent.parent
 GGUF = ROOT / "models/ISTA-DASLab__Qwen3.8-27B-GSQ-RCO-GGUF/Qwen3.8-27B-GSQ-RCO-IQ3_S.gguf"
-M5W = ROOT / "models/qwen3.8-27b-iq3s-m5w"
+MTW = ROOT / "models/qwen3.8-27b-iq3s-mtw"
 TMP = ROOT / ".tmp"
 BACKEND = sys.argv[1] if len(sys.argv) > 1 else "gpu"
 N_GEN = int(sys.argv[2]) if len(sys.argv) > 2 else 256
 LAYER_TOL = 2e-3
 
-tok = AutoTokenizer.from_pretrained(str(M5W))
+tok = AutoTokenizer.from_pretrained(str(MTW))
 prompt = tok.apply_chat_template([{"role": "user", "content": "Write a short story about a lighthouse keeper who finds a message in a bottle."}],
                                  add_generation_prompt=True, enable_thinking=False, tokenize=False)
 prompt = tok.encode(prompt, add_special_tokens=False)
@@ -36,9 +36,9 @@ def run(cmd):
 
 ref_ids = run([str(ROOT / "build/llama_dump"), str(GGUF), str(files["ref_logits"]), str(N_GEN), str(files["ref_layers"])])
 if BACKEND == "gpu-greedy":
-    got_ids = run([str(ROOT / "build/qwen_dump"), "gpu-greedy", str(M5W), str(files["got_logits"]), str(N_GEN)])
+    got_ids = run([str(ROOT / "build/qwen_dump"), "gpu-greedy", str(MTW), str(files["got_logits"]), str(N_GEN)])
 else:
-    got_ids = run([str(ROOT / "build/qwen_dump"), "gpu", str(M5W), str(files["got_logits"]), str(N_GEN), str(files["got_layers"])])
+    got_ids = run([str(ROOT / "build/qwen_dump"), "gpu", str(MTW), str(files["got_logits"]), str(N_GEN), str(files["got_layers"])])
 ok = True
 if BACKEND == "gpu":
     bad = compare(read_dump(files["got_layers"]), read_dump(files["ref_layers"]), LAYER_TOL)

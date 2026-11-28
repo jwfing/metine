@@ -8,9 +8,9 @@
 #include <unordered_map>
 
 int main(int argc, char **argv) {
-    if (argc != 2) METINE_FAIL("usage: inkling_moe_test <inkling_m5w_dir>");
+    if (argc != 2) METINE_FAIL("usage: inkling_moe_test <inkling_mtw_dir>");
     InklingRef m(argv[1]);
-    if (m.wf.format != "m5w") METINE_FAIL("inkling_moe_test: %s is not an m5w directory", argv[1]);
+    if (m.wf.format != "mtw") METINE_FAIL("inkling_moe_test: %s is not an mtw directory", argv[1]);
     const InklingConfig &c = m.cfg;
     const uint32_t H = c.hidden, F = c.ffn, E = c.experts, K = c.top_k;
     if (E > 256 || K > 32 || H % 32 || F % 32) METINE_FAIL("inkling_moe_test: unsupported sizes");

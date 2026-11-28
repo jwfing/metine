@@ -8,11 +8,11 @@ from transformers import AutoTokenizer
 ROOT = Path(__file__).resolve().parent.parent
 MLX = ROOT / "models/mlx-community__Qwen3.8-27B-4bit"
 MTP = ROOT / "models/mlx-community__Qwen3.8-27B-MTP-4bit"
-M5W = ROOT / "models/qwen3.8-27b-m5w"
+MTW = ROOT / "models/qwen3.8-27b-mtw"
 TMP = ROOT / ".tmp"
 K = int(sys.argv[1]) if len(sys.argv) > 1 else 3
 
-tok = AutoTokenizer.from_pretrained(str(M5W))
+tok = AutoTokenizer.from_pretrained(str(MTW))
 text = tok.apply_chat_template([{"role": "user", "content": "Name three rivers in Asia."}], add_generation_prompt=True,
                                enable_thinking=False, tokenize=False)
 prompt = tok.encode(text, add_special_tokens=False)
@@ -31,7 +31,7 @@ def run(cmd):
 
 dump = str(ROOT / "build/qwen_dump")
 ref = run([dump, "ref-mtp", str(MLX), str(ref_l), str(K), str(MTP)])
-got = run([dump, "gpu-mtp", str(M5W), str(got_l), str(K)])
+got = run([dump, "gpu-mtp", str(MTW), str(got_l), str(K)])
 a, b = np.fromfile(ref_l, np.float32), np.fromfile(got_l, np.float32)
 ref_l.unlink()
 got_l.unlink()

@@ -8,7 +8,7 @@
 
 int main(int argc, char **argv) {
     if (argc != 3 && (argc != 4 || (strcmp(argv[3], "--prefill") != 0 && strcmp(argv[3], "--prefill-vs-step") != 0)))
-        METINE_FAIL("usage: inkling_gpu_test <inkling_m5w_dir> <n> [--prefill | --prefill-vs-step]  (prompt token ids on stdin)");
+        METINE_FAIL("usage: inkling_gpu_test <inkling_mtw_dir> <n> [--prefill | --prefill-vs-step]  (prompt token ids on stdin)");
     const bool batched = argc == 4;
     std::vector<int32_t> prompt;
     int32_t id;

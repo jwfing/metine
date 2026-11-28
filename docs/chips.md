@@ -37,7 +37,7 @@
 
 ## `metine tune`（T9.4）
 
-- `metine tune -m <inkling_m5w_dir>`：在当前机器上实测，写 `<模型目录>/tune-<设备名>-<核数>c.txt`（一行，格式同 `METINE_INK_TUNE`）。`InklingGpu` 加载时读取并打印来源；优先级：默认值 < 调参文件 < `METINE_INK_TUNE`。内存不够时块长仍会按工作集往下降。
+- `metine tune -m <inkling_mtw_dir>`：在当前机器上实测，写 `<模型目录>/tune-<设备名>-<核数>c.txt`（一行，格式同 `METINE_INK_TUNE`）。`InklingGpu` 加载时读取并打印来源；优先级：默认值 < 调参文件 < `METINE_INK_TUNE`。内存不够时块长仍会按工作集往下降。
 - 测法：4096 个伪随机 token。先在块长上比较 `ink_q8_m2d` 与 `ink_q8_mm`；再依次测稠密、专家、注意力三个阈值：每个规模分别全走 GEMV / 逐 token 注意力与全走矩阵乘，取预填充耗时的最小值（稠密与专家从位置 0 起测 5 次；注意力的耗时随上下文变长，先预填充 1024 个 token 再测 3 次）；阈值取从小到大连续“GEMV 不慢”的最大规模，遇到第一个更慢的规模就停。最后比较 2048 / 1024 / 512 块长预填充 4096 个 token。`matmul2d` 不可用时只测块长，文件名加 `-fallback`。有测试用的环境变量（`METINE_INK_TUNE`、`METINE_NO_TENSOR`、`METINE_WORKING_SET_GB`）时拒绝运行。本机约 71 秒。
 - 本机结果：`chunk=2048,dense_gemv=16,attn_scalar=16,expert_gemv=4,dense_mm=0`，与改后的默认值相同。
   - 专家：8 个 token 起矩阵乘更快（32 个 token：GEMV 212.8 ms，矩阵乘 113.8 ms）。原阈值 48 是专家矩阵乘按块分线程组（83266b6）之前定的，已过时；默认值改为 4。

@@ -131,8 +131,8 @@ std::string InkTune::path(const std::string &dir, const Device &d, bool tensor) 
 InklingGpu::InklingGpu(const std::string &dir, uint32_t max_ctx_, bool tune_file)
     : cfg(load_inkling_config(dir)), wf(load_weights(dir)), gpu(METINE_METALLIB), max_ctx(max_ctx_) {
     const InklingConfig &c = cfg;
-    if (wf.format != "m5w" || std::find(wf.st_meta.begin(), wf.st_meta.end(), std::make_pair(std::string("model"), std::string("inkling2_loop"))) == wf.st_meta.end())
-        METINE_FAIL("inkling gpu: %s is not an inkling m5w directory (run metine convert)", dir.c_str());
+    if (wf.format != "mtw" || std::find(wf.st_meta.begin(), wf.st_meta.end(), std::make_pair(std::string("model"), std::string("inkling2_loop"))) == wf.st_meta.end())
+        METINE_FAIL("inkling gpu: %s is not an inkling mtw directory (run metine convert)", dir.c_str());
     if (c.head_dim != (int)kHead || c.heads != 3 * c.kv_heads || c.d_rel > 16 || c.d_rel % 8 || c.experts > 256 || c.experts % 32 || c.top_k > 32 || c.hidden % 256 ||
         c.ffn % 32 || c.gate_rank % 32 || 3 * c.hidden > 4 * 1728 || c.heads * (int)kHead > 4 * 1728 || c.layers % c.block || c.layers / c.block > 4 || c.loop_start % c.block ||
         c.loop_end - c.loop_start != 2 * c.block || c.conv < 2 || c.conv > 9 || max_ctx == 0)

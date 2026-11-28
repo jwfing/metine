@@ -13,7 +13,7 @@ MLX = ROOT / "models/mlx-community__Qwen3.8-27B-4bit"
 MTP = ROOT / "models/mlx-community__Qwen3.8-27B-MTP-4bit"
 GGUF = ROOT / "models/ISTA-DASLab__Qwen3.8-27B-GSQ-RCO-GGUF/Qwen3.8-27B-GSQ-RCO-IQ3_S.gguf"
 MODE = sys.argv[1] if len(sys.argv) > 1 else "mlx"
-DST = ROOT / ("models/qwen3.8-27b-m5w" if MODE == "mlx" else "models/qwen3.8-27b-iq3s-m5w")
+DST = ROOT / ("models/qwen3.8-27b-mtw" if MODE == "mlx" else "models/qwen3.8-27b-iq3s-mtw")
 
 
 def tensors(files):
@@ -41,7 +41,7 @@ def f32(dtype, raw):
     raise SystemExit(f"unexpected dtype {dtype}")
 
 
-dst, meta, header_len = tensors([DST / "model.m5w"])
+dst, meta, header_len = tensors([DST / "model.mtw"])
 cfg = json.load(open(MLX / "config.json"))["text_config"]
 bad = 0
 raws, conv, negexp, fused = {}, {}, {}, {}

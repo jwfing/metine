@@ -69,12 +69,12 @@
   - 预填充：每次用不同的随机词提示（避免缓存命中），`max_tokens` 为 1，按整个请求的耗时计算，每种长度 3 次。
   - 逐 token 解码：同一提示（长文：“Write a long, detailed essay about the history of the Roman Empire.”；代码：PRD 的 ISO 8601 提示）分别生成 128 与 256 个 token（代码为 32 与 256），用两次耗时之差除以多出的 token 数，抵消预填充与 HTTP 开销，各 2 次。每次请求都生成满 `max_tokens`（脚本打印的是响应里的 `completion_tokens`，均为 `128->256`、`32->256`）。
 - 推测解码：oMLX 用上面的差分法（代码 32 → 256，长文 128 → 256）。metine 服务端不支持 DSpark，用 `metine run --temp 0 -n 256 --dspark <DSPARK Q8_0 gguf> --spec 2`，取日志里第 1 到 255 个 token 的解码速度（不含预填充）。两边的计时路径与 token 区间不同，这一行只作参考。
-- metine：`metine serve --models inkling=models/inkling-2-mini-m5w`。
+- metine：`metine serve --models inkling=models/inkling-2-mini-mtw`。
 - oMLX：`omlx-cli serve --no-cache --headless --base-path <项目内临时目录>`，模型指向 `~/.omlx/models/inkling-2-mini`。逐 token 解码时在模型设置里关掉 `mtp_enabled`，日志里确认没有 `MTP path activated`。推测解码时打开 `mtp_enabled`，与本机 oMLX 对这个模型的设置相同。
 
 ## 差异与限制
 
-- 权重：两边都来自同一份官方权重（oMLX 目录与官方 safetensors 都约 19.5 GB）。oMLX 稠密层是 bf16；专家按 oMLX `patches/inkling2/model.py` 以 MLX 的 `nvfp4`（组 16，U8 存 E4M3 尺度，另有每个专家的 F32 amax）与 `mxfp8`（组 32）读取，4 / 8 bit 码打包进 U32，即原生格式重新打包。metine 的 m5w 稠密层转为 Q8_0，专家保留原生 NVFP4 / MXFP8 字节。
+- 权重：两边都来自同一份官方权重（oMLX 目录与官方 safetensors 都约 19.5 GB）。oMLX 稠密层是 bf16；专家按 oMLX `patches/inkling2/model.py` 以 MLX 的 `nvfp4`（组 16，U8 存 E4M3 尺度，另有每个专家的 F32 amax）与 `mxfp8`（组 32）读取，4 / 8 bit 码打包进 U32，即原生格式重新打包。metine 的 mtw 稠密层转为 Q8_0，专家保留原生 NVFP4 / MXFP8 字节。
 - 每个 token 读的字节：按 A19，metine 约 3.7 GB，稠密层 bf16 时约 5.4 GB，比值约 1.46，与逐 token 解码的 1.43 倍相近。逐 token 解码的差距大部分可以由这个格式差异解释。
 - 本文只比速度，没有比输出质量；metine 把稠密层从 bf16 重量化为 Q8_0。
 - 解码与推测解码各只测 2 次；oMLX 推测解码在长文提示上两次相差约 11%。

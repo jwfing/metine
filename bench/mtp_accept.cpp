@@ -25,7 +25,7 @@ double now() { return std::chrono::duration<double>(std::chrono::steady_clock::n
 }
 
 int main(int argc, char **argv) {
-    if (argc != 4) METINE_FAIL("usage: mtp_accept <m5w_dir> <n_gen> <k_max>");
+    if (argc != 4) METINE_FAIL("usage: mtp_accept <mtw_dir> <n_gen> <k_max>");
     const std::string dir = argv[1];
     const int n_gen = atoi(argv[2]), kmax = atoi(argv[3]);
     if (n_gen < 8 || kmax < 1 || kmax > 8) METINE_FAIL("n_gen >= 8 and 1 <= k_max <= 8");

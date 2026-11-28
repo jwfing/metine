@@ -2,7 +2,7 @@
 
 - 日期：2026-11-24
 - 状态：草案 v3（v1 为纯 CPU 方案，已废弃；v2 以 GPU 为主；v3（2026-11-27）加多芯片支持，见 5.6、6.2）
-- 名字：metine 取自 Metal + inference + engine；2026-11-27 前叫 m5e（M5 engine），文档与提交记录里的旧名指同一个引擎。权重格式仍叫 m5w，已转换的模型不用重转。
+- 名字：metine 取自 Metal + inference + engine；2026-11-27 前叫 m5e（M5 engine），文档与提交记录里的旧名指同一个引擎。权重格式原叫 m5w，2026-11-27 改名 mtw（metine weights），已转换的模型把 `model.m5w` 改名为 `model.mtw` 即可，不用重转（加载只认文件名）。
 - 配套文档：[TASKS.md](./TASKS.md)、[agents.md](./agents.md)
 
 ## 1. 目标
@@ -258,7 +258,7 @@ Qwen 4-bit 档用 MLX 4-bit 权重（每 token 14.42 GB）。GGUF Q4_K_M 每 tok
 | Inkling 推测解码，代码类文本 | ≥ 90 tok/s | ≥ 55 tok/s | 验证 3 个 token 用到约 22 个专家，接近读权重下限；峰值带宽下估算上限约 74；实测 55.35–55.5（T6.7） |
 | Inkling 预填充（2K 到 4K） | ≥ 2000 tok/s | ≥ 285 tok/s | 原生 NVFP4 的 E4M3 块尺度不能直接喂 `matmul2d`（T0.2），专家用 simdgroup_matrix；实测 pp2048 300、pp4096 288–289 |
 | Inkling 矩阵乘吞吐（预填充） | ≥ `matmul2d` 峰值 80% | 不适用（专家与稠密投影用 simdgroup_matrix） | 同上 |
-| Inkling 贪心输出与参考一致 | 前 256 个 token | 对照 `InklingRef`（同一 m5w）续写 256 个位置，逐位置 top-1 一致；不一致只允许在近似并列处（参考中这两个 token 的 logit 差 < 0.1，`inkling_gpu_test` 判定） | 与 llama.cpp 的分歧来自不同量化与路由近似并列（T5.5）；实测 282 个位置 280 个一致，2 个分歧处差 0.083、0.0094 |
+| Inkling 贪心输出与参考一致 | 前 256 个 token | 对照 `InklingRef`（同一 mtw）续写 256 个位置，逐位置 top-1 一致；不一致只允许在近似并列处（参考中这两个 token 的 logit 差 < 0.1，`inkling_gpu_test` 判定） | 与 llama.cpp 的分歧来自不同量化与路由近似并列（T5.5）；实测 282 个位置 280 个一致，2 个分歧处差 0.083、0.0094 |
 
 ### 6.2 多芯片（M9，v3）
 

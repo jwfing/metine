@@ -7,7 +7,7 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parent.parent
 SRC = ROOT / "models/thinkingmachines__Inkling-2-Mini"
-DST = ROOT / "models/inkling-2-mini-m5w"
+DST = ROOT / "models/inkling-2-mini-mtw"
 
 
 def tensors(path):
@@ -24,7 +24,7 @@ def bf16(raw):
 
 
 src, _ = tensors(SRC / "model-00001-of-00001.safetensors")
-dst, meta = tensors(DST / "model.m5w")
+dst, meta = tensors(DST / "model.mtw")
 cfg = json.load(open(SRC / "config.json"))["text_config"]
 H = cfg["hidden_size"]
 bad = 0

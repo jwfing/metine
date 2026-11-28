@@ -467,15 +467,15 @@ void usage() {
     fprintf(stderr, "usage:\n"
                     "  metine info <model.gguf | model.safetensors | model_dir>\n"
                     "  metine device\n"
-                    "  metine tune -m <inkling_m5w_dir>\n"
-                    "  metine run -m <m5w_dir> -p <prompt> [--raw] [--no-think] [--effort none|minimal|low|medium|high|xhigh|max] [-n N] [--ctx N]\n"
+                    "  metine tune -m <inkling_mtw_dir>\n"
+                    "  metine run -m <mtw_dir> -p <prompt> [--raw] [--no-think] [--effort none|minimal|low|medium|high|xhigh|max] [-n N] [--ctx N]\n"
                     "          [--temp T] [--top-k K] [--top-p P] [--min-p P] [--presence X] [--repeat X] [--seed S] [--spec K] [--prefill-chunk N]\n"
                     "          [--prompt-cache FILE]\n"
-                    "  metine bench -m <m5w_dir> [-p N] [-n N] [--prefill-chunk N]\n"
+                    "  metine bench -m <mtw_dir> [-p N] [-n N] [--prefill-chunk N]\n"
                     "  metine convert <mlx_model_dir> <out_dir> [mlx_mtp_dir]\n"
                     "  metine convert <model.gguf> <out_dir> <hf_config_dir>\n"
                     "  metine convert <inkling_dir> <out_dir>\n"
-                    "  metine serve --models name=m5w_dir[,name=m5w_dir...] [--port 8080] [--ctx N]\n");
+                    "  metine serve --models name=mtw_dir[,name=mtw_dir...] [--port 8080] [--ctx N]\n");
     exit(1);
 }
 

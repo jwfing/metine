@@ -17,7 +17,7 @@ REF = ROOT / ".tmp/layers_ref.bin"
 MLX = ROOT / ".tmp/layers_mlx.bin"
 TOL = 2e-3
 BACKEND = sys.argv[1] if len(sys.argv) > 1 else "ref"
-WEIGHTS = MODEL if BACKEND == "ref" else ROOT / "models/qwen3.8-27b-m5w"
+WEIGHTS = MODEL if BACKEND == "ref" else ROOT / "models/qwen3.8-27b-mtw"
 
 model, tok = load(str(MODEL))
 model.set_dtype(mx.float32)

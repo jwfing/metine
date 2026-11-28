@@ -22,14 +22,14 @@
 - A10 采样惩罚：presence 与 repetition 惩罚只作用于已生成的 token，不含提示词（与 vLLM 的 presence_penalty 一致）。处理顺序取 HF/vLLM 方式：惩罚 → 温度 → top_k → 对重新归一化的分布做 top_p → min_p（相对最大概率）。与 mlx-lm 不同：mlx-lm 在温度 1 下先做 top_p、min_p、top_k，最后才除以温度。默认参数取 Qwen 模型卡：思考模式 temperature 1.0、top_p 0.95、top_k 20；非思考模式 temperature 0.7、top_p 0.8、top_k 20、presence 1.5。
 - A11 Qwen 每层调度数：线性层有 5 处全局依赖（输入归一化与投影、卷积与递归、输出投影与残差、FFN 输入投影、FFN 输出与残差），注意力层有 7 处（多出 RoPE 与缓存写入、分块注意力、合并）。原定“每层 ≤ 4”做不到，也不是 PRD 指标；改为按 PRD 第 6 节“每 token 提交与同步开销 < 3%”验收：64 层合计约 355 次调度，按 T0.7 的 1.13 µs/次约 0.4 ms，约为 token 时间的 0.8%。
 - A12 命令预编码：每个命令缓冲的编码在提交前串行进行，在关键路径上；T2.8 实测提交、编码与同步合计占解码墙钟 0.17%–0.19%（tg128），间接命令缓冲预编码最多省下这部分，不实现。零分配的范围：生成循环的结果向量与输出文本预留容量，逐 token 增量解码；`MTL4CommitOptions`、信号量与回调块仍每个命令缓冲新建一次（反馈回调只触发一次，不能复用），贪心路径下为每 16 个 token 一次。
-- A13 IQ3_S 文件的格式：该文件是逐张量混合量化（IQ3_S、IQ3_XXS、IQ4_XS、Q4_K、Q2_K、IQ2_S、IQ2_XS、IQ2_XXS、IQ1_M、BF16 共 10 种）。`metine convert <gguf> <out> <hf_dir>` 原样保留每个量化张量的字节，配置与分词器取同一模型的 HF 目录，转换时核对 GGUF 超参数与词表。llama.cpp 转换把 DeltaNet 的 V 头改成平铺顺序（V 头 h 用 K 头 h % 16），`ssm_a` 存 −exp(A_log)，归一化权重已含 +1；m5w 用元数据 `v_heads` 记录头顺序，小张量统一存 F32，两条路径共用内核。
+- A13 IQ3_S 文件的格式：该文件是逐张量混合量化（IQ3_S、IQ3_XXS、IQ4_XS、Q4_K、Q2_K、IQ2_S、IQ2_XS、IQ2_XXS、IQ1_M、BF16 共 10 种）。`metine convert <gguf> <out> <hf_dir>` 原样保留每个量化张量的字节，配置与分词器取同一模型的 HF 目录，转换时核对 GGUF 超参数与词表。llama.cpp 转换把 DeltaNet 的 V 头改成平铺顺序（V 头 h 用 K 头 h % 16），`ssm_a` 存 −exp(A_log)，归一化权重已含 +1；mtw 用元数据 `v_heads` 记录头顺序，小张量统一存 F32，两条路径共用内核。
 - A14 MTP 草稿长度：默认 k = 2。T3.1 按“每多验证一个 token 约 3 ms”的估计取 4；T3.2 实测标量批量 GEMV 下 nb = 3 每多一个 token 11.5 ms、nb ≥ 4 约为 17–26 ms，按实测重算后 k = 2 最快（见 bench/mtp.md）。T4.1 的矩阵单元 GEMM 落地后复核。MTP 的 RoPE 位置取 q（输入 token x_{q+1} 配主模型 h_q，与 vLLM 一致）。
 - A15 DFlash：T3.5 在 llama.cpp（同一 Q4_K_M 主模型、同一提示）上扫描草稿长度，DFlash2 长块（8 个草稿）49.9 tok/s，MTP 最好（6 个）42.6 tok/s。按 metine 现有批量验证成本（nb = 8 为 236 ms）估算，DFlash2 约 24 tok/s，低于 MTP k = 2 的约 32 tok/s，所以本条保留 MTP；T4.6 在矩阵单元验证落地后重新评估 DFlash。
 - A16 DeltaNet 预填充：用核内顺序递归（实测 0.20 ms/token，48 层）；分块并行形式后来实现并实测，慢于顺序递归，未采用（T4.3）。
 - A17 预填充精度：预填充走 int8 激活 GEMM（T4.4），logits 与逐 token fp32 路径相差约 1%，贪心输出在部分提示上于 256 个 token 内分叉。`metine run` 默认 `--prefill-chunk 512` 取速度；“贪心输出与参考一致（前 256 个 token）”的验收用 `--prefill-chunk 0`（逐 token 提示）核对。
 - A18 Inkling 对照：原生权重反量化到 bf16 约 52 GB，超过 48 GB 内存，transformers 整模型前向不可行。专家与层级对照需把 PyTorch 装进 `.venv`。对照改为：专家反量化对照 transformers 的 `Inkling2LoopDequantizeExperts`；层级对照 transformers 层类（每次载一层）；端到端在同一份 GGUF（IQ4_NL）上对照 llama.cpp（logits 与贪心 256 token）。见 docs/inkling.md。
 - A19 Inkling 权重路径：专家直接读原生 NVFP4 / MXFP8 字节，在 GEMV 内核里解码；稠密矩阵转换时重量化成 Q8_0（稠密部分每 token 由 bf16 约 3.5 GB 降到约 1.9 GB；专家约 1.8 GB；合计约 3.7 GB/token，bf16 稠密时约 5.4 GB）。理由与实测见 docs/inkling.md “权重路径（T6.1）”。
-- A20 “专家 gate/up/down 连续存放”按每个专家的行连续实现：gate/up 交错在 `w13` 的一块里，down 在 `w2` 的一块里，按专家号直接寻址；不把 w13 与 w2 拼成一块（行长不同，解码不需要）。m5w 只从原生权重转换；GGUF（IQ4_NL）专家不进 m5w。
+- A20 “专家 gate/up/down 连续存放”按每个专家的行连续实现：gate/up 交错在 `w13` 的一块里，down 在 `w2` 的一块里，按专家号直接寻址；不把 w13 与 w2 拼成一块（行长不同，解码不需要）。mtw 只从原生权重转换；GGUF（IQ4_NL）专家不进 mtw。
 - A21 DSpark：只做贪心推测（`--temp 0`、无惩罚、不与 `--prompt-cache` 同用），其它组合报错退出。草稿模型没有单独的 CPU 参考：正确性按“推测输出与逐 token 贪心逐字相同”验收（验证保证），草稿质量对照 llama.cpp 同一草稿在同一提示上的平均接受长度。默认草稿长度取代码提示实测最快的 2。
 - A22 多芯片（PRD v3）：按能力选，不按型号。本机实测不用 `matmul2d` 的回退路径慢得多（T9.3：pp2048 约 1112 → 149 tok/s，专家 GEMV 是主因），而 `matmul2d` 在没有神经加速器的 Metal 4 GPU 上也能运行，所以各芯片默认参数相同，只在 `matmul2d` 内核建不了管线时回退；各芯片的最优参数由 `metine tune` 在目标机器上实测。调参文件放在模型目录里，按设备名区分。
 
@@ -58,7 +58,7 @@
 
 ## M2 Qwen 解码（GPU）
 
-- [x] T2.1 `.m5w` 权重格式与 `metine convert`，转换后输出与 T1.4 一致。
+- [x] T2.1 `.mtw` 权重格式与 `metine convert`，转换后输出与 T1.4 一致。
 - [x] T2.2 4-bit GEMV 内核，带宽利用率 ≥ T0.5 峰值 90%。
 - [x] T2.3 FFN 融合内核（gate/up 一次读，SiLU 在累加器上）。
 - [x] T2.4 DeltaNet 解码内核。
@@ -114,7 +114,7 @@
 ## M6 Inkling 2 Mini 性能（GPU）
 
 - [x] T6.1 权重路径（fp4 直送 / 整数映射 / GGUF）按 T0.2、T0.3 结论实现。
-- [x] T6.2 `.m5w` 支持 Inkling，专家 gate/up/down 连续存放。
+- [x] T6.2 `.mtw` 支持 Inkling，专家 gate/up/down 连续存放。
 - [x] T6.3 MoE 解码内核，路由留在 GPU，无 CPU 回读。
 - [x] T6.4 滑动窗口注意力与环形 KV 缓存；全注意力加相对位置偏置与 sink。
 - [x] T6.5 循环调度融合，每次层访问调度 ≤ 4；tg128 ≥ 65 tok/s，且 ≥ T0.9 最快现有实现的 1.3 倍；提交与同步开销 < 10%。

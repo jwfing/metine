@@ -162,10 +162,10 @@ static void matvec(const InklingRef::Mat &m, int64_t r0, int64_t n, const float 
 }
 
 InklingRef::InklingRef(const std::string &path) : wf(load_weights(path)) {
-    const bool gguf = wf.format == "gguf", m5w = wf.format == "m5w";
+    const bool gguf = wf.format == "gguf", mtw = wf.format == "mtw";
     cfg = gguf ? config_from_gguf(wf) : load_inkling_config(path);
-    if (m5w && std::find(wf.st_meta.begin(), wf.st_meta.end(), std::make_pair(std::string("model"), std::string("inkling2_loop"))) == wf.st_meta.end())
-        METINE_FAIL("inkling: %s is not an inkling m5w (run metine convert)", path.c_str());
+    if (mtw && std::find(wf.st_meta.begin(), wf.st_meta.end(), std::make_pair(std::string("model"), std::string("inkling2_loop"))) == wf.st_meta.end())
+        METINE_FAIL("inkling: %s is not an inkling mtw (run metine convert)", path.c_str());
     const InklingConfig &c = cfg;
     std::unordered_map<std::string, const Tensor *> by;
     for (const Tensor &t : wf.tensors) by[t.name] = &t;
@@ -185,12 +185,12 @@ InklingRef::InklingRef(const std::string &path) : wf(load_weights(path)) {
     auto expert = [&](const std::string &p, int64_t cols) {
         if (gguf) return mat(p, cols);
         Mat m;
-        m.w = get(p + (m5w ? ".weight" : "_weight"));
-        m.scale = get(p + (m5w ? ".scale" : "_weight_scale"));
+        m.w = get(p + (mtw ? ".weight" : "_weight"));
+        m.scale = get(p + (mtw ? ".scale" : "_weight_scale"));
         m.rows = tensor_rows(*m.w);
         m.cols = cols;
-        if (m5w && by.count(p + ".factor")) m.factor = to_f32(get(p + ".factor"));
-        else if (!m5w && by.count(p + "_weight_amax")) {
+        if (mtw && by.count(p + ".factor")) m.factor = to_f32(get(p + ".factor"));
+        else if (!mtw && by.count(p + "_weight_amax")) {
             std::vector<float> amax = to_f32(get(p + "_weight_amax")), den = to_f32(get(p + "_weight_outer_scale_denominator"));
             for (float a : amax) m.factor.push_back(a / den[0]);
         }
@@ -211,7 +211,7 @@ InklingRef::InklingRef(const std::string &path) : wf(load_weights(path)) {
     const int64_t H = c.hidden, Q = (int64_t)c.heads * c.head_dim, KV = (int64_t)c.kv_heads * c.head_dim;
     const std::string g = "model.llm.";
     std::vector<float> msg_q, msg_kv;
-    if (!gguf && !m5w) {
+    if (!gguf && !mtw) {
         msg_q = to_f32(get(g + "middle_cycle_cross_pass_queries"));
         msg_kv = to_f32(get(g + "middle_cycle_cross_pass_kv_queries"));
     }
@@ -219,8 +219,8 @@ InklingRef::InklingRef(const std::string &path) : wf(load_weights(path)) {
     for (int li = 0; li < c.layers; li++) {
         Layer &L = layers[li];
         L.full = (li + 1) % c.block == 0;
-        const std::string p = gguf ? "blk." + std::to_string(li) + "." : m5w ? "l" + std::to_string(li) + "." : g + "layers." + std::to_string(li) + ".";
-        if (m5w) {
+        const std::string p = gguf ? "blk." + std::to_string(li) + "." : mtw ? "l" + std::to_string(li) + "." : g + "layers." + std::to_string(li) + ".";
+        if (mtw) {
             auto vec = [&](const std::string &n) { return to_f32(get(p + n)); };
             auto fused = [&](const std::string &n, int64_t cols, std::initializer_list<std::pair<Mat *, int64_t>> parts) {
                 int64_t off = 0;
@@ -359,11 +359,11 @@ InklingRef::InklingRef(const std::string &path) : wf(load_weights(path)) {
             L.rel_scale.size() != (size_t)(c.heads * c.d_rel))
             METINE_FAIL("inkling: layer %d shapes do not match the config", li);
     }
-    embed = mat(gguf ? "token_embd.weight" : m5w ? "embed" : g + "embed.weight", H);
-    unembed = mat(gguf ? "output.weight" : m5w ? "unembed" : g + "unembed.weight", H);
-    embed_norm = to_f32(get(gguf ? "token_embd_norm.weight" : m5w ? "embed_norm" : g + "embed_norm.weight"));
-    final_norm = to_f32(get(gguf ? "output_norm.weight" : m5w ? "final_norm" : g + "norm.weight"));
-    out_query = to_f32(get(gguf ? "output_res_query.weight" : m5w ? "out_query" : g + "attn_res.output_query"));
+    embed = mat(gguf ? "token_embd.weight" : mtw ? "embed" : g + "embed.weight", H);
+    unembed = mat(gguf ? "output.weight" : mtw ? "unembed" : g + "unembed.weight", H);
+    embed_norm = to_f32(get(gguf ? "token_embd_norm.weight" : mtw ? "embed_norm" : g + "embed_norm.weight"));
+    final_norm = to_f32(get(gguf ? "output_norm.weight" : mtw ? "final_norm" : g + "norm.weight"));
+    out_query = to_f32(get(gguf ? "output_res_query.weight" : mtw ? "out_query" : g + "attn_res.output_query"));
     if (unembed.rows != c.vocab || embed.rows != c.vocab || c.vocab_unpadded > c.vocab)
         METINE_FAIL("inkling: embedding %lld and unembedding %lld rows, vocab %d (%d used)", (long long)embed.rows, (long long)unembed.rows, c.vocab,
                  c.vocab_unpadded);

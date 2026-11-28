@@ -13,7 +13,7 @@ DUMP = ROOT / "build/qwen_dump"
 LOGITS = ROOT / ".tmp/qwen_logits.bin"
 BACKEND = sys.argv[1] if len(sys.argv) > 1 else "ref"
 N_GEN = int(sys.argv[2]) if len(sys.argv) > 2 else 256
-WEIGHTS = MODEL if BACKEND == "ref" else ROOT / "models/qwen3.8-27b-m5w"
+WEIGHTS = MODEL if BACKEND == "ref" else ROOT / "models/qwen3.8-27b-mtw"
 
 model, tok = load(str(MODEL))
 model.set_dtype(mx.float32)

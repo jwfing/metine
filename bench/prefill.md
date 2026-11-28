@@ -4,7 +4,7 @@
 
 内核：`src/kernels/gemm.metal` 的 `quant_act` 与 `gemm_q4`。
 
-- 权重：MLX affine 4-bit（组 64，每组 scale、bias）。`matmul2d` 的 int4 是有符号数，m5w 转换时把每个半字节异或 8（存 q − 8），元数据 `q4: xor8`；解码 GEMV、批量 GEMV、嵌入在读权重字时异或回来（`v ^ 0x88888888`），单 token 解码速度不变（tg128 17.73 tok/s）。旧格式的 m5w 加载时报错，要求重新转换。
+- 权重：MLX affine 4-bit（组 64，每组 scale、bias）。`matmul2d` 的 int4 是有符号数，mtw 转换时把每个半字节异或 8（存 q − 8），元数据 `q4: xor8`；解码 GEMV、批量 GEMV、嵌入在读权重字时异或回来（`v ^ 0x88888888`），单 token 解码速度不变（tg128 17.73 tok/s）。没有 `q4: xor8` 的旧权重加载时报错，要求重新转换。
 - 激活：`quant_act` 每行一个线程组，可选先做 RMSNorm × 权重，再按每 64 个元素一组对称量化成 int8，记录 (scale, 组内量化值之和 × scale)。
 - GEMM：每个线程组算 64×64 输出（4 个 SIMD 组，T0.3 中 int8×int4 最好的 tile），沿 K 每 64 个元素调用一次 `matmul2d`（int8 × int4，int32 结果），再在累加器上施加分块尺度：acc += P × (s_w · s_x) + (8 s_w + b_w) × Σx。每 8 组的尺度先放进线程组内存，元素坐标在 K 循环外算好。可选把结果加到输出上（残差）。
 
@@ -119,7 +119,7 @@ Gated DeltaNet 的分块形式（块长 C、UT 变换）：每块每头 5 个 C 
 
 ## 批大小扫描
 
-`metine bench -m models/qwen3.8-27b-m5w -p 2049|4097 -n 1 --prefill-chunk N`：
+`metine bench -m models/qwen3.8-27b-mtw -p 2049|4097 -n 1 --prefill-chunk N`：
 
 | 段长 | pp2048 tok/s | pp4096 tok/s |
 |---|---|---|

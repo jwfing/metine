@@ -7,8 +7,8 @@ from transformers import AutoTokenizer
 ROOT = Path(__file__).resolve().parent.parent
 NATIVE = ROOT / "models/thinkingmachines__Inkling-2-Mini"
 MODE = sys.argv[1] if len(sys.argv) > 1 else "gguf"
-OTHER = ROOT / ("models/ggml-org__Inkling-2-Mini-GGUF/Inkling-2-Mini-IQ4_NL.gguf" if MODE == "gguf" else "models/inkling-2-mini-m5w")
-NAME = "GGUF IQ4_NL" if MODE == "gguf" else "m5w (Q8_0 dense)"
+OTHER = ROOT / ("models/ggml-org__Inkling-2-Mini-GGUF/Inkling-2-Mini-IQ4_NL.gguf" if MODE == "gguf" else "models/inkling-2-mini-mtw")
+NAME = "GGUF IQ4_NL" if MODE == "gguf" else "mtw (Q8_0 dense)"
 DUMP = str(ROOT / "build/inkling_dump")
 N = int(sys.argv[2]) if len(sys.argv) > 2 else 64
 

@@ -5,7 +5,7 @@ from pathlib import Path
 from transformers import AutoTokenizer
 
 ROOT = Path(__file__).resolve().parent.parent
-M5W = ROOT / "models/qwen3.8-27b-m5w"
+MTW = ROOT / "models/qwen3.8-27b-mtw"
 TMP = ROOT / ".tmp"
 N_GEN = int(sys.argv[1]) if len(sys.argv) > 1 else 256
 KS = [int(k) for k in sys.argv[2].split(",")] if len(sys.argv) > 2 else [2]
@@ -15,7 +15,7 @@ PROMPTS = [
     "用三段话介绍上海的历史。",
 ]
 
-tok = AutoTokenizer.from_pretrained(str(M5W))
+tok = AutoTokenizer.from_pretrained(str(MTW))
 TMP.mkdir(exist_ok=True)
 dump, logits = str(ROOT / "build/qwen_dump"), str(TMP / "spec_logits.bin")
 
@@ -33,9 +33,9 @@ for text in PROMPTS:
     prompt = tok.encode(tok.apply_chat_template([{"role": "user", "content": text}], add_generation_prompt=True,
                                                 enable_thinking=False, tokenize=False), add_special_tokens=False)
     ids = " ".join(map(str, prompt)).encode()
-    ref, _ = run(["gpu-greedy", str(M5W), logits, str(N_GEN)], ids)
+    ref, _ = run(["gpu-greedy", str(MTW), logits, str(N_GEN)], ids)
     for k in KS:
-        got, err = run(["gpu-spec", str(M5W), logits, str(N_GEN), str(k)], ids)
+        got, err = run(["gpu-spec", str(MTW), logits, str(N_GEN), str(k)], ids)
         match = next((i for i, (a, b) in enumerate(zip(got, ref)) if a != b), min(len(got), len(ref)))
         stat = [l for l in err.splitlines() if "spec:" in l]
         good = match == N_GEN and len(got) == N_GEN

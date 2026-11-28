@@ -118,7 +118,7 @@ struct Writer {
     }
 
     void write(const std::string &dst, const std::string &meta) const {
-        std::string header = "{\"__metadata__\":{\"format\":\"m5w\"," + meta + "}";
+        std::string header = "{\"__metadata__\":{\"format\":\"mtw\"," + meta + "}";
         uint64_t off = 0;
         for (const OutTensor &o : out) {
             header += ",\"" + o.name + "\":{\"dtype\":\"" + o.dtype + "\",\"shape\":[";
@@ -129,7 +129,7 @@ struct Writer {
         header += "}";
         while ((8 + header.size()) % 256) header += ' ';
         std::filesystem::create_directories(dst);
-        std::string path = dst + "/model.m5w";
+        std::string path = dst + "/model.mtw";
         FILE *f = fopen(path.c_str(), "wb");
         if (!f) METINE_FAIL("convert: cannot create %s", path.c_str());
         uint64_t n = header.size();

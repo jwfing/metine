@@ -10,9 +10,9 @@ ROOT = Path(__file__).resolve().parent.parent
 METINE = ROOT / "build/metine"
 LLAMA = ROOT / "third_party/llama.cpp/build/bin/llama-bench"
 OUT_MD, OUT_JSON = ROOT / "bench/regression.md", ROOT / "bench/regression.json"
-MODELS = [("qwen 4-bit (MLX)", "models/qwen3.8-27b-m5w", "models/lmstudio-community__Qwen3.8-27B-GGUF/Qwen3.8-27B-Q4_K_M.gguf"),
-          ("qwen IQ3_S", "models/qwen3.8-27b-iq3s-m5w", "models/ISTA-DASLab__Qwen3.8-27B-GSQ-RCO-GGUF/Qwen3.8-27B-GSQ-RCO-IQ3_S.gguf"),
-          ("inkling", "models/inkling-2-mini-m5w", "models/ggml-org__Inkling-2-Mini-GGUF/Inkling-2-Mini-IQ4_NL.gguf")]
+MODELS = [("qwen 4-bit (MLX)", "models/qwen3.8-27b-mtw", "models/lmstudio-community__Qwen3.8-27B-GGUF/Qwen3.8-27B-Q4_K_M.gguf"),
+          ("qwen IQ3_S", "models/qwen3.8-27b-iq3s-mtw", "models/ISTA-DASLab__Qwen3.8-27B-GSQ-RCO-GGUF/Qwen3.8-27B-GSQ-RCO-IQ3_S.gguf"),
+          ("inkling", "models/inkling-2-mini-mtw", "models/ggml-org__Inkling-2-Mini-GGUF/Inkling-2-Mini-IQ4_NL.gguf")]
 MLX = {"qwen 4-bit (MLX)": {"pp512": 391.6, "pp2048": 411.2, "tg128": 18.36}}
 BASELINE = {"qwen 4-bit (MLX)": {"pp512": 308.91, "pp2048": 306.92, "tg128": 16.06},
             "qwen IQ3_S": {"pp512": 317.10, "pp2048": 304.91, "tg128": 18.15},
@@ -56,17 +56,17 @@ ap = argparse.ArgumentParser()
 ap.add_argument("--llama", action="store_true", help="rerun llama-bench instead of using the T0.9 numbers")
 args = ap.parse_args()
 results = {}
-for name, m5w, gguf in MODELS:
+for name, mtw, gguf in MODELS:
     qwen = name.startswith("qwen")
-    r = metine_bench(m5w, 512, 128, qwen)
-    r["pp2048"] = metine_bench(m5w, 2048, 16, qwen)["pp2048"]
+    r = metine_bench(mtw, 512, 128, qwen)
+    r["pp2048"] = metine_bench(mtw, 2048, 16, qwen)["pp2048"]
     if name == "qwen 4-bit (MLX)":
-        out = run([METINE, "run", "-m", m5w, "-p", CODE, "--temp", "0", "--no-think", "-n", "256", "--spec", "2"])
+        out = run([METINE, "run", "-m", mtw, "-p", CODE, "--temp", "0", "--no-think", "-n", "256", "--spec", "2"])
         if "mtp speculative" not in out:
             raise SystemExit("FAIL: the code-prompt run did not use mtp speculative decoding")
         r["tg_spec_code"] = need(r"decode \d+ tokens ([0-9.]+) tok/s", out, "decode rate")
     if name == "inkling":
-        out = run([METINE, "run", "-m", m5w, "-p", CODE, "--temp", "0", "-n", "256", "--dspark", DSPARK, "--spec", "2"])
+        out = run([METINE, "run", "-m", mtw, "-p", CODE, "--temp", "0", "-n", "256", "--dspark", DSPARK, "--spec", "2"])
         if "dspark speculative" not in out:
             raise SystemExit("FAIL: the code-prompt run did not use dspark speculative decoding")
         r["tg_spec_code"] = need(r"decode \d+ tokens ([0-9.]+) tok/s", out, "decode rate")

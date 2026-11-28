@@ -1,10 +1,10 @@
 # 4-bit GEMV（T2.2）
 
-内核：`src/kernels/gemv.metal` 的 `gemv_q4`。权重为 `.m5w` 中的 MLX affine 4-bit（组 64），尺度与偏置按组交错（bf16）。每个 SIMD 组算 4 行，每个 lane 每轮读一行的 16 字节（32 个权重），点积按 `s·Σq·x + b·Σx` 计算，行末 `simd_sum`。
+内核：`src/kernels/gemv.metal` 的 `gemv_q4`。权重为 `.mtw` 中的 MLX affine 4-bit（组 64），尺度与偏置按组交错（bf16）。每个 SIMD 组算 4 行，每个 lane 每轮读一行的 16 字节（32 个权重），点积按 `s·Σq·x + b·Σx` 计算，行末 `simd_sum`。
 
 正确性：`build/kernel_test gemv` 用随机权重与 CPU double 参考对拍，5 种形状：16480×5120、5120×17408、53×6144（行数不是 4 的倍数）、50×5184（k 是 64 的倍数但不是 1024 的倍数，各 lane 循环次数不同）、7×320（k 小于一轮 1024）。最大相对误差 1.1e-7 到 2.3e-7。前提：k 为 64 的倍数，由 `metine convert` 检查保证。
 
-带宽：`build/gemv_bench models/qwen3.8-27b-m5w <每线程组 SIMD 组数>`。每种矩阵在一个命令缓冲里依次调度各层的同类矩阵（避免同一矩阵留在片上缓存），用 GPU 时间戳计时，3 次取最短。字节数为 `.weight` 加 `.sb`。
+带宽：`build/gemv_bench models/qwen3.8-27b-mtw <每线程组 SIMD 组数>`。每种矩阵在一个命令缓冲里依次调度各层的同类矩阵（避免同一矩阵留在片上缓存），用 GPU 时间戳计时，3 次取最短。字节数为 `.weight` 加 `.sb`。
 
 | matrix | rows | k | instances | MB each | sg=1 GB/s | sg=2 GB/s | sg=4 GB/s |
 |---|---|---|---|---|---|---|---|
@@ -24,7 +24,7 @@
 
 正确性：`build/kernel_test gemv` 新增 34816×5120 与 106×5184（输出 53 行，非 4 的倍数；k 非 1024 的倍数）两例，误差 1.9e-7 与 1.6e-7；原 5 例在重构后仍通过。
 
-同一次 `build/gemv_bench models/qwen3.8-27b-m5w 2` 运行：
+同一次 `build/gemv_bench models/qwen3.8-27b-mtw 2` 运行：
 
 | matrix | rows | k | instances | MB each | us each | GB/s |
 |---|---|---|---|---|---|---|
@@ -35,7 +35,7 @@
 
 ## 融合 RMSNorm 与残差（T2.6）
 
-T2.6 把输入 RMSNorm 并入 GEMV（每个线程组先自算 Σx²，点积用 x⊙w，结果乘 1/rms），把残差加并入 GEMV 输出（`y += Wx`）。`gemv_q4_swiglu` 由带归一化的 `gemv_q4_swiglu_norm` 取代。同一次 `build/gemv_bench models/qwen3.8-27b-m5w 2`：
+T2.6 把输入 RMSNorm 并入 GEMV（每个线程组先自算 Σx²，点积用 x⊙w，结果乘 1/rms），把残差加并入 GEMV 输出（`y += Wx`）。`gemv_q4_swiglu` 由带归一化的 `gemv_q4_swiglu_norm` 取代。同一次 `build/gemv_bench models/qwen3.8-27b-mtw 2`：
 
 | matrix | rows | k | instances | MB each | us each | GB/s |
 |---|---|---|---|---|---|---|

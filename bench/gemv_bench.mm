@@ -7,7 +7,7 @@
 #include <vector>
 
 int main(int argc, char **argv) {
-    if (argc < 2) METINE_FAIL("usage: gemv_bench <m5w_dir> [threadgroup_simdgroups]");
+    if (argc < 2) METINE_FAIL("usage: gemv_bench <mtw_dir> [threadgroup_simdgroups]");
     uint32_t sgs = argc > 2 ? (uint32_t)atoi(argv[2]) : 2;
     WeightFile w = load_weights(argv[1]);
     Gpu gpu(METINE_METALLIB);

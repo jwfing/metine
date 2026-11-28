@@ -34,7 +34,7 @@ PRD 第 6 节逐条实测，本机 M5 Pro 48 GB，提交 f3eea86 之后的构建
 | 矩阵乘吞吐（预填充） | ≥ `matmul2d` 峰值 80% | 预填充用 simdgroup_matrix，未用 `matmul2d` | 未达成 | docs/inkling.md T6.6 续 |
 | 每 token 提交与同步开销 | < 10% | 1.53% | 达成 | regression.md overhead |
 | 加载到可用（热缓存） | ≤ 3 s | 0.39 s（含预热） | 达成 | `metine serve` 日志 |
-| 贪心输出与参考一致 | 前 256 个 token | 与 `InklingRef`（同一 m5w 权重）：前 29 个生成 token 相同，第 30 个在近似并列处分叉（参考里两个 token 的 logit 只差 0.083）；按参考的序列逐位置比较，282 个位置 top-1 一致 280 个，另一个分歧也在近似并列处（差 0.0094）。与 llama.cpp（同一 GGUF）：T5.5 为 93–116/256 | 未达成 | `build/inkling_gpu_test models/inkling-2-mini-m5w 256`；T5.5 [!] |
+| 贪心输出与参考一致 | 前 256 个 token | 与 `InklingRef`（同一 mtw 权重）：前 29 个生成 token 相同，第 30 个在近似并列处分叉（参考里两个 token 的 logit 只差 0.083）；按参考的序列逐位置比较，282 个位置 top-1 一致 280 个，另一个分歧也在近似并列处（差 0.0094）。与 llama.cpp（同一 GGUF）：T5.5 为 93–116/256 | 未达成 | `build/inkling_gpu_test models/inkling-2-mini-mtw 256`；T5.5 [!] |
 | GPU 内存占用 | ≤ 24 GB | 18.89 GB（上下文 32768） | 达成 | `metine serve` 日志 |
 | 首 token 延迟（提示缓存命中） | ≤ 200 ms | 完全命中 45–48 ms；剩 4 个 token 132 ms | 达成 | `tests/check_prompt_cache.py inkling`（T6.8） |
 
@@ -55,7 +55,7 @@ PRD 第 6 节逐条实测，本机 M5 Pro 48 GB，提交 f3eea86 之后的构建
 | Inkling 推测解码，代码类文本 | ≥ 55 tok/s | 55.35 tok/s | 达成 | regression.md tg_spec_code |
 | Inkling 预填充 2K–4K | ≥ 285 tok/s | pp2048 300.3，pp4096 288.1 | 达成 | regression.md；`metine bench -p 4096 -n 2` |
 | Inkling 矩阵乘吞吐 | 不适用 | simdgroup_matrix | — | docs/inkling.md T6.6 续 |
-| Inkling 贪心与参考一致 | 续写 256 个位置，分歧只在近似并列处（差 < 0.1） | 280/282，分歧差 0.083、0.0094 | 达成 | `build/inkling_gpu_test models/inkling-2-mini-m5w 256` |
+| Inkling 贪心与参考一致 | 续写 256 个位置，分歧只在近似并列处（差 < 0.1） | 280/282，分歧差 0.083、0.0094 | 达成 | `build/inkling_gpu_test models/inkling-2-mini-mtw 256` |
 
 其余指标（推测解码 Qwen ≥ 25.8、Inkling ≥ 1.3 倍、提交开销、加载时间、Qwen 贪心一致、GPU 内存）未修订，上面两表已记为达成。
 
@@ -82,13 +82,13 @@ PRD 第 6 节逐条实测，本机 M5 Pro 48 GB，提交 f3eea86 之后的构建
 | 加载到可用（热缓存） | ≤ 3 s | Qwen 4-bit 0.49 s，Qwen IQ3_S 1.88 s，Inkling 0.54 s | 达成 |
 | GPU 内存 | ≤ 24 GB | Qwen 4-bit 18.44 GB，Qwen IQ3_S 14.62 GB，Inkling 19.30 GB | 达成 |
 
-来源：`python bench/regression.py`（regression.md）、`metine bench -p 4097 / 4096 -n 2`、`build/gemm_q4_bench`、`tests/check_prompt_cache.py qwen` 与 `inkling`、`tests/check_qwen.py gpu 256`、`build/inkling_gpu_test models/inkling-2-mini-m5w 256`、`metine serve` 日志；`tests/check_dspark.py 128 2` 四个提示的推测输出与逐 token 贪心相同。
+来源：`python bench/regression.py`（regression.md）、`metine bench -p 4097 / 4096 -n 2`、`build/gemm_q4_bench`、`tests/check_prompt_cache.py qwen` 与 `inkling`、`tests/check_qwen.py gpu 256`、`build/inkling_gpu_test models/inkling-2-mini-mtw 256`、`metine serve` 日志；`tests/check_dspark.py 128 2` 四个提示的推测输出与逐 token 贪心相同。
 
 Inkling 内存比 T7.6 的 18.89 GB 多约 0.41 GB：主要来自 T6.6 续把预填充块长由 128 提到 512（各按块长分配的预填充缓冲变为 4 倍，滑动层 KV 容量随之加大），DSpark 用的 `pfeat`、`plog`、`hlog` 约 40 MB。
 
 ## 说明
 
 - Qwen 贪心一致性按 A17 用逐 token 路径核对（`check_qwen.py` 走 `qwen_dump` 逐 token 前向）；`metine run` 默认的 int8 预填充与 fp32 逐 token 的 logits 相差约 1%，部分提示在 256 个 token 内分叉。
-- Inkling 的参考：transformers 整模型前向需约 52 GB，超过本机内存（A18）。CPU 参考 `InklingRef` 已逐层对照 transformers（≤ 2.2e-6，T5.4），GPU 路径对照 `InklingRef` 读同一份 m5w。分歧只出现在 MoE 路由或 logits 近似并列的位置（fp16 KV 与不同的求和顺序）。
+- Inkling 的参考：transformers 整模型前向需约 52 GB，超过本机内存（A18）。CPU 参考 `InklingRef` 已逐层对照 transformers（≤ 2.2e-6，T5.4），GPU 路径对照 `InklingRef` 读同一份 mtw。分歧只出现在 MoE 路由或 logits 近似并列的位置（fp16 KV 与不同的求和顺序）。
 - 加载时间是页缓存热时 `metine serve` 从开始加载到预热完成的时间；冷缓存时受 SSD 读 17 GB 权重的速度限制。
 - 首 token 延迟“部分达成”：Qwen 的完全命中与剩 ≤ 8 个 token 时 ≤ 200 ms，剩更多 token 时需先预填充（T4.5）。

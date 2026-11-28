@@ -1,7 +1,7 @@
 # HTTP 服务（T7.1）
 
 ```
-metine serve --models inkling=models/inkling-2-mini-m5w,qwen=models/qwen3.8-27b-m5w [--port 8080] [--ctx 32768]
+metine serve --models inkling=models/inkling-2-mini-mtw,qwen=models/qwen3.8-27b-mtw [--port 8080] [--ctx 32768]
 ```
 
 只监听 127.0.0.1。启动时加载列表里第一个模型；一次只驻留一个模型，请求的 `model` 不同就先释放当前模型再加载（T7.2）。请求逐个处理，不并发（PRD“以后再说”）。

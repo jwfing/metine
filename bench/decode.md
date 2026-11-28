@@ -1,10 +1,10 @@
 # Qwen 解码性能（T2.8）
 
-模型：`models/qwen3.8-27b-m5w`（MLX 4-bit，每 token 读 14.418 GB 权重）。贪心解码，GPU argmax，每个命令缓冲 16 到 256 步。
+模型：`models/qwen3.8-27b-mtw`（MLX 4-bit，每 token 读 14.418 GB 权重）。贪心解码，GPU argmax，每个命令缓冲 16 到 256 步。
 
 ## 结果
 
-`build/metine bench -m models/qwen3.8-27b-m5w -p 16 -n 128`，连续两次：
+`build/metine bench -m models/qwen3.8-27b-mtw -p 16 -n 128`，连续两次：
 
 | 指标 | 值 |
 |---|---|
@@ -59,7 +59,7 @@
 
 # Qwen 3.5 bpw 档解码（T2.9）
 
-模型：`models/qwen3.8-27b-iq3s-m5w`，由 `ISTA-DASLab/Qwen3.8-27B-GSQ-RCO-GGUF` 的 IQ3_S 文件转换（逐张量混合 10 种类型，每 token 读 11.353 GB）。
+模型：`models/qwen3.8-27b-iq3s-mtw`，由 `ISTA-DASLab/Qwen3.8-27B-GSQ-RCO-GGUF` 的 IQ3_S 文件转换（逐张量混合 10 种类型，每 token 读 11.353 GB）。
 
 ## 正确性
 

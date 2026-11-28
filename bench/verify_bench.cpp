@@ -8,7 +8,7 @@
 #include <vector>
 
 int main(int argc, char **argv) {
-    if (argc != 2) METINE_FAIL("usage: verify_bench <m5w_dir>");
+    if (argc != 2) METINE_FAIL("usage: verify_bench <mtw_dir>");
     QwenGpu m(argv[1], 4096);
     std::vector<int32_t> toks(8);
     for (int i = 0; i < 8; i++) toks[i] = 2000 + 37 * i;

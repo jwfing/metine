@@ -7,12 +7,12 @@ from tokenizers import Tokenizer
 
 ROOT = Path(__file__).resolve().parent.parent
 METINE = ROOT / "build/metine"
-M5W = ROOT / "models/inkling-2-mini-m5w"
+MTW = ROOT / "models/inkling-2-mini-mtw"
 DRAFT = ROOT / "models/unsloth__Inkling-2-Mini-GGUF/dspark-Inkling-2-Mini-Q8_0.gguf"
 N_GEN = int(sys.argv[1]) if len(sys.argv) > 1 else 256
 KS = [int(k) for k in sys.argv[2].split(",")] if len(sys.argv) > 2 else [1, 2, 3, 7]
 LONG = " ".join(f"Record {i}: the sensor in room {i % 17} reported {i * 37 % 101} units at hour {i % 24}." for i in range(80))
-tok = Tokenizer.from_file(str(M5W / "tokenizer.json"))
+tok = Tokenizer.from_file(str(MTW / "tokenizer.json"))
 RAW = tok.decode(tok.encode(LONG, add_special_tokens=False).ids[:513])
 PROMPTS = [
     ("Write a Python function that parses an ISO 8601 date string and returns a datetime, with unit tests.", []),
@@ -23,7 +23,7 @@ PROMPTS = [
 
 
 def run(prompt, extra):
-    p = subprocess.run([METINE, "run", "-m", M5W, "-p", prompt, "--temp", "0", "-n", str(N_GEN)] + extra, cwd=ROOT, capture_output=True, text=True)
+    p = subprocess.run([METINE, "run", "-m", MTW, "-p", prompt, "--temp", "0", "-n", str(N_GEN)] + extra, cwd=ROOT, capture_output=True, text=True)
     if p.returncode != 0:
         sys.stderr.write(p.stderr[-3000:])
         raise SystemExit(f"FAIL: metine run {' '.join(extra)} exited {p.returncode}")

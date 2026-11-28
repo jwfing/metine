@@ -1,6 +1,6 @@
 # metine
 
-名字取自 **met**al + **in**ference + **e**ngine，原名 m5e。权重格式沿用 m5w。
+名字取自 **met**al + **in**ference + **e**ngine，原名 m5e。权重格式 mtw（metine weights，原名 m5w）。
 
 以 Apple M5 Pro（16 核 GPU，48 GB 统一内存）为主的大模型推理引擎，其他有 Metal 4 的 Apple 芯片也能运行（见下文“其他芯片”）。支持 Qwen3.8-27B 与 Inkling 2 Mini。GPU（Metal 4）做全部前向；CPU 只做分词、采样与调度。除系统框架（Metal、Foundation、Accelerate）外没有第三方运行时依赖。
 
@@ -25,13 +25,13 @@ cmake --build build -j
 .venv/bin/hf download mlx-community/Qwen3.8-27B-4bit --local-dir models/mlx-community__Qwen3.8-27B-4bit
 ```
 
-再用 `metine convert` 转成 m5w 目录（权重按 GPU 内核的布局排好、256 字节对齐，加载时直接映射）：
+再用 `metine convert` 转成 mtw 目录（权重按 GPU 内核的布局排好、256 字节对齐，加载时直接映射）：
 
 | 模型 | 源权重 | 转换 |
 |---|---|---|
-| Qwen3.8-27B 4-bit（主路径） | `mlx-community/Qwen3.8-27B-4bit`，MTP 头 `mlx-community/Qwen3.8-27B-MTP-4bit` | `metine convert models/mlx-community__Qwen3.8-27B-4bit models/qwen3.8-27b-m5w models/mlx-community__Qwen3.8-27B-MTP-4bit` |
-| Qwen3.8-27B 3.5 bpw | `ISTA-DASLab/Qwen3.8-27B-GSQ-RCO-GGUF` 的 IQ3_S | `metine convert models/ISTA-DASLab__Qwen3.8-27B-GSQ-RCO-GGUF/Qwen3.8-27B-GSQ-RCO-IQ3_S.gguf models/qwen3.8-27b-iq3s-m5w models/mlx-community__Qwen3.8-27B-4bit`（第三个参数是同一模型的 HF 配置与分词器目录，MLX 目录即可） |
-| Inkling 2 Mini | `thinkingmachines/Inkling-2-Mini`（原生 NVFP4 / MXFP8 专家） | `metine convert models/thinkingmachines__Inkling-2-Mini models/inkling-2-mini-m5w` |
+| Qwen3.8-27B 4-bit（主路径） | `mlx-community/Qwen3.8-27B-4bit`，MTP 头 `mlx-community/Qwen3.8-27B-MTP-4bit` | `metine convert models/mlx-community__Qwen3.8-27B-4bit models/qwen3.8-27b-mtw models/mlx-community__Qwen3.8-27B-MTP-4bit` |
+| Qwen3.8-27B 3.5 bpw | `ISTA-DASLab/Qwen3.8-27B-GSQ-RCO-GGUF` 的 IQ3_S | `metine convert models/ISTA-DASLab__Qwen3.8-27B-GSQ-RCO-GGUF/Qwen3.8-27B-GSQ-RCO-IQ3_S.gguf models/qwen3.8-27b-iq3s-mtw models/mlx-community__Qwen3.8-27B-4bit`（第三个参数是同一模型的 HF 配置与分词器目录，MLX 目录即可） |
+| Inkling 2 Mini | `thinkingmachines/Inkling-2-Mini`（原生 NVFP4 / MXFP8 专家） | `metine convert models/thinkingmachines__Inkling-2-Mini models/inkling-2-mini-mtw` |
 | Inkling DSpark 草稿 | `unsloth/Inkling-2-Mini-GGUF` 的 `dspark-Inkling-2-Mini-Q8_0.gguf` | 不转换，`--dspark` 直接读 GGUF |
 
 Inkling 的稠密矩阵转换时重量化为 Q8_0，专家保留原生字节（docs/inkling.md）。
@@ -39,14 +39,14 @@ Inkling 的稠密矩阵转换时重量化为 Q8_0，专家保留原生字节（d
 ## 使用
 
 ```
-metine run -m models/qwen3.8-27b-m5w -p "写一个快速排序" [--no-think] [--temp 0] [-n 512] [--spec 2] [--prompt-cache FILE]
-metine run -m models/inkling-2-mini-m5w -p "Explain RAID 5" [--effort low] [--temp 0] [--prompt-cache FILE]
-metine run -m models/inkling-2-mini-m5w -p "..." --temp 0 --dspark models/unsloth__Inkling-2-Mini-GGUF/dspark-Inkling-2-Mini-Q8_0.gguf [--spec 2]
-metine bench -m <m5w 目录> -p 512 -n 128
-metine serve --models inkling=models/inkling-2-mini-m5w,qwen=models/qwen3.8-27b-m5w --port 8080
+metine run -m models/qwen3.8-27b-mtw -p "写一个快速排序" [--no-think] [--temp 0] [-n 512] [--spec 2] [--prompt-cache FILE]
+metine run -m models/inkling-2-mini-mtw -p "Explain RAID 5" [--effort low] [--temp 0] [--prompt-cache FILE]
+metine run -m models/inkling-2-mini-mtw -p "..." --temp 0 --dspark models/unsloth__Inkling-2-Mini-GGUF/dspark-Inkling-2-Mini-Q8_0.gguf [--spec 2]
+metine bench -m <mtw 目录> -p 512 -n 128
+metine serve --models inkling=models/inkling-2-mini-mtw,qwen=models/qwen3.8-27b-mtw --port 8080
 metine info <gguf | safetensors | 目录>
 metine device
-metine tune -m models/inkling-2-mini-m5w
+metine tune -m models/inkling-2-mini-mtw
 ```
 
 - `run`：按模型的对话模板包装提示（`--raw` 跳过）。Qwen 有 MTP 头时默认 `--spec 2` 推测解码；`--prompt-cache` 保存或复用提示的模型状态：完全命中时首 token 约 0.05–0.1 s；命中后还剩新 token 时，Inkling 在 4 个新 token 时约 0.13–0.18 s，Qwen 剩 ≤ 8 个时约 0.15 s，更多时要先预填充剩余部分（Qwen 几十个 token 约 0.36 s，见 T4.5）。
@@ -73,7 +73,7 @@ metine tune -m models/inkling-2-mini-m5w
 - `metine device` 打印 GPU 家族、是否有神经加速器、核数、内存、推荐工作集上限，以及 `matmul2d` 内核能否建管线。
 - 内存：加载时估算 GPU 内存，超过推荐工作集上限就报错退出；Inkling 预填充块长按剩余内存在 2048 / 1024 / 512 中选。Inkling 上下文 32768 时约 21.2 GB、Qwen 4-bit 约 18.4 GB，24 GB 及以下的机器放不下。
 - `matmul2d` 内核建不了管线时自动回退到不用张量运算的内核，预填充慢得多（本机 Inkling pp2048 约 150 tok/s）。
-- `metine tune -m <inkling m5w 目录>`：在当前机器上实测 Inkling 预填充的切换阈值、稠密内核与块长（约 1 分钟），写入模型目录下的 `tune-<设备>-<核数>c.txt`，之后加载时自动使用。
+- `metine tune -m <inkling mtw 目录>`：在当前机器上实测 Inkling 预填充的切换阈值、稠密内核与块长（约 1 分钟），写入模型目录下的 `tune-<设备>-<核数>c.txt`，之后加载时自动使用。
 - 细节与本机数据见 [docs/chips.md](./docs/chips.md)。
 
 ## 正确性测试
@@ -93,7 +93,7 @@ uv pip install --python .venv/bin/python mlx-lm transformers torch tokenizers hu
 - `build/kernel_test`：84 个内核单测（各量化格式的 GEMV、注意力、DeltaNet、MoE、采样）。
 - Qwen：`tests/check_qwen.py`（对照 mlx-lm）、`check_gguf.py`（对照 llama.cpp）、`check_mtp.py`、`check_spec.py`、`check_prompt_cache.py`、`build/batch_test`。
 - Inkling DSpark：`check_dspark.py`（推测输出与逐 token 贪心逐字相同；遇到 logits 近似并列时可能不同，见 docs/inkling.md）。
-- Inkling：`check_inkling_layers.py`（对照 transformers 层类）、`check_inkling.py`（对照 llama.cpp）、`check_inkling_m5w.py`、`check_inkling_formats.py`、`build/inkling_moe_test`、`build/inkling_attn_test`、`build/inkling_gpu_test`、`check_prompt_cache.py inkling`。
+- Inkling：`check_inkling_layers.py`（对照 transformers 层类）、`check_inkling.py`（对照 llama.cpp）、`check_inkling_mtw.py`、`check_inkling_formats.py`、`build/inkling_moe_test`、`build/inkling_attn_test`、`build/inkling_gpu_test`、`check_prompt_cache.py inkling`。
 - 分词与对话模板（含工具）：`check_tokenizer.py qwen|inkling`（对照 transformers）。
 - 服务：`check_server.py`。
 

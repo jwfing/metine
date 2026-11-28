@@ -64,7 +64,7 @@ struct SampleParams {
 QwenGpu::QwenGpu(const std::string &dir, uint32_t max_ctx_)
     : cfg(load_qwen_config(dir)), wf(load_weights(dir)), gpu(METINE_METALLIB), max_ctx(max_ctx_) {
     const QwenConfig &c = cfg;
-    if (wf.format != "m5w") METINE_FAIL("qwen gpu: %s is not an m5w directory (run metine convert)", dir.c_str());
+    if (wf.format != "mtw") METINE_FAIL("qwen gpu: %s is not an mtw directory (run metine convert)", dir.c_str());
     std::string v_heads, q4;
     for (const auto &kv : wf.st_meta) {
         if (kv.first == "v_heads") v_heads = kv.second;

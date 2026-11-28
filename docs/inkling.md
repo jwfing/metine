@@ -185,7 +185,7 @@
 | NVFP4 | 121.0 | 67.7 | 189.9 GB/s |
 | MXFP8 | 208.0 | 92.5 | 218.6 GB/s |
 
-## m5w 格式（T6.2）
+## mtw 格式（T6.2）
 
 `metine convert <inkling_dir> <out_dir>` 先用 `InklingRef` 读原生权重（卷积顺序、相对偏置布局、消息查询顺序都已在参考里换好），再原样写出：
 
@@ -194,11 +194,11 @@
 - 其余（归一化、卷积、相对偏置、残差混合查询、路由、消息查询与消息门）为 F32。
 - 元数据 `model: inkling2_loop`；Qwen 路径读到它报 `model_type inkling2_loop not supported`。
 
-文件 17.49 GB，转换 19 s。`InklingRef` 可直接读 m5w（按行偏移取拼接矩阵的各部分）。
+文件 17.49 GB，转换 19 s。`InklingRef` 可直接读 mtw（按行偏移取拼接矩阵的各部分）。
 
 验证：
-- `tests/check_inkling_m5w.py`：Q8_0 尺度与原生 bf16 按同一规则重算逐位一致，量化值按四舍五入（远离零）逐位一致，每个矩阵最大相对误差 ≤ 3.9e-3；48 个专家张量逐字节一致，因子一致。
-- `tests/check_inkling_formats.py m5w 64`：在 m5w 贪心生成的 64 个 token 上强制对照，m5w 与原生 top-1 一致 64/64。
+- `tests/check_inkling_mtw.py`：Q8_0 尺度与原生 bf16 按同一规则重算逐位一致，量化值按四舍五入（远离零）逐位一致，每个矩阵最大相对误差 ≤ 3.9e-3；48 个专家张量逐字节一致，因子一致。
+- `tests/check_inkling_formats.py mtw 64`：在 mtw 贪心生成的 64 个 token 上强制对照，mtw 与原生 top-1 一致 64/64。
 
 ## MoE 解码（T6.3）
 
@@ -212,7 +212,7 @@ E2M1 与 E4M3 用 fp16 位构造解码（指数、尾数位直接移入 fp16，�
 
 测试：
 - `kernel_test`：`moe_route` 构造并列分数，验证并列取小序号、连续两次调度（计数器复位）；把并列规则改成取大序号的变体会失败。NVFP4 / MXFP8 的 gate_up+down 两项误差 ≤ 2.7e-7（MXFP8 的随机尺度改到 2^-15..2^-8，接近真实权重的量级；原先 2^-7..2^0 让激活饱和、放大 fp32 抵消误差）。共 84 项通过。
-- `build/inkling_moe_test models/inkling-2-mini-m5w`：24 层 × 3 个随机输入，GPU 的 route + gate_up + down 对照 `InklingRef::moe`：路由 72/72 一致，输出最大相对误差 4.3e-7。
+- `build/inkling_moe_test models/inkling-2-mini-mtw`：24 层 × 3 个随机输入，GPU 的 route + gate_up + down 对照 `InklingRef::moe`：路由 72/72 一致，输出最大相对误差 4.3e-7。
 
 实测（GPU 时间）：
 
@@ -234,7 +234,7 @@ E2M1 与 E4M3 用 fp16 位构造解码（指数、尾数位直接移入 fp16，�
 
 KV 缓存：滑动层是环形缓冲（T6.4 时 1024 行；T6.6 起为 1024 + 预填充块长，现为 3072 行），位置 t 存在 t mod 容量，窗口 [pos − 1023, pos] 不冲突；全注意力层 cap = 最大上下文。投影向量按偏移取 q、k、v、门、r、sink、动态卷积（门的偏移须是 4 的倍数）。
 
-测试 `build/inkling_attn_test <model> <positions>`：层 0（滑动）与层 5（全注意力）各跑 N 个位置，投影用随机值（r 放大 3 倍，使截断生效），与 `InklingRef::attend`（从 `visit` 拆出，`visit` 行为不变；m5w 与原生 8/8 一致）逐位置比较。参考在每步后把新写入的 K/V 也舍入到 fp16，余下误差来自当前位置未舍入的一项。
+测试 `build/inkling_attn_test <model> <positions>`：层 0（滑动）与层 5（全注意力）各跑 N 个位置，投影用随机值（r 放大 3 倍，使截断生效），与 `InklingRef::attend`（从 `visit` 拆出，`visit` 行为不变；mtw 与原生 8/8 一致）逐位置比较。参考在每步后把新写入的 K/V 也舍入到 fp16，余下误差来自当前位置未舍入的一项。
 
 | 位置数 | 滑动层最大相对误差 | 全注意力层最大相对误差 |
 |---|---|---|
@@ -247,7 +247,7 @@ KV 缓存：滑动层是环形缓冲（T6.4 时 1024 行；T6.6 起为 1024 + �
 
 ## GPU 前向与调度（T6.5）
 
-`InklingGpu`（`src/inkling_gpu.cpp`）读 m5w，每个 token 一条命令缓冲：嵌入 → 48 次层访问 → 最终混合、归一、unembed（softcap 30）→ GPU 上 argmax（`topk_partial` k = 1 + `argmax_final`），CPU 只读回一个 token。`metine bench -m <inkling_m5w>` 跑它。
+`InklingGpu`（`src/inkling_gpu.cpp`）读 mtw，每个 token 一条命令缓冲：嵌入 → 48 次层访问 → 最终混合、归一、unembed（softcap 30）→ GPU 上 argmax（`topk_partial` k = 1 + `argmax_final`），CPU 只读回一个 token。`metine bench -m <inkling_mtw>` 跑它。
 
 状态槽（`slots`，每槽 2304 个 float）：0–3 为块残差（层 0、6、12、18 推入），4 为当前 h，5 为循环前的 h。循环第 2、3 遍开始时，一次调度用上一遍的块 12 与末尾 h 算出 12 层 × 4 路消息（`ink_mix`，网格 (4 × 9) × 12，每路消息 9 个分片），再把槽 5 复制回槽 4。
 
@@ -267,9 +267,9 @@ KV 缓存：滑动层是环形缓冲（T6.4 时 1024 行；T6.6 起为 1024 + �
 
 普通访问 10 次调度，带消息门的访问 14 次。
 
-正确性（`build/inkling_gpu_test models/inkling-2-mini-m5w 64 < prompt`，与 `InklingRef` 读同一 m5w 逐位置比较 logits，参考续写自己的贪心 token）：27 个提示 token + 63 个生成位置，top-1 一致 89/90。唯一不一致在位置 55，参考里两个 token 的 logit 只差 0.083（softcap 30 的尺度）。前 10 个位置 logits 最大相对误差 ≤ 2.6e-4；之后个别位置到 0.164，来自路由近似并列处换了专家（用临时日志查过一例：位置 5、第 10 次访问，第 8 与第 9 名专家的分数差 2.2e-6）。
+正确性（`build/inkling_gpu_test models/inkling-2-mini-mtw 64 < prompt`，与 `InklingRef` 读同一 mtw 逐位置比较 logits，参考续写自己的贪心 token）：27 个提示 token + 63 个生成位置，top-1 一致 89/90。唯一不一致在位置 55，参考里两个 token 的 logit 只差 0.083（softcap 30 的尺度）。前 10 个位置 logits 最大相对误差 ≤ 2.6e-4；之后个别位置到 0.164，来自路由近似并列处换了专家（用临时日志查过一例：位置 5、第 10 次访问，第 8 与第 9 名专家的分数差 2.2e-6）。
 
-实测（`metine bench -m models/inkling-2-mini-m5w -p 2 -n 128`，三次）：
+实测（`metine bench -m models/inkling-2-mini-mtw -p 2 -n 128`，三次）：
 
 | 指标 | 结果 |
 |---|---|
@@ -309,10 +309,10 @@ T8.1（M8）：
 正确性：
 - `inkling_attn_test 1300`：块长 128 的批量注意力与逐位置路径误差相同（滑动 6.3e-4，全注意力 9.9e-4，对照 `InklingRef::attend`）。
 - `inkling_moe_test`：128 个 token 的分组 MoE，每层抽查 8 个 token，共 192 个，全部与 `InklingRef::moe` 一致，最大相对误差 5.3e-7。
-- `inkling_gpu_test models/inkling-2-mini-m5w 8 --prefill`：27 个 token 的提示一次预填充，再解码 7 个位置，top-1 与 `InklingRef` 8/8；最后一个提示位置 logits 误差 4.2e-3（逐 token 路径同位置 4.2e-3）。
+- `inkling_gpu_test models/inkling-2-mini-mtw 8 --prefill`：27 个 token 的提示一次预填充，再解码 7 个位置，top-1 与 `InklingRef` 8/8；最后一个提示位置 logits 误差 4.2e-3（逐 token 路径同位置 4.2e-3）。
 - `inkling_gpu_test ... N --prefill-vs-step`：N = 27、64、128、129、130、160、192、199、201、256、300、1300 时预填充与逐 token 解码的下一个 token 相同；N = 200 时不同（200004 对 200008），对照 `InklingRef`：两条路径在该处的 logits 误差同量级（0.046 与 0.055），属路由近似并列，所以这个模式不是严格的通过判据；logits 差 0.004–0.25，来自路由近似并列（两条路径对 `InklingRef` 的误差同量级：64 个 token 时 0.065 与 0.037）。
 
-实测（`metine bench -m models/inkling-2-mini-m5w -p N -n 32`）：pp512 131.8 tok/s，pp2048 127.9 tok/s（逐 token 约 49 tok/s；llama.cpp 373 tok/s）。每块 128 个 token 约 1 s，其中分组专家约 0.8 s（每层约 17 ms：gate_up 约 12 ms，down 约 5 ms）。按每 token 64 M 次乘加算，专家部分约 0.94 TFLOPS，是 SIMD fp32 峰值的约 15%，受算力限制，不是带宽。
+实测（`metine bench -m models/inkling-2-mini-mtw -p N -n 32`）：pp512 131.8 tok/s，pp2048 127.9 tok/s（逐 token 约 49 tok/s；llama.cpp 373 tok/s）。每块 128 个 token 约 1 s，其中分组专家约 0.8 s（每层约 17 ms：gate_up 约 12 ms，down 约 5 ms）。按每 token 64 M 次乘加算，专家部分约 0.94 TFLOPS，是 SIMD fp32 峰值的约 15%，受算力限制，不是带宽。
 
 试过不采用的：专家按 K 方向 128 一段把 8 个 token 的输入放进线程组内存、256 线程线程组（18.1 ms/层，更慢）；simdgroup_matrix（fp16，64 行 × 16 个 token 一块，每 32 个 K 反量化一次）gate_up 只快约 2 ms/层，且激活变 fp16 后误差 3.9e-4。
 
@@ -595,7 +595,7 @@ DSpark 草稿模型的结构（`config.json` 的 `mtp_config`，DSPARK Q8_0 GGUF
 
 ## 提示缓存与命令行（T6.8）
 
-`metine run -m models/inkling-2-mini-m5w -p ...` 走 `InklingGpu`：Inkling 对话模板（`--effort`，`--no-think` 即 effort none），批量预填充提示（除最后一个 token），最后一个 token 走解码；`--temp 0` 用 GPU argmax（`--presence`、`--repeat` 在 GPU 的 top-k 内核里对已生成的 token 生效，与 Qwen 贪心路径相同），其余从读回的 logits 在 CPU 上抽样。加载后先跑一次预热（1 个 token 预填充 + 1 步解码，再复位），把内核管线编译移出首 token 计时。
+`metine run -m models/inkling-2-mini-mtw -p ...` 走 `InklingGpu`：Inkling 对话模板（`--effort`，`--no-think` 即 effort none），批量预填充提示（除最后一个 token），最后一个 token 走解码；`--temp 0` 用 GPU argmax（`--presence`、`--repeat` 在 GPU 的 top-k 内核里对已生成的 token 生效，与 Qwen 贪心路径相同），其余从读回的 logits 在 CPU 上抽样。加载后先跑一次预热（1 个 token 预填充 + 1 步解码，再复位），把内核管线编译移出首 token 计时。
 
 `--prompt-cache FILE`：
 - 快照内容：头（魔数、位置、token 数、模型文件大小）、提示 token、每次层访问的 4 份短卷积历史、KV 缓存已用的行（每个 kv 头前 min(位置, 容量) 行，环形缓冲按原位置布局存取）。983 个 token 实测 197.1 MB；约 3990 个 token 时按布局算约 0.39 GB（滑动层 40 × 1536 行 × 4 KB，全注意力层 8 × 3990 行 × 4 KB，加 3.8 MB 历史；T6.8 时环形缓冲 1152 行，约 0.32 GB）。T6.6 续把环形缓冲由 1152 行改为 1536 行后，旧版本保存的、超过 1152 个 token 的快照读取时报 does not match this model's state layout 退出，需要重新生成；≤ 1152 个 token 的快照仍可读。

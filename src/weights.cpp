@@ -228,10 +228,10 @@ WeightFile load_weights(const std::string &path) {
     WeightFile w;
     struct stat st;
     if (stat(path.c_str(), &st) != 0) METINE_FAIL("cannot stat %s", path.c_str());
-    if (S_ISDIR(st.st_mode) && stat((path + "/model.m5w").c_str(), &st) == 0) {
-        METINE_LOG("mmap %s/model.m5w", path.c_str());
-        w.format = "m5w";
-        w.files.push_back(std::make_unique<MappedFile>(path + "/model.m5w"));
+    if (S_ISDIR(st.st_mode) && stat((path + "/model.mtw").c_str(), &st) == 0) {
+        METINE_LOG("mmap %s/model.mtw", path.c_str());
+        w.format = "mtw";
+        w.files.push_back(std::make_unique<MappedFile>(path + "/model.mtw"));
         load_safetensors(w, *w.files.back());
     } else if (S_ISDIR(st.st_mode)) {
         std::string index = path + "/model.safetensors.index.json";

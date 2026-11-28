@@ -1,6 +1,6 @@
 # Qwen MTP 头：前向与接受率（T3.1）
 
-权重：`mlx-community/Qwen3.8-27B-MTP-4bit`（1 层全注意力 + fc + 3 个归一化，与主模型共享嵌入和 lm_head），用 `metine convert <mlx_dir> <out> <mtp_dir>` 并入 `models/qwen3.8-27b-m5w`。
+权重：`mlx-community/Qwen3.8-27B-MTP-4bit`（1 层全注意力 + fc + 3 个归一化，与主模型共享嵌入和 lm_head），用 `metine convert <mlx_dir> <out> <mtp_dir>` 并入 `models/qwen3.8-27b-mtw`。
 
 ## 前向语义
 
@@ -16,7 +16,7 @@
 
 ## 接受率
 
-`build/mtp_accept models/qwen3.8-27b-m5w 128 6`：6 个提示（4 个代码、2 个对话，非思考模式），每个贪心生成 128 个 token；每一步主模型出 token 后 MTP 起草 6 个，与主模型之后实际生成的 token 比对前缀。代码类 488 个、对话类 244 个计分步。
+`build/mtp_accept models/qwen3.8-27b-mtw 128 6`：6 个提示（4 个代码、2 个对话，非思考模式），每个贪心生成 128 个 token；每一步主模型出 token 后 MTP 起草 6 个，与主模型之后实际生成的 token 比对前缀。代码类 488 个、对话类 244 个计分步。
 
 main step 56.77 ms, mtp draft step 3.45 ms (from 24 main steps, 762 draft calls with k=6)
 
@@ -55,11 +55,11 @@ T3.1 时取 k = 4（T3.2 按实测验证成本改为 2，见下文）：代码�
 
 ## 正确性
 
-`build/batch_test models/qwen3.8-27b-m5w`：40 个 token 的序列，前 24 个逐 token 前向后，把接下来 nb 个 token 一次前向，再逐 token 走 3 步；与全程逐 token 的 logits 比较。nb = 2 到 8 的 `forward_batch` 与 `verify` 全部通过：logits 最大绝对差 ≤ 1.9e-4（logits 范围约 13），argmax 全部一致。
+`build/batch_test models/qwen3.8-27b-mtw`：40 个 token 的序列，前 24 个逐 token 前向后，把接下来 nb 个 token 一次前向，再逐 token 走 3 步；与全程逐 token 的 logits 比较。nb = 2 到 8 的 `forward_batch` 与 `verify` 全部通过：logits 最大绝对差 ≤ 1.9e-4（logits 范围约 13），argmax 全部一致。
 
 ## 验证成本
 
-`build/verify_bench models/qwen3.8-27b-m5w`（位置 64，取 12 次最小值）：
+`build/verify_bench models/qwen3.8-27b-mtw`（位置 64，取 12 次最小值）：
 
 | tokens per forward | ms per forward | ms per extra token |
 |---|---|---|
