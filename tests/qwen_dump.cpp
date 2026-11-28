@@ -106,7 +106,7 @@ static int run_spec(int argc, char **argv) {
     out.push_back(in[0]);
     size_t steps = 0;
     while ((int)out.size() < n_gen) {
-        const QwenGpu::SpecResult &r = m->spec_step(in);
+        const QwenGpu::SpecResult &r = m->spec_step(in, (uint32_t)k);
         out.insert(out.end(), r.emitted.begin(), r.emitted.end());
         in.assign(1, r.emitted.back());
         in.insert(in.end(), r.drafts.begin(), r.drafts.end());

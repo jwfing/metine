@@ -16,6 +16,7 @@ const uint32_t kTopGroups = 128;
 const uint32_t kTopMax = 32;
 const uint32_t kMaxSteps = 256;
 const uint32_t kMaxBatch = 8, kVerifyMin = 4;
+const float kDraftExtend = 0.7f, kDraftMs = 3.45f;
 const uint32_t kPrefillMax = 1024;
 
 struct QuantParams {
@@ -199,6 +200,8 @@ QwenGpu::QwenGpu(const std::string &dir, uint32_t max_ctx_)
     memset(seen.cpu, 0, seen.bytes);
     scratch_seen = gpu.alloc_buffer((uint64_t)c.vocab);
     top = gpu.alloc_buffer(B * kTopGroups * kTopMax * 8);
+    lse = gpu.alloc_buffer(kTopGroups * 8);
+    conf = gpu.alloc_buffer((uint64_t)kMaxSteps * 4);
     if (has_mtp) {
         e = gpu.alloc_buffer(std::max<uint64_t>(B, S) * H * 4);
         cat = gpu.alloc_buffer(std::max<uint64_t>(B, S) * 2 * H * 4);
@@ -413,6 +416,9 @@ void QwenGpu::encode_mtp(uint32_t slot, uint32_t p, uint32_t nb, uint64_t src, c
     encode_top(mtp_logits.addr, 1, 0.0f, 1.0f);
     SampleParams sp{(uint32_t)cfg.vocab, 1, kTopGroups, slot + nb, 0.0f, 1.0f};
     gpu.dispatch("argmax_final", 1, 1, 32, {top.addr, tokens.addr, scratch_seen.addr}, &sp, sizeof(sp));
+    gpu.dispatch("lse_partial", kTopGroups, 1, 128, {mtp_logits.addr, lse.addr}, &sp, sizeof(sp));
+    gpu.barrier();
+    gpu.dispatch("conf_final", 1, 1, 32, {lse.addr, mtp_logits.addr, tokens.addr, conf.addr}, &sp, sizeof(sp));
     gpu.barrier();
 }
 
@@ -478,7 +484,7 @@ const std::vector<int32_t> &QwenGpu::greedy(int32_t token, uint32_t n, float pre
 const std::vector<int32_t> &QwenGpu::greedy_draft(int32_t token, uint32_t k) {
     if (!has_mtp) METINE_FAIL("qwen gpu: model has no mtp weights (convert with the MTP directory)");
     if (token < 0 || token >= cfg.vocab) METINE_FAIL("qwen gpu: token %d out of range", token);
-    if (k == 0 || k + 2 > kMaxSteps) METINE_FAIL("qwen gpu: draft length %u outside 1..%u", k, kMaxSteps - 2);
+    if (k == 0 || k + 1 > kMaxBatch) METINE_FAIL("qwen gpu: draft length %u outside 1..%u", k, kMaxBatch - 1);
     ((uint32_t *)tokens.cpu)[0] = (uint32_t)token;
     gpu.begin();
     encode_step(0, nullptr);
@@ -491,6 +497,31 @@ const std::vector<int32_t> &QwenGpu::greedy_draft(int32_t token, uint32_t k) {
     const uint32_t *t = (const uint32_t *)tokens.cpu;
     greedy_out.assign(t + 1, t + 2 + k);
     return greedy_out;
+}
+
+void QwenGpu::adapt_drafts(uint32_t n, uint32_t kmax) {
+    const uint32_t *t = (const uint32_t *)tokens.cpu;
+    const float *cf = (const float *)conf.cpu;
+    float p = 1.0f;
+    for (uint32_t i = 0; i < n; i++) p *= cf[chain_s0 + 1 + i];
+    if (n < kmax && p >= kDraftExtend) {
+        gpu.begin();
+        for (uint32_t j = n; j < kmax; j++) encode_mtp(chain_s0 + j, chain_p0 + j, 1, mtp_x.addr, mtp_norm, true);
+        gpu.end_and_wait();
+        n = kmax;
+    }
+    static const float tv_mm[7] = {65, 79, 86, 87, 88, 89, 91}, tv_gemv[7] = {65, 79, 107, 125, 148, 197, 235};
+    const float *tv = tensor ? tv_mm : tv_gemv;
+    float e = 1.0f, best = 0.0f;
+    uint32_t r = 1;
+    p = 1.0f;
+    for (uint32_t i = 0; i < n && i < 7; i++) {
+        p *= cf[chain_s0 + 1 + i];
+        e += p;
+        const float v = e / (kDraftMs * n + tv[i]);
+        if (v > best) best = v, r = i + 1;
+    }
+    spec.drafts.assign(t + chain_s0 + 1, t + chain_s0 + 1 + r);
 }
 
 void QwenGpu::encode_batch(const int32_t *toks, uint32_t nb) {
@@ -536,7 +567,7 @@ const std::vector<int32_t> &QwenGpu::verify(const int32_t *toks, uint32_t nb) {
     return greedy_out;
 }
 
-const QwenGpu::SpecResult &QwenGpu::spec_step(const std::vector<int32_t> &in) {
+const QwenGpu::SpecResult &QwenGpu::spec_step(const std::vector<int32_t> &in, uint32_t kmax) {
     const uint32_t nb = (uint32_t)in.size();
     if (nb < 2 || nb > kMaxBatch) METINE_FAIL("qwen gpu: speculative step with %u tokens outside 2..%u", nb, kMaxBatch);
     std::vector<int32_t> out = verify(in.data(), nb);
@@ -544,14 +575,14 @@ const QwenGpu::SpecResult &QwenGpu::spec_step(const std::vector<int32_t> &in) {
     while (a + 1 < nb && in[a + 1] == out[a]) a++;
     std::vector<int32_t> emitted(in.begin() + 1, in.begin() + 1 + a);
     emitted.push_back(out[a]);
-    return spec_commit(emitted, nb - 1);
+    return spec_commit(emitted, kmax);
 }
 
-const QwenGpu::SpecResult &QwenGpu::spec_commit(const std::vector<int32_t> &emitted, uint32_t k) {
+const QwenGpu::SpecResult &QwenGpu::spec_commit(const std::vector<int32_t> &emitted, uint32_t kmax) {
     if (!has_mtp) METINE_FAIL("qwen gpu: speculative decoding needs mtp weights");
-    const uint32_t a = (uint32_t)emitted.size() - 1, P = last_base;
-    if (emitted.empty() || a >= last_nb || k == 0 || a + k + 1 > kMaxSteps)
-        METINE_FAIL("qwen gpu: commit of %zu tokens after a forward of %u tokens (k=%u)", emitted.size(), last_nb, k);
+    const uint32_t a = (uint32_t)emitted.size() - 1, P = last_base, k = std::min(kmax, kDraftStage);
+    if (emitted.empty() || a >= last_nb || k == 0 || kmax + 1 > kMaxBatch || a + kmax + 1 > kMaxSteps)
+        METINE_FAIL("qwen gpu: commit of %zu tokens after a forward of %u tokens (k=%u)", emitted.size(), last_nb, kmax);
     gpu.begin();
     if (a + 1 < last_nb)
         for (Layer &L : layers)
@@ -568,7 +599,8 @@ const QwenGpu::SpecResult &QwenGpu::spec_commit(const std::vector<int32_t> &emit
     for (uint32_t j = 1; j < k; j++) encode_mtp(a + j, P + a + j, 1, mtp_x.addr + (j == 1 ? a * H * 4 : 0), mtp_norm, true);
     gpu.end_and_wait();
     spec.emitted = emitted;
-    spec.drafts.assign(t + a + 1, t + a + 1 + k);
+    chain_s0 = a, chain_p0 = P + a;
+    adapt_drafts(k, kmax);
     return spec;
 }
 

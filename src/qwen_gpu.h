@@ -7,7 +7,7 @@
 #include <string>
 #include <vector>
 
-const uint32_t kMtpDraft = 4;
+const uint32_t kMtpDraft = 7, kDraftStage = 2;
 
 struct QwenGpu {
     QwenConfig cfg;
@@ -39,7 +39,7 @@ struct QwenGpu {
     Layer mtp;
     QMat mtp_fc;
     const Tensor *mtp_enorm = nullptr, *mtp_hnorm = nullptr, *mtp_norm = nullptr;
-    GpuBuf e, cat, mtp_x, mtp_logits, scratch_seen;
+    GpuBuf e, cat, mtp_x, mtp_logits, scratch_seen, lse, conf;
     GpuBuf pf_x, pf_a, pf_as, pf_proj, pf_y, pf_q, pf_ffn;
     uint32_t prefill_chunk = 512;
     bool tensor = true;
@@ -54,8 +54,8 @@ struct QwenGpu {
     struct SpecResult {
         std::vector<int32_t> emitted, drafts;
     };
-    const SpecResult &spec_step(const std::vector<int32_t> &in);
-    const SpecResult &spec_commit(const std::vector<int32_t> &emitted, uint32_t k);
+    const SpecResult &spec_step(const std::vector<int32_t> &in, uint32_t kmax);
+    const SpecResult &spec_commit(const std::vector<int32_t> &emitted, uint32_t kmax);
     void mark_seen(int32_t token);
     void reset();
     void warmup();
@@ -69,6 +69,8 @@ private:
     std::vector<Candidate> top_out;
     std::vector<int32_t> greedy_out;
     SpecResult spec;
+    uint32_t chain_s0 = 0, chain_p0 = 0;
+    void adapt_drafts(uint32_t n, uint32_t kmax);
     std::vector<uint8_t> snap;
     void encode_embed(uint32_t slot, uint64_t out);
     void state_segments(bool with_mtp, uint32_t n, const std::function<void(uint8_t *, uint64_t)> &f);

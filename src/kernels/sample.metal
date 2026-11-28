@@ -95,3 +95,37 @@ kernel void argmax_final(device const float2 *part [[buffer(0)]], device uint *t
     tokens[p.slot] = bi;
     seen[bi] = 1;
 }
+
+kernel void lse_partial(device const float *logits [[buffer(0)]], device float2 *out [[buffer(1)]], constant SampleParams &p [[buffer(2)]],
+                        uint g [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+                        uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float2 red[TOPK_THREADS / 32];
+    const uint per = (p.vocab + p.groups - 1) / p.groups, start = g * per, end = min(p.vocab, start + per);
+    float m = -INFINITY, s = 0;
+    for (uint i = start + t; i < end; i += TOPK_THREADS) {
+        const float x = logits[i], mn = max(m, x);
+        s = s * exp(m - mn) + exp(x - mn), m = mn;
+    }
+    const float gm = simd_max(m);
+    s = simd_sum(m == -INFINITY ? 0.0f : s * exp(m - gm));
+    if (lane == 0) red[sg] = float2(gm, s);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (t != 0) return;
+    float M = -INFINITY, S = 0;
+    for (uint i = 0; i < TOPK_THREADS / 32; i++) {
+        const float mn = max(M, red[i].x);
+        S = (M == -INFINITY ? 0.0f : S * exp(M - mn)) + (red[i].x == -INFINITY ? 0.0f : red[i].y * exp(red[i].x - mn)), M = mn;
+    }
+    out[g] = float2(M, S);
+}
+
+kernel void conf_final(device const float2 *lse [[buffer(0)]], device const float *logits [[buffer(1)]], device const uint *tokens [[buffer(2)]],
+                       device float *conf [[buffer(3)]], constant SampleParams &p [[buffer(4)]], uint t [[thread_index_in_threadgroup]]) {
+    if (t != 0) return;
+    float M = -INFINITY, S = 0;
+    for (uint g = 0; g < p.groups; g++) {
+        const float mn = max(M, lse[g].x);
+        S = (M == -INFINITY ? 0.0f : S * exp(M - mn)) + (lse[g].x == -INFINITY ? 0.0f : lse[g].y * exp(lse[g].x - mn)), M = mn;
+    }
+    conf[p.slot] = exp(logits[tokens[p.slot]] - M) / S;
+}

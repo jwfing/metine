@@ -317,14 +317,14 @@ int cmd_run(int argc, char **argv) {
         int32_t id;
         if (spec_k) {
             if (pending.empty() && spec_fast && spec_in.empty()) {
-                spec_in = model.greedy_draft(last, (uint32_t)spec_k);
+                spec_in = model.greedy_draft(last, std::min((uint32_t)spec_k, kDraftStage));
                 pending.assign(1, spec_in[0]);
             } else if (pending.empty()) {
                 const QwenGpu::SpecResult *r;
                 if (spec_in.empty())
                     r = &model.spec_commit(sampler.speculate(model.forward(last), V, {last}), (uint32_t)spec_k);
                 else if (spec_fast)
-                    r = &model.spec_step(spec_in);
+                    r = &model.spec_step(spec_in, (uint32_t)spec_k);
                 else
                     r = &model.spec_commit(sampler.speculate(model.forward_batch(spec_in.data(), (uint32_t)spec_in.size()), V, spec_in),
                                            (uint32_t)spec_k);

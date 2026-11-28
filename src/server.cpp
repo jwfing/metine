@@ -355,10 +355,10 @@ void chat(int fd, Engine &e, const Json &req, const std::map<std::string, std::s
             tokid = greedy ? next : sampler.sample(e.ink->read_logits());
         } else if (spec) {
             if (pending.empty() && spec_in.empty()) {
-                spec_in = e.qwen->greedy_draft(last, kMtpDraft);
+                spec_in = e.qwen->greedy_draft(last, kDraftStage);
                 pending.assign(1, spec_in[0]);
             } else if (pending.empty()) {
-                const QwenGpu::SpecResult &r = e.qwen->spec_step(spec_in);
+                const QwenGpu::SpecResult &r = e.qwen->spec_step(spec_in, kMtpDraft);
                 pending.assign(r.emitted.rbegin(), r.emitted.rend());
                 spec_in.assign(1, r.emitted.back());
                 spec_in.insert(spec_in.end(), r.drafts.begin(), r.drafts.end());
