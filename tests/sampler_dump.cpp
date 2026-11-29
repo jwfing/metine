@@ -31,7 +31,18 @@ int main() {
         }
         size_t n = 0;
         for (const Json &u : c.at("u").arr) picks += (n++ ? "," : "") + std::to_string(s.pick(d, u.as_double()));
-        printf("%s%s%s]}\n", o.c_str(), ps.c_str(), picks.c_str());
+        std::string full;
+        if (s.untruncated()) {
+            full = ",\"full\":{";
+            const std::vector<Candidate> f = s.full_distribution(logits);
+            for (size_t k = 0; k < f.size(); k++) {
+                char b[48];
+                snprintf(b, sizeof(b), "%s\"%d\":%.9g", k ? "," : "", f[k].id, f[k].p);
+                full += b;
+            }
+            full += "}";
+        }
+        printf("%s%s%s]%s}\n", o.c_str(), ps.c_str(), picks.c_str(), full.c_str());
     }
     return 0;
 }

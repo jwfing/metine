@@ -24,7 +24,10 @@ struct Sampler {
     std::vector<int32_t> seen;
 
     explicit Sampler(const SamplerParams &p);
+    void penalize(std::vector<float> &logits) const;
+    bool untruncated() const;
     std::vector<Candidate> distribution(std::vector<float> logits) const;
+    std::vector<Candidate> full_distribution(std::vector<float> logits) const;
     std::vector<Candidate> finish(std::vector<Candidate> top) const;
     int32_t pick(const std::vector<Candidate> &dist, double u) const;
     int32_t sample(const std::vector<float> &logits);

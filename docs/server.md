@@ -94,7 +94,7 @@ The prompt, minus its last token, is batch-prefilled (after restoring a cached p
 | Qwen, greedy otherwise | GPU argmax in batches of 16 tokens, penalties applied on the GPU |
 | Qwen, sampling | CPU sampling from the full logits |
 | Inkling, greedy | GPU argmax per token, penalties applied on the GPU |
-| Inkling, sampling | CPU sampling from the full logits |
+| Inkling, sampling | CPU sampling from the full logits; no sort with the default top_k 0 / top_p 1 (decode 49 tok/s short, 38.7 tok/s at 35K context, the same as greedy) |
 
 Inkling does not use speculative decoding in the server. DSpark is available only through `minf run` ([inkling.md](inkling.md#dspark-speculative-decoding)).
 

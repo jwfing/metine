@@ -61,6 +61,12 @@ for c, r in zip(cases, results):
         if bad <= 3:
             print("FAIL distribution", {k: c[k] for k in c if k not in ("logits", "seen", "u")}, len(ids), len(r["ids"]))
         continue
+    if "full" in r:
+        full = {int(k): v for k, v in r["full"].items()}
+        if sorted(full) != sorted(ids) or not np.allclose([full[i] for i in ids], p, rtol=1e-4, atol=1e-7):
+            bad += 1
+            print("FAIL full distribution", {k: c[k] for k in c if k not in ("logits", "seen", "u")}, len(ids), len(full))
+            continue
     cum = np.cumsum(p)
     want = [ids[min(int(np.searchsorted(cum, u, side="right")), len(ids) - 1)] for u in c["u"]]
     if r["picks"] != want:

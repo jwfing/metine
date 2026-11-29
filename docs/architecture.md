@@ -113,7 +113,7 @@ The converter dispatches on `model_type` (`qwen3_5` or `inkling2_loop`). For GGU
 
 - **Greedy** (`temperature 0`): `topk_partial` (128 threadgroups) and `argmax_final` run on the GPU. Presence and repetition penalties are applied there to tokens already generated. The CPU reads one token id.
 - **Qwen top-k ≤ 32** (`minf run`): the GPU returns top-k candidates and the CPU finishes the distribution.
-- **Otherwise**: the CPU samples from the full logits.
+- **Otherwise**: the CPU samples from the full logits. With top_k 0 and top_p 1 (Inkling's defaults) it skips sorting: one pass over the vocabulary in id order, min_p as a logit threshold. The distribution is the same as the sorted path (`tests/check_sampler.py`); a given seed draws different tokens.
 - **CPU order** (HF / vLLM style): penalties, temperature, top-k, top-p on the renormalized distribution, min-p relative to the top probability. Penalties apply only to generated tokens, not to the prompt.
 - **Speculative sampling.** `Sampler::speculate` implements the standard accept / resample rule for Qwen MTP when sampling is not greedy (`minf run`). MTP draft confidence comes from `lse_partial` / `conf_final`.
 

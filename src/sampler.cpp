@@ -12,13 +12,39 @@ Sampler::Sampler(const SamplerParams &p) : params(p), rng(p.seed) {
         MINF_FAIL("sampler: invalid parameters");
 }
 
-std::vector<Candidate> Sampler::distribution(std::vector<float> logits) const {
+void Sampler::penalize(std::vector<float> &logits) const {
+    if (params.repetition_penalty == 1.0f && params.presence_penalty == 0.0f) return;
     std::unordered_set<int32_t> uniq(seen.begin(), seen.end());
     for (int32_t id : uniq) {
         float &l = logits[(size_t)id];
         if (params.repetition_penalty != 1.0f) l = l > 0 ? l / params.repetition_penalty : l * params.repetition_penalty;
         l -= params.presence_penalty;
     }
+}
+
+bool Sampler::untruncated() const { return params.temperature > 0 && params.top_k == 0 && params.top_p >= 1.0f; }
+
+std::vector<Candidate> Sampler::full_distribution(std::vector<float> logits) const {
+    if (!untruncated()) MINF_FAIL("sampler: full_distribution needs temperature > 0, top_k 0 and top_p 1");
+    penalize(logits);
+    const float mx = *std::max_element(logits.begin(), logits.end());
+    const double t = params.temperature;
+    const double floor = params.min_p > 0 ? mx + t * std::log((double)params.min_p) : -INFINITY;
+    std::vector<Candidate> c;
+    c.reserve(logits.size());
+    double sum = 0;
+    for (size_t i = 0; i < logits.size(); i++)
+        if (logits[i] >= floor) {
+            const double w = std::exp((logits[i] - (double)mx) / t);
+            c.push_back({(int32_t)i, (float)w});
+            sum += w;
+        }
+    for (Candidate &x : c) x.p = (float)(x.p / sum);
+    return c;
+}
+
+std::vector<Candidate> Sampler::distribution(std::vector<float> logits) const {
+    penalize(logits);
     std::vector<Candidate> c(logits.size());
     for (size_t i = 0; i < logits.size(); i++) c[i] = {(int32_t)i, logits[i]};
     auto by_logit = [](const Candidate &a, const Candidate &b) { return a.p > b.p || (a.p == b.p && a.id < b.id); };
@@ -74,7 +100,7 @@ int32_t Sampler::sample_top(const std::vector<Candidate> &top) {
 }
 
 int32_t Sampler::sample(const std::vector<float> &logits) {
-    std::vector<Candidate> d = distribution(logits);
+    std::vector<Candidate> d = untruncated() ? full_distribution(logits) : distribution(logits);
     int32_t id = pick(d, std::uniform_real_distribution<double>(0.0, 1.0)(rng));
     seen.push_back(id);
     return id;
