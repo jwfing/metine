@@ -43,6 +43,7 @@ struct QwenGpu {
     GpuBuf pf_x, pf_a, pf_as, pf_proj, pf_y, pf_q, pf_ffn;
     uint32_t prefill_chunk = 512;
     bool tensor = true;
+    std::vector<uint8_t> snap;
 
     QwenGpu(const std::string &mtw_dir, uint32_t max_ctx);
     const float *forward(int32_t token, std::vector<float> *layer_out = nullptr, int32_t next = -1);
@@ -64,6 +65,7 @@ struct QwenGpu {
     void prepare_snapshot(uint32_t tokens, bool with_mtp);
     void write_snapshot(const std::string &path);
     uint32_t load_state(const std::string &path, const std::vector<int32_t> &prompt, bool need_mtp);
+    uint32_t restore(const std::vector<uint8_t> &s, const std::vector<int32_t> &prompt, bool need_mtp, const std::string &src);
 
 private:
     std::vector<Candidate> top_out;
@@ -71,7 +73,6 @@ private:
     SpecResult spec;
     uint32_t chain_s0 = 0, chain_p0 = 0;
     void adapt_drafts(uint32_t n, uint32_t kmax);
-    std::vector<uint8_t> snap;
     void encode_embed(uint32_t slot, uint64_t out);
     void state_segments(bool with_mtp, uint32_t n, const std::function<void(uint8_t *, uint64_t)> &f);
     uint64_t snapshot_bytes(uint32_t tokens, bool with_mtp);

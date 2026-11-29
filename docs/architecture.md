@@ -124,11 +124,11 @@ The converter dispatches on `model_type` (`qwen3_5` or `inkling2_loop`). For GGU
 - Qwen state: DeltaNet states, the KV cache, and the MTP KV when speculation is on.
 - Inkling state: convolution histories and KV rows ([inkling.md](inkling.md#prompt-cache)).
 
-On load, a missing file is a miss. A cached token sequence that is not a prefix of the prompt is also a miss. A layout or size mismatch is a fatal error. Outputs with and without the cache are identical (`tests/check_prompt_cache.py`). The server does not use the prompt cache.
+On load, a missing file is a miss. A cached token sequence that is not a prefix of the prompt is also a miss. A layout or size mismatch is a fatal error. Outputs with and without the cache are identical (`tests/check_prompt_cache.py`). The server keeps the same snapshots in memory instead of a file ([server.md](server.md#prompt-cache)).
 
 ## Server
 
-`minf serve` is a small blocking HTTP/1.1 server on 127.0.0.1. It handles `/health`, `/v1/models` and the OpenAI-compatible `/v1/chat/completions` (streaming, reasoning field, tool calls). One model is resident and requests are handled one at a time. See [server.md](server.md).
+`minf serve` is a small blocking HTTP/1.1 server on 127.0.0.1. It handles `/health`, `/v1/models` and the OpenAI-compatible `/v1/chat/completions` (streaming, reasoning field, tool calls streamed as they are generated). One model is resident, requests are handled one at a time, and an in-memory prompt cache reuses earlier prefixes. See [server.md](server.md).
 
 ## Error policy
 

@@ -88,8 +88,14 @@ try:
         check(f"{model}: tool call parsed", status == 200 and ch["finish_reason"] == "tool_calls" and calls and calls[0]["function"]["name"] == "get_weather"
               and args.get("city") == "Paris", json.dumps(calls)[:160])
         st = urllib.request.urlopen(urllib.request.Request(URL + "/v1/chat/completions", data=json.dumps(dict(body, stream=True)).encode(), method="POST")).read().decode()
-        streamed = [c for line in st.split("\n") if line.startswith("data: {") for c in json.loads(line[6:])["choices"][0]["delta"].get("tool_calls", [])]
-        check(f"{model}: streamed tool call equals the non-stream one", [c["function"] for c in streamed] == [c["function"] for c in calls])
+        deltas = [c for line in st.split("\n") if line.startswith("data: {") for c in json.loads(line[6:])["choices"][0]["delta"].get("tool_calls", [])]
+        merged = {}
+        for d in deltas:
+            m = merged.setdefault(d["index"], {"name": "", "arguments": ""})
+            m["name"] += d.get("function", {}).get("name", "")
+            m["arguments"] += d.get("function", {}).get("arguments", "")
+        check(f"{model}: streamed tool call equals the non-stream one", [merged[k] for k in sorted(merged)] == [c["function"] for c in calls])
+        check(f"{model}: tool call arguments stream in pieces", len(deltas) > 2, f"{len(deltas)} deltas")
         if calls:
             follow = msgs + [{"role": "assistant", "content": ch["message"]["content"], "tool_calls": calls},
                              {"role": "tool", "tool_call_id": calls[0]["id"], "name": "get_weather", "content": "Sunny, 21 degrees Celsius"}]
@@ -97,6 +103,20 @@ try:
             r = json.loads(text)
             check(f"{model}: answer after the tool result", status == 200 and r["choices"][0]["finish_reason"] == "stop" and "21" in (r["choices"][0]["message"]["content"] or ""),
                   repr((r["choices"][0]["message"]["content"] or "")[:80]))
+    base = [{"role": "user", "content": "Name three prime numbers."}]
+    longer = base + [{"role": "assistant", "content": "2, 3 and 5."}, {"role": "user", "content": "Name three more."}]
+    for model, other in [("inkling", "qwen"), ("qwen", "inkling")]:
+        req = lambda m: {"model": model, "messages": m, "temperature": 0, "max_tokens": 120, "reasoning_effort": "low"}
+        post({"model": other, "messages": base, "max_tokens": 1})
+        cold = json.loads(post(req(longer))[1])["choices"][0]["message"]
+        post({"model": other, "messages": base, "max_tokens": 1})
+        post(req(base))
+        post(req([{"role": "user", "content": "Something else entirely."}]))
+        n_log = len(LOG.read_text())
+        warm = json.loads(post(req(longer))[1])["choices"][0]["message"]
+        hit = re.search(r"\((\d+) cached\)", LOG.read_text()[n_log:])
+        check(f"{model}: prompt cache hit gives the same reply as a cold prefill", warm == cold and hit and int(hit.group(1)) > 0,
+              f"cached {hit.group(1) if hit else None}")
     status, text = post({"model": "qwen", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 5, "temperature": 0.7, "seed": 1})
     check("qwen: sampled request", status == 200 and json.loads(text)["usage"]["completion_tokens"] > 0)
     for name, body, raw in [("bad json", b"{bad", True), ("unknown role", {"messages": [{"role": "x", "content": "a"}]}, False),

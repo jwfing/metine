@@ -1,10 +1,12 @@
 # HTTP server
 
 ```
-minf serve --models inkling=models/inkling-2-mini-mtw,qwen=models/qwen3.8-27b-mtw [--port 8080] [--ctx 32768]
+minf serve --models inkling=models/inkling-2-mini-mtw,qwen=models/qwen3.8-27b-mtw [--port 8080] [--ctx 32768] [--cache-gb 8]
 ```
 
 - The server listens on 127.0.0.1 only. The default port is 8080 and the default context is 32768 tokens.
+- `--cache-gb` is the memory budget of the prompt cache (default 8 GB; 0 turns it off).
+- SIGPIPE is ignored; a failed send is treated as a client disconnect.
 - It loads the first model in `--models` at startup.
 - One model is resident at a time. When a request names a different model, the server frees the current one, then loads and warms up the new one.
 - Requests are handled one at a time. Each connection is closed after its response.
@@ -47,7 +49,7 @@ Any other route returns 404.
 
 Other special tokens (`<|message_model|>`, `<|end_message|>` and so on) are not output. Leading newlines of the content are stripped.
 
-**Streaming** (`stream: true`). The server sends SSE chunks: first the `role`, then `reasoning_content` or `content` deltas, then a final chunk with `finish_reason`, then `data: [DONE]`. With `stream_options.include_usage`, one extra chunk with empty `choices` and `usage` comes before `[DONE]`. Joined together, the streamed deltas match the non-streaming result exactly.
+**Streaming** (`stream: true`). The server sends SSE chunks: first the `role`, then `reasoning_content`, `content` or `tool_calls` deltas, then a final chunk with `finish_reason`, then `data: [DONE]`. With `stream_options.include_usage`, one extra chunk with empty `choices` and `usage` comes before `[DONE]`. Joined together, the streamed deltas match the non-streaming result exactly.
 
 - If sending fails because the client disconnected, generation stops and the log records `finish client disconnected`.
 - If generation stops in the middle of a multi-byte UTF-8 character, the incomplete bytes are dropped (and logged), so the JSON stays valid.
@@ -61,11 +63,30 @@ Other special tokens (`<|message_model|>`, `<|end_message|>` and so on) are not 
 
 Rendering matches transformers `apply_chat_template(tools=...)` exactly (`tests/check_tokenizer.py`).
 
-When parsing output, Qwen parameters declared as `string` in the tool schema stay strings, and other parameters are parsed as JSON. A call that cannot be parsed is logged and returned as content, never dropped. The reply sets `message.tool_calls` (`id`, `type: function`, `function.name`, `function.arguments` as a JSON string). `content` is null when the reply has calls but no text, and `finish_reason` is `tool_calls`. When streaming, the server sends one delta with all `tool_calls` (each with an `index`) before the final chunk.
+When parsing output, Qwen parameters declared as `string` in the tool schema stay strings, and other parameters are parsed as JSON. The reply sets `message.tool_calls` (`id`, `type: function`, `function.name`, `function.arguments` as a JSON string). `content` is null when the reply has calls but no text, and `finish_reason` is `tool_calls`.
+
+Calls are parsed while they are generated:
+
+- A call starts once its name is known (Inkling: `{"name":"...","args":`; Qwen: `<function=...>`). When streaming, the server then sends a `tool_calls` delta with `index`, `id`, `type`, `function.name` and empty `arguments`.
+- Argument text follows in `function.arguments` deltas as it is generated. Inkling arguments are the generated JSON object, holding back only the closing brace of the call. Qwen string parameters stream character by character, JSON-escaped; other parameters are sent when their `</parameter>` arrives.
+- Streamed and non-streamed replies build `arguments` the same way, so the joined deltas equal the non-stream `arguments`.
+- An Inkling call in another JSON layout (for example with spaces) is parsed when it ends and sent as one delta. Other text that does not parse as a call is logged and returned as content, never dropped. A call whose arguments turn out malformed (invalid JSON, or cut off by `max_tokens`) is logged and returned with the arguments as generated.
+
+## Prompt cache
+
+The server keeps model states in memory so a request that extends an earlier prompt only prefills the new tokens. Agent clients such as pi resend the whole conversation each turn, so most turns hit.
+
+- After prefilling the prompt minus its last token, the server snapshots the model state (the same layout as `minf run --prompt-cache`) and stores it with its tokens.
+- A request restores the longest stored entry whose tokens are a prefix of its prompt, then prefills the rest. A full hit prefills nothing.
+- A new entry replaces stored entries that are prefixes of it. When the budget is exceeded, the least recently used entries are dropped. Switching models clears the cache.
+- Qwen always prefills its MTP layer when the model has one, so entries serve both greedy MTP and other paths.
+- Each request logs the prompt length, the cached token count, prefill time and the cache size.
+
+Measured with pi on Inkling (ctx 65536): a 22,717-token prompt with 22,432 tokens cached prefilled in 0.63 s instead of about 25 s; restoring took 30–70 ms. A 22K-token Inkling state takes about 0.9 GB. Outputs equal a cold prefill (`tests/check_server.py`).
 
 ## Generation paths
 
-The prompt, minus its last token, is batch-prefilled. Generation then depends on the model and the sampling settings:
+The prompt, minus its last token, is batch-prefilled (after restoring a cached prefix, if any). Generation then depends on the model and the sampling settings:
 
 | Case | Path |
 |---|---|
@@ -105,6 +126,5 @@ Each switch leaves about 0.01 GB more allocated. The cause is not identified; de
 
 - One resident model and one request at a time; no concurrent requests.
 - Text only: non-text content parts are rejected.
-- No prompt cache in the server.
 - No DSpark for Inkling in the server.
 - Local only: it binds to 127.0.0.1 and has no authentication.

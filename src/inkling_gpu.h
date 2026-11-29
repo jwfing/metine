@@ -66,6 +66,7 @@ struct InklingGpu {
     void snapshot(const std::vector<int32_t> &toks);
     void write_snapshot(const std::string &path);
     uint32_t load_state(const std::string &path, const std::vector<int32_t> &prompt);
+    uint32_t restore(const std::vector<uint8_t> &s, const std::vector<int32_t> &prompt, const std::string &src);
     std::vector<float> read_logits() const;
     void reset();
     void warmup();

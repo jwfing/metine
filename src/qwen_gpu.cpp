@@ -760,38 +760,41 @@ void QwenGpu::write_snapshot(const std::string &path) {
 }
 
 uint32_t QwenGpu::load_state(const std::string &path, const std::vector<int32_t> &prompt, bool need_mtp) {
-    FILE *f = fopen(path.c_str(), "rb");
-    if (!f && errno == ENOENT) {
+    std::vector<uint8_t> s;
+    if (!read_file(path, s)) {
         MINF_LOG("prompt cache: %s not found, miss", path.c_str());
         return 0;
     }
-    if (!f) MINF_FAIL("qwen gpu: cannot open %s: %s", path.c_str(), strerror(errno));
+    return restore(s, prompt, need_mtp, path);
+}
+
+uint32_t QwenGpu::restore(const std::vector<uint8_t> &s, const std::vector<int32_t> &prompt, bool need_mtp, const std::string &src) {
     uint32_t hdr[6];
     const uint64_t ident = wf.files[0]->size;
-    if (fread(hdr, 4, 6, f) != 6 || hdr[0] != 0x5345354d || hdr[1] != hdr[2] || hdr[1] > max_ctx)
-        MINF_FAIL("qwen gpu: %s is not an minf state file for this context size", path.c_str());
-    if (hdr[4] != (uint32_t)ident || hdr[5] != (uint32_t)(ident >> 32))
-        MINF_FAIL("qwen gpu: %s was saved for a different model file", path.c_str());
-    std::vector<int32_t> toks(hdr[2]);
-    if (fread(toks.data(), 4, toks.size(), f) != toks.size()) MINF_FAIL("qwen gpu: %s is truncated", path.c_str());
-    const bool prefix = toks.size() <= prompt.size() && std::equal(toks.begin(), toks.end(), prompt.begin());
-    if (!prefix || (need_mtp && !hdr[3]) || toks.empty()) {
-        fclose(f);
-        MINF_LOG("prompt cache: %s holds %zu tokens that are not a usable prefix, miss", path.c_str(), toks.size());
+    if (s.size() < sizeof(hdr)) MINF_FAIL("qwen gpu: %s is not an minf state", src.c_str());
+    memcpy(hdr, s.data(), sizeof(hdr));
+    if (hdr[0] != 0x5345354d || hdr[1] != hdr[2] || hdr[1] > max_ctx || s.size() < sizeof(hdr) + (uint64_t)hdr[2] * 4)
+        MINF_FAIL("qwen gpu: %s is not an minf state for this context size", src.c_str());
+    if (hdr[4] != (uint32_t)ident || hdr[5] != (uint32_t)(ident >> 32)) MINF_FAIL("qwen gpu: %s was saved for a different model file", src.c_str());
+    const int32_t *toks = (const int32_t *)(s.data() + sizeof(hdr));
+    const bool prefix = hdr[2] <= prompt.size() && std::equal(toks, toks + hdr[2], prompt.begin());
+    if (!prefix || (need_mtp && !hdr[3]) || !hdr[2]) {
+        MINF_LOG("prompt cache: %s holds %u tokens that are not a usable prefix, miss", src.c_str(), hdr[2]);
         return 0;
     }
     const auto t0 = std::chrono::steady_clock::now();
     reset();
     pos = hdr[1];
+    uint64_t off = sizeof(hdr) + (uint64_t)hdr[2] * 4;
     bool ok = true;
-    state_segments(hdr[3] && has_mtp, pos, [&](uint8_t *p, uint64_t n) { ok = ok && fread(p, 1, n, f) == n; });
-    uint8_t extra;
-    ok = ok && fread(&extra, 1, 1, f) == 0;
-    fclose(f);
-    if (!ok) MINF_FAIL("qwen gpu: %s does not match this model's state layout", path.c_str());
+    state_segments(hdr[3] && has_mtp, pos, [&](uint8_t *p, uint64_t n) {
+        ok = ok && off + n <= s.size();
+        if (ok) memcpy(p, s.data() + off, n), off += n;
+    });
+    if (!ok || off != s.size()) MINF_FAIL("qwen gpu: %s does not match this model's state layout", src.c_str());
     for (Layer &L : layers)
-        if (L.linear && L.cur > 1) MINF_FAIL("qwen gpu: %s has a bad state slot", path.c_str());
-    MINF_LOG("prompt cache: hit, restored %u tokens from %s in %.0f ms", pos, path.c_str(),
+        if (L.linear && L.cur > 1) MINF_FAIL("qwen gpu: %s has a bad state slot", src.c_str());
+    MINF_LOG("prompt cache: hit, restored %u tokens from %s in %.0f ms", pos, src.c_str(),
             std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() * 1e3);
     return pos;
 }

@@ -802,9 +802,13 @@ void InklingGpu::snapshot(const std::vector<int32_t> &toks) {
     if (toks.size() != (size_t)pos || toks.empty()) MINF_FAIL("inkling gpu: snapshot of %zu tokens at position %d", toks.size(), pos);
     const uint64_t ident = wf.files[0]->size;
     const uint32_t hdr[5] = {0x4b49354d, (uint32_t)pos, (uint32_t)toks.size(), (uint32_t)ident, (uint32_t)(ident >> 32)};
-    snap.assign((const uint8_t *)hdr, (const uint8_t *)(hdr + 5));
-    snap.insert(snap.end(), (const uint8_t *)toks.data(), (const uint8_t *)(toks.data() + toks.size()));
-    state_segments((uint32_t)pos, [&](uint8_t *p, uint64_t n) { snap.insert(snap.end(), p, p + n); });
+    uint64_t bytes = sizeof(hdr) + toks.size() * 4;
+    state_segments((uint32_t)pos, [&](uint8_t *, uint64_t n) { bytes += n; });
+    snap.resize(bytes);
+    memcpy(snap.data(), hdr, sizeof(hdr));
+    memcpy(snap.data() + sizeof(hdr), toks.data(), toks.size() * 4);
+    uint64_t off = sizeof(hdr) + toks.size() * 4;
+    state_segments((uint32_t)pos, [&](uint8_t *p, uint64_t n) { memcpy(snap.data() + off, p, n), off += n; });
 }
 
 void InklingGpu::write_snapshot(const std::string &path) {
@@ -817,34 +821,38 @@ void InklingGpu::write_snapshot(const std::string &path) {
 }
 
 uint32_t InklingGpu::load_state(const std::string &path, const std::vector<int32_t> &prompt) {
-    FILE *f = fopen(path.c_str(), "rb");
-    if (!f && errno == ENOENT) {
+    std::vector<uint8_t> s;
+    if (!read_file(path, s)) {
         MINF_LOG("prompt cache: %s not found, miss", path.c_str());
         return 0;
     }
-    if (!f) MINF_FAIL("inkling gpu: cannot open %s: %s", path.c_str(), strerror(errno));
+    return restore(s, prompt, path);
+}
+
+uint32_t InklingGpu::restore(const std::vector<uint8_t> &s, const std::vector<int32_t> &prompt, const std::string &src) {
     uint32_t hdr[5];
     const uint64_t ident = wf.files[0]->size;
-    if (fread(hdr, 4, 5, f) != 5 || hdr[0] != 0x4b49354d || hdr[1] != hdr[2] || hdr[1] > max_ctx)
-        MINF_FAIL("inkling gpu: %s is not an inkling state file for this context size", path.c_str());
-    if (hdr[3] != (uint32_t)ident || hdr[4] != (uint32_t)(ident >> 32)) MINF_FAIL("inkling gpu: %s was saved for a different model file", path.c_str());
-    std::vector<int32_t> toks(hdr[2]);
-    if (fread(toks.data(), 4, toks.size(), f) != toks.size()) MINF_FAIL("inkling gpu: %s is truncated", path.c_str());
-    if (toks.empty() || toks.size() > prompt.size() || !std::equal(toks.begin(), toks.end(), prompt.begin())) {
-        fclose(f);
-        MINF_LOG("prompt cache: %s holds %zu tokens that are not a prefix of the prompt, miss", path.c_str(), toks.size());
+    if (s.size() < sizeof(hdr)) MINF_FAIL("inkling gpu: %s is not an inkling state", src.c_str());
+    memcpy(hdr, s.data(), sizeof(hdr));
+    if (hdr[0] != 0x4b49354d || hdr[1] != hdr[2] || hdr[1] > max_ctx || s.size() < sizeof(hdr) + (uint64_t)hdr[2] * 4)
+        MINF_FAIL("inkling gpu: %s is not an inkling state for this context size", src.c_str());
+    if (hdr[3] != (uint32_t)ident || hdr[4] != (uint32_t)(ident >> 32)) MINF_FAIL("inkling gpu: %s was saved for a different model file", src.c_str());
+    const int32_t *toks = (const int32_t *)(s.data() + sizeof(hdr));
+    if (!hdr[2] || hdr[2] > prompt.size() || !std::equal(toks, toks + hdr[2], prompt.begin())) {
+        MINF_LOG("prompt cache: %s holds %u tokens that are not a prefix of the prompt, miss", src.c_str(), hdr[2]);
         return 0;
     }
     const auto t0 = std::chrono::steady_clock::now();
     reset();
+    uint64_t off = sizeof(hdr) + (uint64_t)hdr[2] * 4;
     bool ok = true;
-    state_segments(hdr[1], [&](uint8_t *p, uint64_t n) { ok = ok && fread(p, 1, n, f) == n; });
-    uint8_t extra;
-    ok = ok && fread(&extra, 1, 1, f) == 0;
-    fclose(f);
-    if (!ok) MINF_FAIL("inkling gpu: %s does not match this model's state layout", path.c_str());
+    state_segments(hdr[1], [&](uint8_t *p, uint64_t n) {
+        ok = ok && off + n <= s.size();
+        if (ok) memcpy(p, s.data() + off, n), off += n;
+    });
+    if (!ok || off != s.size()) MINF_FAIL("inkling gpu: %s does not match this model's state layout", src.c_str());
     pos = (int)hdr[1];
-    MINF_LOG("prompt cache: hit, restored %u tokens from %s in %.0f ms", hdr[1], path.c_str(),
+    MINF_LOG("prompt cache: hit, restored %u tokens from %s in %.0f ms", hdr[1], src.c_str(),
             std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() * 1e3);
     return hdr[1];
 }

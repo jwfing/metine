@@ -51,3 +51,4 @@ struct WeightFile {
 };
 
 WeightFile load_weights(const std::string &path);
+bool read_file(const std::string &path, std::vector<uint8_t> &out);

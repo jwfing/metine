@@ -439,7 +439,7 @@ int cmd_bench(int argc, char **argv) {
 }
 
 int cmd_serve(int argc, char **argv) {
-    Args a = parse(argc, argv, {}, {"--models", "--port", "--ctx"});
+    Args a = parse(argc, argv, {}, {"--models", "--port", "--ctx", "--cache-gb"});
     const std::string spec = a.get("--models", "");
     if (spec.empty()) MINF_FAIL("serve needs --models name=dir[,name=dir...]");
     std::map<std::string, std::string> models;
@@ -454,7 +454,8 @@ int cmd_serve(int argc, char **argv) {
         if (first.empty()) first = item.substr(0, eq);
         b = e + 1;
     }
-    return serve(models, first, (uint32_t)integer(a, "--ctx", "32768", 256, 1 << 20), (int)integer(a, "--port", "8080", 1, 65535));
+    return serve(models, first, (uint32_t)integer(a, "--ctx", "32768", 256, 1 << 20), (int)integer(a, "--port", "8080", 1, 65535),
+                 num(a, "--cache-gb", "8", 0, 1024));
 }
 
 void usage() {
@@ -469,7 +470,7 @@ void usage() {
                     "  minf convert <mlx_model_dir> <out_dir> [mlx_mtp_dir]\n"
                     "  minf convert <model.gguf> <out_dir> <hf_config_dir>\n"
                     "  minf convert <inkling_dir> <out_dir>\n"
-                    "  minf serve --models name=mtw_dir[,name=mtw_dir...] [--port 8080] [--ctx N]\n");
+                    "  minf serve --models name=mtw_dir[,name=mtw_dir...] [--port 8080] [--ctx N] [--cache-gb 8]\n");
     exit(1);
 }
 

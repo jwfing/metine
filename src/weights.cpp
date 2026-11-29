@@ -2,6 +2,7 @@
 
 #include "log.h"
 
+#include <cerrno>
 #include <cstring>
 #include <fcntl.h>
 #include <set>
@@ -260,4 +261,17 @@ WeightFile load_weights(const std::string &path) {
     }
     MINF_LOG("loaded %zu tensors from %zu file(s)", w.tensors.size(), w.files.size());
     return w;
+}
+
+bool read_file(const std::string &path, std::vector<uint8_t> &out) {
+    FILE *f = fopen(path.c_str(), "rb");
+    if (!f && errno == ENOENT) return false;
+    if (!f) MINF_FAIL("cannot open %s: %s", path.c_str(), strerror(errno));
+    struct stat st;
+    if (fstat(fileno(f), &st) != 0) MINF_FAIL("cannot stat %s: %s", path.c_str(), strerror(errno));
+    out.resize((size_t)st.st_size);
+    const bool ok = fread(out.data(), 1, out.size(), f) == out.size();
+    fclose(f);
+    if (!ok) MINF_FAIL("cannot read %s", path.c_str());
+    return true;
 }

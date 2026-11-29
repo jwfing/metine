@@ -13,9 +13,11 @@
 #include <cerrno>
 #include <chrono>
 #include <cstring>
+#include <list>
 #include <memory>
 #include <netinet/in.h>
 #include <set>
+#include <signal.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -46,6 +48,12 @@ struct Engine {
     std::unique_ptr<Tokenizer> tok;
     std::set<int32_t> eos;
     std::unordered_map<int32_t, std::string> markers;
+    struct Cached {
+        std::vector<int32_t> toks;
+        std::vector<uint8_t> state;
+    };
+    std::list<Cached> cache;
+    uint64_t cache_budget = 0, cache_bytes = 0;
 };
 
 std::set<int32_t> read_eos(const std::string &dir) {
@@ -70,6 +78,8 @@ void load(Engine &e, const std::string &name, const std::string &dir, uint32_t c
     e.tok = std::make_unique<Tokenizer>(dir + "/tokenizer.json");
     e.eos = read_eos(dir);
     e.markers.clear();
+    e.cache.clear();
+    e.cache_bytes = 0;
     for (const auto &a : e.tok->added) e.markers[a.second] = a.first;
     if (e.inkling) {
         e.ink = std::make_unique<InklingGpu>(dir, ctx);
@@ -81,6 +91,173 @@ void load(Engine &e, const std::string &name, const std::string &dir, uint32_t c
     MINF_LOG("serve: model %s (%s) ready in %.2f s, GPU memory %.2f GB", name.c_str(), dir.c_str(), now() - t0,
             (e.inkling ? e.ink->gpu.allocated() : e.qwen->gpu.allocated()) / 1e9);
 }
+
+uint32_t cache_restore(Engine &e, const std::vector<int32_t> &head) {
+    auto best = e.cache.end();
+    for (auto it = e.cache.begin(); it != e.cache.end(); ++it)
+        if (it->toks.size() <= head.size() && (best == e.cache.end() || it->toks.size() > best->toks.size()) &&
+            std::equal(it->toks.begin(), it->toks.end(), head.begin()))
+            best = it;
+    if (best == e.cache.end()) return 0;
+    e.cache.splice(e.cache.begin(), e.cache, best);
+    const std::vector<uint8_t> &st = e.cache.front().state;
+    return e.inkling ? e.ink->restore(st, head, "memory") : e.qwen->restore(st, head, e.qwen->has_mtp, "memory");
+}
+
+void cache_save(Engine &e, const std::vector<int32_t> &head) {
+    if (head.empty() || !e.cache_budget) return;
+    for (auto it = e.cache.begin(); it != e.cache.end();)
+        if (it->toks.size() <= head.size() && std::equal(it->toks.begin(), it->toks.end(), head.begin()))
+            e.cache_bytes -= it->state.size(), it = e.cache.erase(it);
+        else
+            ++it;
+    std::vector<uint8_t> st;
+    if (e.inkling) e.ink->snapshot(head), st.swap(e.ink->snap);
+    else e.qwen->snapshot(head, e.qwen->has_mtp), st.swap(e.qwen->snap);
+    if (st.size() > e.cache_budget) {
+        MINF_LOG("prompt cache: state of %zu tokens (%.2f GB) exceeds the cache budget, not kept", head.size(), st.size() / 1e9);
+        return;
+    }
+    while (e.cache_bytes + st.size() > e.cache_budget) e.cache_bytes -= e.cache.back().state.size(), e.cache.pop_back();
+    e.cache_bytes += st.size();
+    e.cache.push_front({head, std::move(st)});
+}
+
+bool try_json(const std::string &t, Json &out) {
+    minf_throw = true;
+    try {
+        out = json_parse(t);
+    } catch (const MinfError &) {
+        minf_throw = false;
+        return false;
+    }
+    minf_throw = false;
+    return true;
+}
+
+std::string esc(const std::string &s) {
+    const std::string q = jstr(s);
+    return q.substr(1, q.size() - 2);
+}
+
+std::string param_type(const Json &tools, const std::string &fn, const std::string &param) {
+    for (const Json &t : tools.arr) {
+        const Json *f = t.find("function");
+        const Json &d = f ? *f : t;
+        const Json *n = d.find("name"), *pp = d.find("parameters");
+        if (!n || n->kind != Json::String || n->s != fn || !pp) continue;
+        const Json *props = pp->find("properties"), *pr = props ? props->find(param) : nullptr, *ty = pr ? pr->find("type") : nullptr;
+        return ty && ty->kind == Json::String ? ty->s : "";
+    }
+    return "";
+}
+
+// 1 = text matches, 0 = could still match, -1 = cannot match
+int prefix_state(const std::string &buf, size_t at, const std::string &lit) {
+    const size_t n = std::min(buf.size() - at, lit.size());
+    if (buf.compare(at, n, lit, 0, n) != 0) return -1;
+    return n == lit.size() ? 1 : 0;
+}
+
+size_t held_suffix(const std::string &buf, size_t from, const std::string &tag) {
+    for (size_t k = std::min(tag.size(), buf.size() - from); k > 0; k--)
+        if (buf.compare(buf.size() - k, k, tag, 0, k) == 0) return k;
+    return 0;
+}
+
+struct ToolParse {
+    bool inkling = false;
+    const Json *tools = nullptr;
+    std::string buf, name, args, pname;
+    bool open = false, bad = false, in_value = false, value_str = false, first = true, done = false;
+    size_t cur = 0, vstart = 0;
+
+    std::string feed(bool final) {
+        if (!open && !bad) header();
+        if (!open) return "";
+        const std::string out = inkling ? feed_json(final) : feed_xml(final);
+        args += out;
+        return out;
+    }
+
+    void header() {
+        const size_t b = buf.find_first_not_of(" \n\t\r");
+        if (b == std::string::npos) return;
+        const std::string lead = inkling ? "{\"name\":\"" : "<function=";
+        const int st = prefix_state(buf, b, lead);
+        if (st <= 0) {
+            bad = st < 0;
+            return;
+        }
+        const size_t s0 = b + lead.size(), e0 = buf.find(inkling ? '"' : '>', s0);
+        if (e0 == std::string::npos) return;
+        name = buf.substr(s0, e0 - s0);
+        if (name.empty() || name.find('\\') != std::string::npos) {
+            bad = true;
+            return;
+        }
+        if (!inkling) {
+            open = true, cur = e0 + 1;
+            return;
+        }
+        const int st2 = prefix_state(buf, e0 + 1, ",\"args\":");
+        if (st2 < 0) bad = true;
+        if (st2 > 0) open = true, cur = e0 + 1 + 8;
+    }
+
+    std::string feed_json(bool final) {
+        const size_t e = buf.find_last_not_of(" \n\t\r");
+        size_t end = e == std::string::npos || e < cur ? cur : buf[e] == '}' ? e : e + 1;
+        if (final && (end == cur || buf[end] != '}')) bad = true, end = e == std::string::npos || e < cur ? cur : e + 1;
+        const size_t sent = cur + args.size();
+        std::string out = end > sent ? buf.substr(sent, end - sent) : "";
+        Json j;
+        if (final && !bad && (!try_json(args + out, j) || j.kind != Json::Object)) bad = true;
+        return out;
+    }
+
+    std::string feed_xml(bool final) {
+        std::string out;
+        while (!done) {
+            if (!in_value) {
+                const size_t b = buf.find_first_not_of(" \n\t\r", cur);
+                if (b == std::string::npos) break;
+                if (prefix_state(buf, b, "</function>") > 0) {
+                    done = true;
+                    break;
+                }
+                const int st = prefix_state(buf, b, "<parameter=");
+                if (st < 0 && prefix_state(buf, b, "</function>") < 0) bad = true, done = true;
+                const size_t gt = st > 0 ? buf.find('>', b + 11) : std::string::npos;
+                if (gt == std::string::npos || (gt + 1 == buf.size() && !final)) break;
+                pname = buf.substr(b + 11, gt - b - 11);
+                vstart = gt + 1 + (buf[gt + 1] == '\n' ? 1 : 0);
+                value_str = param_type(*tools, name, pname) == "string";
+                out += std::string(first ? "{" : ",") + jstr(pname) + ":" + (value_str ? "\"" : "");
+                first = false, in_value = true, cur = vstart;
+            }
+            const size_t tag = buf.find("</parameter>", vstart);
+            if (tag == std::string::npos) {
+                if (value_str) {
+                    const size_t safe = buf.size() - std::max(held_suffix(buf, cur, "\n</parameter>"), held_suffix(buf, cur, "</parameter>"));
+                    if (safe > cur) out += esc(buf.substr(cur, safe - cur)), cur = safe;
+                }
+                break;
+            }
+            const size_t vend = tag > vstart && buf[tag - 1] == '\n' ? tag - 1 : tag;
+            Json val;
+            if (value_str) out += esc(buf.substr(cur, vend - cur)) + "\"";
+            else out += try_json(buf.substr(vstart, vend - vstart), val) ? json_dump(val, false, false) : jstr(buf.substr(vstart, vend - vstart));
+            in_value = false, cur = tag + 12;
+        }
+        if (final) {
+            if (in_value) bad = true, out += value_str ? esc(buf.substr(cur)) + "\"" : jstr(buf.substr(vstart));
+            if (!done) bad = true;
+            out += first ? "{}" : "}";
+        }
+        return out;
+    }
+};
 
 struct Request {
     std::string method, path, body;
@@ -231,17 +408,21 @@ void chat(int fd, Engine &e, const Json &req, const std::map<std::string, std::s
     const std::vector<int32_t> head(prompt.begin(), prompt.end() - 1);
     int32_t next;
     std::vector<int32_t> pending;
+    const uint32_t cached = cache_restore(e, head);
     if (e.inkling) {
-        e.ink->reset();
+        if (!cached) e.ink->reset();
         e.ink->presence = greedy ? sp.presence_penalty : 0.0f;
         e.ink->repetition = greedy ? sp.repetition_penalty : 1.0f;
-        if (!head.empty()) e.ink->prefill(head.data(), (uint32_t)head.size());
-        next = e.ink->step(prompt.back());
+        if (cached < head.size()) e.ink->prefill(head.data() + cached, (uint32_t)(head.size() - cached));
     } else {
-        e.qwen->reset();
-        if (!head.empty()) e.qwen->prefill(head.data(), (uint32_t)head.size(), spec ? prompt.data() + 1 : nullptr);
-        next = 0;
+        if (!cached) e.qwen->reset();
+        if (cached < head.size())
+            e.qwen->prefill(head.data() + cached, (uint32_t)(head.size() - cached), e.qwen->has_mtp ? prompt.data() + 1 + cached : nullptr);
     }
+    if (cached < head.size()) cache_save(e, head);
+    const double t_cache = now();
+    if (e.inkling) next = e.ink->step(prompt.back());
+    else next = 0;
     const std::string id = "chatcmpl-" + std::to_string((long long)(t0 * 1e6));
     const std::string created = std::to_string((long long)time(nullptr));
     bool alive = true;
@@ -255,70 +436,48 @@ void chat(int fd, Engine &e, const Json &req, const std::map<std::string, std::s
     Split sp_out;
     sp_out.reasoning = !e.inkling && thinking;
     bool tool_mode = false, header = false;
-    std::string tool_buf;
+    ToolParse tp;
     std::vector<std::pair<std::string, std::string>> calls;
-    auto try_json = [](const std::string &t, Json &out) {
-        minf_throw = true;
-        try {
-            out = json_parse(t);
-        } catch (const MinfError &) {
-            minf_throw = false;
-            return false;
+    auto call_id = [&](size_t k) { return "call_" + id.substr(9) + "_" + std::to_string(k); };
+    auto tool_feed = [&](bool final) {
+        const bool was_open = tp.open;
+        const std::string frag = tp.feed(final);
+        if (!tp.open) return;
+        const std::string idx = "\"tool_calls\":[{\"index\":" + std::to_string(was_open ? calls.size() - 1 : calls.size());
+        if (!was_open) {
+            calls.emplace_back(tp.name, "");
+            if (stream)
+                alive = alive && send_all(fd, chunk(idx + ",\"id\":\"" + call_id(calls.size() - 1) + "\",\"type\":\"function\",\"function\":{\"name\":" +
+                                                        jstr(tp.name) + ",\"arguments\":\"\"}}]",
+                                                    ""));
         }
-        minf_throw = false;
-        return true;
-    };
-    auto param_type = [&](const std::string &fn, const std::string &param) -> std::string {
-        for (const Json &t : tools.arr) {
-            const Json *f = t.find("function");
-            const Json &d = f ? *f : t;
-            const Json *n = d.find("name"), *pp = d.find("parameters");
-            if (!n || n->kind != Json::String || n->s != fn || !pp) continue;
-            const Json *props = pp->find("properties"), *pr = props ? props->find(param) : nullptr, *ty = pr ? pr->find("type") : nullptr;
-            return ty && ty->kind == Json::String ? ty->s : "";
-        }
-        return "";
+        if (frag.empty()) return;
+        calls.back().second += frag;
+        if (stream) alive = alive && send_all(fd, chunk(idx + ",\"function\":{\"arguments\":" + jstr(frag) + "}}]", ""));
     };
     auto end_tool = [&]() {
-        bool ok = false;
-        if (e.inkling) {
-            Json j;
-            const Json *n = nullptr, *a = nullptr;
-            if (try_json(tool_buf, j) && j.kind == Json::Object && (n = j.find("name")) && n->kind == Json::String && (a = j.find("args")) && a->kind == Json::Object) {
-                calls.emplace_back(n->s, json_dump(*a, false, false));
-                ok = true;
-            }
-        } else {
-            const size_t f = tool_buf.find("<function="), fe = f == std::string::npos ? f : tool_buf.find('>', f);
-            if (fe != std::string::npos) {
-                const std::string fn = tool_buf.substr(f + 10, fe - f - 10);
-                Json args;
-                args.kind = Json::Object;
-                ok = true;
-                for (size_t p = tool_buf.find("<parameter=", fe); p != std::string::npos; p = tool_buf.find("<parameter=", p + 1)) {
-                    const size_t pe = tool_buf.find('>', p), ve = pe == std::string::npos ? pe : tool_buf.find("</parameter>", pe);
-                    if (ve == std::string::npos) {
-                        ok = false;
-                        break;
-                    }
-                    std::string v = tool_buf.substr(pe + 1, ve - pe - 1);
-                    if (!v.empty() && v.front() == '\n') v.erase(0, 1);
-                    if (!v.empty() && v.back() == '\n') v.pop_back();
-                    const std::string name = tool_buf.substr(p + 11, pe - p - 11);
-                    Json val;
-                    if (param_type(fn, name) == "string" || !try_json(v, val)) val.kind = Json::String, val.s = v;
-                    args.obj.emplace_back(name, val);
-                }
-                if (ok) calls.emplace_back(fn, json_dump(args, false, false));
-            }
+        tool_feed(true);
+        Json j;
+        const Json *n = nullptr, *a = nullptr;
+        if (!tp.open && e.inkling && try_json(tp.buf, j) && j.kind == Json::Object && (n = j.find("name")) && n->kind == Json::String && (a = j.find("args")) &&
+            a->kind == Json::Object) {
+            tp.open = true, tp.bad = false, tp.name = n->s;
+            calls.emplace_back(n->s, "");
+            const std::string args = json_dump(*a, false, false), idx = "\"tool_calls\":[{\"index\":" + std::to_string(calls.size() - 1);
+            calls.back().second = args;
+            if (stream)
+                alive = alive && send_all(fd, chunk(idx + ",\"id\":\"" + call_id(calls.size() - 1) + "\",\"type\":\"function\",\"function\":{\"name\":" +
+                                                        jstr(n->s) + ",\"arguments\":" + jstr(args) + "}}]",
+                                                    ""));
         }
-        if (!ok) {
-            MINF_LOG("serve: unparsable tool call kept as content: %s", tool_buf.c_str());
-            sp_out.content_text += tool_buf;
-            if (stream) alive = alive && send_all(fd, chunk("\"content\":" + jstr(tool_buf), ""));
+        if (!tp.open) {
+            MINF_LOG("serve: unparsable tool call kept as content: %s", tp.buf.c_str());
+            sp_out.content_text += tp.buf;
+            if (stream) alive = alive && send_all(fd, chunk("\"content\":" + jstr(tp.buf), ""));
+        } else if (tp.bad) {
+            MINF_LOG("serve: tool call %s has malformed arguments, sent as generated: %s", tp.name.c_str(), tp.buf.c_str());
         }
         tool_mode = false;
-        tool_buf.clear();
     };
     std::string bytes;
     size_t sent = 0;
@@ -335,7 +494,8 @@ void chat(int fd, Engine &e, const Json &req, const std::map<std::string, std::s
         std::string piece = bytes.substr(sent, done - sent);
         sent = done;
         if (tool_mode) {
-            tool_buf += piece;
+            tp.buf += piece;
+            tool_feed(false);
             return;
         }
         if (header) return;
@@ -389,7 +549,7 @@ void chat(int fd, Engine &e, const Json &req, const std::map<std::string, std::s
             if (m == "<think>" || m == "<|content_thinking|>") sp_out.reasoning = true, header = false;
             else if (m == "</think>" || m == "<|content_text|>") sp_out.reasoning = false, header = false;
             else if (m == "<|message_model|>") header = true;
-            else if (m == "<tool_call>" || m == "<|content_invoke_tool_json|>") tool_mode = true, header = false, tool_buf.clear();
+            else if (m == "<tool_call>" || m == "<|content_invoke_tool_json|>") tool_mode = true, header = false, tp = ToolParse{}, tp.inkling = e.inkling, tp.tools = &tools;
             else if (tool_mode && (m == "</tool_call>" || m == "<|end_message|>")) end_tool();
             else if (m == "<|end_message|>") header = false;
         } else {
@@ -403,17 +563,17 @@ void chat(int fd, Engine &e, const Json &req, const std::map<std::string, std::s
     if (!calls.empty() && finish == "stop") finish = "tool_calls";
     const double t1 = now();
     if (!alive) finish = "client disconnected";
-    MINF_LOG("serve: %s prompt %zu tokens, %d generated in %.2f s, finish %s", e.name.c_str(), prompt.size(), n_out, t1 - t0, finish.c_str());
+    MINF_LOG("serve: %s prompt %zu tokens (%u cached), prefill %.2f s, %d generated in %.2f s, finish %s, cache %zu entries %.2f GB", e.name.c_str(),
+             prompt.size(), cached, t_cache - t0, n_out, t1 - t0, finish.c_str(), e.cache.size(), e.cache_bytes / 1e9);
     if (!alive) return;
     const std::string usage = "{\"prompt_tokens\":" + std::to_string(prompt.size()) + ",\"completion_tokens\":" + std::to_string(n_out) +
                               ",\"total_tokens\":" + std::to_string(prompt.size() + n_out) + "}";
     std::string calls_json = "[";
     for (size_t k = 0; k < calls.size(); k++)
-        calls_json += std::string(k ? "," : "") + "{" + (stream ? "\"index\":" + std::to_string(k) + "," : "") + "\"id\":\"call_" + id.substr(9) + "_" +
-                      std::to_string(k) + "\",\"type\":\"function\",\"function\":{\"name\":" + jstr(calls[k].first) + ",\"arguments\":" + jstr(calls[k].second) + "}}";
+        calls_json += std::string(k ? "," : "") + "{\"id\":\"" + call_id(k) + "\",\"type\":\"function\",\"function\":{\"name\":" + jstr(calls[k].first) +
+                      ",\"arguments\":" + jstr(calls[k].second) + "}}";
     calls_json += "]";
     if (stream) {
-        if (!calls.empty()) send_all(fd, chunk("\"tool_calls\":" + calls_json, ""));
         send_all(fd, chunk("", finish));
         if (stream_usage)
             send_all(fd, "data: {\"id\":\"" + id + "\",\"object\":\"chat.completion.chunk\",\"created\":" + created + ",\"model\":" + jstr(e.name) +
@@ -432,8 +592,10 @@ void chat(int fd, Engine &e, const Json &req, const std::map<std::string, std::s
 
 }
 
-int serve(const std::map<std::string, std::string> &models, const std::string &first, uint32_t ctx, int port) {
+int serve(const std::map<std::string, std::string> &models, const std::string &first, uint32_t ctx, int port, double cache_gb) {
     Engine e;
+    e.cache_budget = (uint64_t)(cache_gb * 1e9);
+    signal(SIGPIPE, SIG_IGN);
     load(e, first, models.at(first), ctx);
     const int srv = socket(AF_INET, SOCK_STREAM, 0);
     if (srv < 0) MINF_FAIL("serve: socket: %s", strerror(errno));

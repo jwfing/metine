@@ -183,7 +183,7 @@ curl http://localhost:8080/v1/chat/completions \
   }'
 ```
 
-The server also provides `GET /v1/models` and `GET /health`. It keeps one model resident and switches models when the request's `model` changes. See the [server reference](docs/server.md).
+The server also provides `GET /v1/models` and `GET /health`. It keeps one model resident and switches models when the request's `model` changes. An in-memory prompt cache (`--cache-gb`, default 8) means a request that extends an earlier conversation only prefills its new tokens. See the [server reference](docs/server.md).
 
 ### Inspect, tune, and benchmark
 

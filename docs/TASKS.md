@@ -127,6 +127,11 @@ Status: `[ ]` open, `[x]` done, `[!]` tried and not adopted or not achieved (rea
 
 - [x] T11.1 Restructure the README around models, per-model benchmark charts, source installation, use, and contribution paths.
 
+## M12 Agent clients
+
+- [x] T12.1 Server prompt cache: in-memory state snapshots, longest-prefix restore, LRU under `--cache-gb`.
+- [x] T12.2 Stream tool-call arguments as they are generated; ignore SIGPIPE in the server.
+
 ## Later
 
 - Vision input.
