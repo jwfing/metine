@@ -92,7 +92,8 @@ The prompt, minus its last token, is batch-prefilled (after restoring a cached p
 |---|---|
 | Qwen, greedy, no penalties, model converted with an MTP head | MTP speculative decoding. The first round drafts 2 tokens; later rounds start with 2 and extend up to 7 when cumulative draft confidence is ≥ 0.7, and the verify length is chosen to maximize expected tokens per unit time. Prefill also fills the MTP layer's KV cache. Output matches plain greedy decoding |
 | Qwen, greedy otherwise | GPU argmax in batches of 16 tokens, penalties applied on the GPU |
-| Qwen, sampling | CPU sampling from the full logits |
+| Qwen, sampling, model with an MTP head | MTP speculative sampling: the CPU accepts or resamples drafts from the verify logits (`Sampler::speculate`), with the same adaptive draft length as greedy MTP. Same output distribution as plain sampling. pi coding task: decode 15.8 → 33.0 tok/s |
+| Qwen, sampling otherwise | CPU sampling from the full logits |
 | Inkling, greedy | GPU argmax per token, penalties applied on the GPU |
 | Inkling, sampling | CPU sampling from the full logits; no sort with the default top_k 0 / top_p 1 (decode 49 tok/s short, 38.7 tok/s at 35K context, the same as greedy) |
 

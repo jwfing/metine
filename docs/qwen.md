@@ -127,7 +127,7 @@ Greedy speculative output is tested token-for-token against non-speculative gree
 
 ### Sampling mode
 
-The draft is the MTP argmax, so standard speculative sampling (accept with min(1, p/q)) reduces to: accept draft d with probability p(d) under the target distribution (penalties → temperature → top_k → top_p → min_p), on rejection sample from p with d removed and renormalized, and sample one more token if all drafts are accepted. The distributions are computed on the CPU from the verify logits, and penalties include drafts already accepted in the step. `build/spec_sampler_test` checks the resulting distributions against token-by-token sampling. `minf run` uses this path; `minf serve` speculates only for greedy requests without penalties.
+The draft is the MTP argmax, so standard speculative sampling (accept with min(1, p/q)) reduces to: accept draft d with probability p(d) under the target distribution (penalties → temperature → top_k → top_p → min_p), on rejection sample from p with d removed and renormalized, and sample one more token if all drafts are accepted. The distributions are computed on the CPU from the verify logits, and penalties include drafts already accepted in the step. `build/spec_sampler_test` checks the resulting distributions against token-by-token sampling. `minf run` and `minf serve` both use this path when sampling.
 
 ### Adaptive draft length
 

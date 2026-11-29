@@ -403,6 +403,7 @@ void chat(int fd, Engine &e, const Json &req, const std::map<std::string, std::s
     minf_throw = false;
     const bool greedy = sp.temperature == 0;
     const bool spec = !e.inkling && greedy && e.qwen->has_mtp && sp.presence_penalty == 0 && sp.repetition_penalty == 1;
+    const bool spec_sample = !e.inkling && !greedy && e.qwen->has_mtp;
     std::vector<int32_t> spec_in;
     const double t0 = now();
     const std::vector<int32_t> head(prompt.begin(), prompt.end() - 1);
@@ -519,6 +520,19 @@ void chat(int fd, Engine &e, const Json &req, const std::map<std::string, std::s
                 pending.assign(1, spec_in[0]);
             } else if (pending.empty()) {
                 const QwenGpu::SpecResult &r = e.qwen->spec_step(spec_in, kMtpDraft);
+                pending.assign(r.emitted.rbegin(), r.emitted.rend());
+                spec_in.assign(1, r.emitted.back());
+                spec_in.insert(spec_in.end(), r.drafts.begin(), r.drafts.end());
+            }
+            tokid = pending.back();
+            pending.pop_back();
+        } else if (spec_sample) {
+            if (pending.empty()) {
+                const size_t V = (size_t)e.qwen->cfg.vocab;
+                const QwenGpu::SpecResult &r =
+                    spec_in.empty() ? e.qwen->spec_commit(sampler.speculate(e.qwen->forward(last), V, {last}), kMtpDraft)
+                                    : e.qwen->spec_commit(sampler.speculate(e.qwen->forward_batch(spec_in.data(), (uint32_t)spec_in.size()), V, spec_in),
+                                                          kMtpDraft);
                 pending.assign(r.emitted.rbegin(), r.emitted.rend());
                 spec_in.assign(1, r.emitted.back());
                 spec_in.insert(spec_in.end(), r.drafts.begin(), r.drafts.end());

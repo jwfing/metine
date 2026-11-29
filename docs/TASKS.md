@@ -132,6 +132,7 @@ Status: `[ ]` open, `[x]` done, `[!]` tried and not adopted or not achieved (rea
 - [x] T12.1 Server prompt cache: in-memory state snapshots, longest-prefix restore, LRU under `--cache-gb`.
 - [x] T12.2 Stream tool-call arguments as they are generated; ignore SIGPIPE in the server.
 - [x] T12.3 Unsorted CPU sampling for top_k 0 / top_p 1: Inkling temperature 1 decode 28.4 → 49 tok/s.
+- [x] T12.4 MTP speculative sampling in the server for Qwen: pi snake task 188 → 123 s, decode 15.8 → 33.0 tok/s.
 
 ## Later
 
