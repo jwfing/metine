@@ -52,34 +52,50 @@ std::vector<Candidate> Sampler::distribution(std::vector<float> logits) const {
         std::partial_sort(c.begin(), c.begin() + 1, c.end(), by_logit);
         return {{c[0].id, 1.0f}};
     }
-    size_t k = params.top_k > 0 ? std::min<size_t>((size_t)params.top_k, c.size()) : c.size();
-    std::partial_sort(c.begin(), c.begin() + (long)k, c.end(), by_logit);
-    c.resize(k);
-    return finish(c);
+    const size_t k = params.top_k > 0 ? std::min<size_t>((size_t)params.top_k, c.size()) : c.size();
+    if (k <= 1024) {
+        std::partial_sort(c.begin(), c.begin() + (long)k, c.end(), by_logit);
+        c.resize(k);
+        return finish(c);
+    }
+    if (k < c.size()) {
+        std::nth_element(c.begin(), c.begin() + (long)(k - 1), c.end(), by_logit);
+        c.resize(k);
+    }
+    const double t = params.temperature, mx = (double)std::max_element(c.begin(), c.end(), [](const Candidate &a, const Candidate &b) { return a.p < b.p; })->p / t;
+    double total = 0;
+    for (const Candidate &x : c) total += std::exp((double)x.p / t - mx);
+    // Sort only the prefix that top_p and min_p can keep.
+    for (size_t m = std::min<size_t>(k, 64);; m = std::min(k, m * 8)) {
+        std::partial_sort(c.begin(), c.begin() + (long)m, c.end(), by_logit);
+        if (m == k) break;
+        double cum = 0;
+        bool cut = false;
+        for (size_t i = 0; i < m && !cut; i++) {
+            const double pr = std::exp((double)c[i].p / t - mx) / total;
+            cum += pr;
+            cut = (params.top_p < 1.0f && cum >= params.top_p) || (i > 0 && pr < params.min_p / total);
+        }
+        if (cut) break;
+    }
+    return finish(c, total);
 }
 
-std::vector<Candidate> Sampler::finish(std::vector<Candidate> c) const {
-    size_t k = c.size();
-    double t = params.temperature, mx = (double)c[0].p / t, sum = 0;
-    std::vector<double> pr(k);
-    for (size_t i = 0; i < k; i++) sum += pr[i] = std::exp((double)c[i].p / t - mx);
-    for (size_t i = 0; i < k; i++) pr[i] /= sum;
-    size_t keep = k;
+std::vector<Candidate> Sampler::finish(std::vector<Candidate> c, double total) const {
+    const double t = params.temperature, mx = (double)c[0].p / t;
+    if (total <= 0)
+        for (const Candidate &x : c) total += std::exp((double)x.p / t - mx);
+    std::vector<double> pr;
     double cum = 0;
-    for (size_t i = 0; i < k && params.top_p < 1.0f; i++) {
-        cum += pr[i];
-        if (cum >= params.top_p) {
-            keep = i + 1;
-            break;
-        }
+    for (size_t i = 0; i < c.size(); i++) {
+        const double q = std::exp((double)c[i].p / t - mx) / total;
+        if (i > 0 && q < params.min_p * pr[0]) break;
+        pr.push_back(q);
+        cum += q;
+        if (params.top_p < 1.0f && cum >= params.top_p) break;
     }
-    size_t keep_min = 1;
-    while (keep_min < keep && pr[keep_min] >= params.min_p * pr[0]) keep_min++;
-    keep = keep_min;
-    double norm = 0;
-    for (size_t i = 0; i < keep; i++) norm += pr[i];
-    c.resize(keep);
-    for (size_t i = 0; i < keep; i++) c[i].p = (float)(pr[i] / norm);
+    c.resize(pr.size());
+    for (size_t i = 0; i < pr.size(); i++) c[i].p = (float)(pr[i] / cum);
     return c;
 }
 
@@ -110,7 +126,8 @@ std::vector<int32_t> Sampler::speculate(const float *logits, size_t vocab, const
     std::vector<int32_t> out;
     std::uniform_real_distribution<double> uni(0.0, 1.0);
     for (size_t b = 0; b < in.size(); b++) {
-        std::vector<Candidate> d = distribution(std::vector<float>(logits + b * vocab, logits + (b + 1) * vocab));
+        std::vector<float> l(logits + b * vocab, logits + (b + 1) * vocab);
+        std::vector<Candidate> d = untruncated() ? full_distribution(std::move(l)) : distribution(std::move(l));
         if (b + 1 == in.size()) {
             out.push_back(pick(d, uni(rng)));
             seen.push_back(out.back());

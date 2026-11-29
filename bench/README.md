@@ -11,6 +11,15 @@ Benchmark tools and their result files. All tools are built by the main CMake bu
 
 `--llama` reruns `llama-bench` from `third_party/llama.cpp/build/bin`; without it the llama.cpp column comes from `baseline.md`. MLX numbers are fixed and never rerun.
 
+## Engine comparison (AIPerf)
+
+| Tool | What it does | Run |
+|---|---|---|
+| `aiperf.sh` | Serving benchmark of mINF, ollama and oMLX with [NVIDIA AIPerf](https://github.com/ai-dynamo/aiperf): one engine resident at a time, concurrency 1, thinking off, fixed input/output lengths, several trials. Writes `.tmp/aiperf/<model>/`. | `OMLX_API_KEY=... bench/aiperf.sh <qwen\|inkling> minf ollama omlx` |
+| `aiperf_report.py` | Mean ± standard deviation across trials per engine and length. | `.venv/bin/python bench/aiperf_report.py <qwen\|inkling>` |
+
+Method and results: [aiperf.md](aiperf.md).
+
 ## Hardware probes
 
 | Tool | What it does | Run |
@@ -28,7 +37,7 @@ Benchmark tools and their result files. All tools are built by the main CMake bu
 |---|---|---|
 | `gemv_bench` (`gemv_bench.mm`) | Bandwidth of the 4-bit and GGUF decode GEMV kernels on the real weight matrices of a model. | `build/gemv_bench <mtw dir> [simdgroups per threadgroup]` |
 | `gemm_q4_bench` (`gemm_q4_bench.mm`) | Throughput of the Qwen int8 × 4-bit prefill GEMM on Qwen shapes (random data), plus attention and DeltaNet prefill timings. | `build/gemm_q4_bench` |
-| `verify_bench` (`verify_bench.cpp`) | Qwen batched verify cost for 1–8 tokens per forward. | `build/verify_bench models/qwen3.8-27b-mtw` |
+| `verify_bench` (`verify_bench.cpp`) | Qwen batched verify cost for 1–8 tokens per forward, at the given context positions (default 64). | `build/verify_bench models/qwen3.8-27b-mtw 64 32768` |
 | `mtp_accept` (`mtp_accept.cpp`) | Qwen MTP draft acceptance by draft length on code and chat prompts. | `build/mtp_accept models/qwen3.8-27b-mtw <n_gen> <k_max>` |
 
 ## Result files

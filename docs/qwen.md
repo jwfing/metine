@@ -64,7 +64,7 @@ IQ3_S decode runs at 16.0 tok/s (181 GB/s), versus 18.2 tok/s for llama.cpp on t
 - **nb ≤ 3: fp32 batched GEMV** (`gemv_batch.metal`, `gemv_q4_batch{NB}_*`). The batch size is a compile-time template parameter (a runtime loop bound pushes the accumulators to the stack). Each thread loads the input slices of all tokens into registers, decodes each weight word once and accumulates for every token.
 - **nb ≥ 4: half weights in threadgroup memory + `matmul2d`** (`verify.metal`). `half_rows` converts the input rows to half (optionally after RMSNorm). `verify_h4` processes 32 rows per threadgroup (128 threads), K in steps of 64: each thread decodes two 4-bit weights per half2 operation, applies scale and bias, and writes them into double-buffered threadgroup memory. `matmul2d` (16 × 32 × 64, half × half, fp32 accumulate) accumulates across the whole K and writes the result once, with no per-group tail work. This is possible because the scale and bias are applied while decoding the weights, not on the matmul output.
 
-DeltaNet runs the nb tokens sequentially inside `deltanet_fused` with the state in registers. Attention and argmax use the single-token kernels, one dispatch per token, without barriers between them.
+DeltaNet runs the nb tokens sequentially inside `deltanet_fused` with the state in registers. Attention reads the KV cache once for the whole batch: `attn_prep` writes q grouped by kv head, so the 6 q heads of a kv head times nb tokens form one matrix of at most 48 rows. `attn_partial_mm` gives each threadgroup one kv head and one 256-token chunk, computes QKᵀ and PV with `matmul2d` (64 × 64 blocks, causal mask per token), and writes the same partials as `attn_partial`; `attn_combine` merges them per token. Without `matmul2d` the single-token `attn_partial` runs once per token. Argmax uses the single-token kernels, one dispatch per token.
 
 Cost per forward (`build/verify_bench`, position 64, best of 12):
 
@@ -73,6 +73,14 @@ Cost per forward (`build/verify_bench`, position 64, best of 12):
 | ms | 56 | 65 | 79 | 86 | 87 | 88 | 89 | 91 |
 
 Without `matmul2d` (see [chips.md](./chips.md)) the fp32 batched GEMV is used for all sizes: 107, 125, 148, 197 and 235 ms for nb = 4–8.
+
+Cost per forward at long context (`build/verify_bench models/qwen3.8-27b-mtw 4096 16384 32768`), with one attention dispatch per token and with `attn_partial_mm`:
+
+| Position | nb = 1 | nb = 2, per token / batched | nb = 8, per token / batched |
+|---|---|---|---|
+| 4096 | 58 | 69 / 69 | 106 / 95 |
+| 16384 | 65 | 81 / 79 | 160 / 107 |
+| 32768 | 73 | 99 / 93 | 233 / 122 |
 
 ## Prefill
 
@@ -143,7 +151,7 @@ Policy (`QwenGpu::adapt_drafts`):
 
 1. Draft 2 tokens.
 2. If the cumulative probability P₂ = c₁·c₂ ≥ 0.7, draft up to the limit (`--spec`, default 7) in one more command buffer.
-3. Verify r drafts, where r maximizes `(1 + Σ_{i≤r} P_i) / (3.45 ms × drafted + T_v(r + 1))`. T_v is the measured verify cost table above (the fp32 GEMV table when `matmul2d` is unavailable).
+3. Verify r drafts, where r maximizes `(1 + Σ_{i≤r} P_i) / ((3.45 ms + a_d·L) × drafted + T_v(r + 1) + a_v·L)`. T_v is the measured verify cost table above (the fp32 GEMV table when `matmul2d` is unavailable). L is the context length in thousands of tokens; a_d = 0.035 ms is the MTP layer's attention and a_v = 0.9 ms the batched verify attention (0.53 ms per token without `matmul2d`). Long contexts make the fixed verify cost larger, so longer drafts pay off.
 
 The first step after the prompt always drafts 2. Parameter sweep (tok/s on short / long / code prompts):
 

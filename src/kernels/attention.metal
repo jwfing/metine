@@ -12,7 +12,7 @@ constant uint NSG = 4;
 struct AttnParams {
     uint hq, hkv, rope_dims, pos, max_ctx, n_chunks;
     float eps, theta, scale;
-    uint stride, rows;
+    uint stride, rows, group;
 };
 
 kernel void attn_prep(device const float *in [[buffer(0)]], device const float *q_norm [[buffer(1)]],
@@ -24,7 +24,6 @@ kernel void attn_prep(device const float *in [[buffer(0)]], device const float *
     threadgroup float row[HD];
     const uint h = tg.x, pos = p.pos + tg.y;
     in += (ulong)tg.y * p.stride;
-    q_out += (ulong)tg.y * p.hq * HD;
     bool is_q = h < p.hq;
     uint kvh = h - p.hq;
     float x = is_q ? in[h * 2 * HD + t] : in[p.hq * 2 * HD + kvh * HD + t];
@@ -44,7 +43,7 @@ kernel void attn_prep(device const float *in [[buffer(0)]], device const float *
         x = t < half_r ? row[t] * cs - row[t + half_r] * sn : row[t - half_r] * sn + row[t] * cs;
     }
     if (is_q) {
-        q_out[h * HD + t] = x;
+        q_out[(p.group ? ((ulong)(h / QPK) * p.group + tg.y) * QPK + h % QPK : (ulong)tg.y * p.hq + h) * HD + t] = x;
     } else {
         ulong base = ((ulong)kvh * p.max_ctx + pos) * HD + t;
         kcache[base] = half(x);
@@ -108,6 +107,79 @@ kernel void attn_partial(device const float *q [[buffer(0)]], device const half 
             dst[1] = ll;
         }
         for (uint d = 0; d < 8; d++) dst[2 + lane * 8 + d] = acc[d];
+    }
+}
+
+// Split-K decode attention for a batch of tokens: the 6 q heads of a kv head times nb tokens form one matrix (q in grouped layout).
+kernel void attn_partial_mm(device const float *q [[buffer(0)]], device const half *kcache [[buffer(1)]],
+                            device const half *vcache [[buffer(2)]], device float *part [[buffer(3)]],
+                            constant AttnParams &p [[buffer(4)]], uint2 tg [[threadgroup_position_in_grid]],
+                            uint tid [[thread_index_in_threadgroup]]) {
+    using ext = dextents<int32_t, 2>;
+    constexpr uint BQ = 64, BK = 64, TPR = 128 / BQ, CPT = BK / TPR, SS = BK + 1, PS = BK + 8;
+    threadgroup float ss[BQ * SS], ms[BQ], ls[BQ], cs[BQ];
+    threadgroup half ps[BQ * PS];
+    const uint kvh = tg.x, chunk = tg.y, R = p.rows * QPK, t0 = chunk * CHUNK, tend = min(p.pos + p.rows, t0 + CHUNK);
+    if (tid < BQ) ms[tid] = -1e30f, ls[tid] = 0.0f;
+    tensor<device float, ext, tensor_inline> Q((device float *)q + (ulong)kvh * R * HD, ext(HD, int(R)), array<int, 2>{1, int(HD)});
+    tensor<device half, ext, tensor_inline> K((device half *)kcache + (ulong)kvh * p.max_ctx * HD, ext(HD, int(p.max_ctx)), array<int, 2>{1, int(HD)});
+    tensor<device half, ext, tensor_inline> V((device half *)vcache + (ulong)kvh * p.max_ctx * HD, ext(HD, int(p.max_ctx)), array<int, 2>{1, int(HD)});
+    tensor<threadgroup half, ext, tensor_inline> P(ps, ext(int(BK), int(BQ)), array<int, 2>{1, int(PS)});
+    constexpr auto d1 = matmul2d_descriptor(BQ, BK, HD, false, true, false, matmul2d_descriptor::mode::multiply);
+    constexpr auto d2 = matmul2d_descriptor(BQ, HD, BK, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<d1, execution_simdgroups<4>> op1;
+    matmul2d<d2, execution_simdgroups<4>> op2;
+    auto qa = Q.slice(0, 0);
+    auto v0 = V.slice(0, 0);
+    auto o = op2.template get_destination_cooperative_tensor<decltype(P), decltype(v0), float>();
+#pragma unroll
+    for (uint16_t i = 0; i < o.get_capacity(); ++i)
+        if (o.is_valid_element(i)) o[i] = 0;
+    for (uint kb = t0; kb < tend; kb += BK) {
+        auto kt = K.slice(0, kb);
+        auto sc = op1.template get_destination_cooperative_tensor<decltype(qa), decltype(kt), float>();
+        op1.run(qa, kt, sc);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+#pragma unroll
+        for (uint16_t i = 0; i < sc.get_capacity(); ++i) {
+            if (!sc.is_valid_element(i)) continue;
+            const auto idx = sc.get_multidimensional_index(i);
+            const uint c = idx[0], row = idx[1];
+            ss[row * SS + c] = row >= R || kb + c > p.pos + row / QPK ? -INFINITY : sc[i] * p.scale;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        {
+            const uint row = tid / TPR, c0 = tid % TPR * CPT;
+            float v[CPT], mx = -INFINITY, sum = 0;
+            for (uint j = 0; j < CPT; j++) v[j] = ss[row * SS + c0 + j], mx = max(mx, v[j]);
+            for (uint s = 1; s < TPR; s *= 2) mx = max(mx, simd_shuffle_xor(mx, s));
+            const float m = ms[row], mn = max(m, mx);
+            for (uint j = 0; j < CPT; j++) v[j] = exp(v[j] - mn), sum += v[j];
+            for (uint j = 0; j < CPT; j += 4) *(threadgroup half4 *)(ps + row * PS + c0 + j) = half4(v[j], v[j + 1], v[j + 2], v[j + 3]);
+            for (uint s = 1; s < TPR; s *= 2) sum += simd_shuffle_xor(sum, s);
+            if (c0 == 0) {
+                const float c = exp(m - mn);
+                cs[row] = c, ls[row] = ls[row] * c + sum, ms[row] = mn;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+#pragma unroll
+        for (uint16_t i = 0; i < o.get_capacity(); ++i)
+            if (o.is_valid_element(i)) o[i] *= cs[o.get_multidimensional_index(i)[1]];
+        auto vt = V.slice(0, kb);
+        op2.run(P, vt, o);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const ulong bstride = (ulong)p.hq * p.n_chunks * (HD + 2);
+#pragma unroll
+    for (uint16_t i = 0; i < o.get_capacity(); ++i) {
+        if (!o.is_valid_element(i)) continue;
+        const auto idx = o.get_multidimensional_index(i);
+        const uint col = idx[0], row = idx[1];
+        if (row >= R) continue;
+        device float *dst = part + (row / QPK) * bstride + ((ulong)(kvh * QPK + row % QPK) * p.n_chunks + chunk) * (HD + 2);
+        dst[2 + col] = o[i];
+        if (col == 0) dst[0] = ms[row], dst[1] = ls[row];
     }
 }
 

@@ -17,6 +17,8 @@ const uint32_t kTopMax = 32;
 const uint32_t kMaxSteps = 256;
 const uint32_t kMaxBatch = 8, kVerifyMin = 4;
 const float kDraftExtend = 0.7f, kDraftMs = 3.45f;
+// Attention cost per 1024 context tokens: one decode token, one batched verify (matmul2d path), one MTP draft step.
+const float kAttnMsPerK = 0.53f, kVerifyAttnMsPerK = 0.9f, kMtpAttnMsPerK = 0.035f;
 const uint32_t kPrefillMax = 1024;
 
 struct QuantParams {
@@ -49,7 +51,7 @@ struct DeltaNetParams {
 struct AttnParams {
     uint32_t hq, hkv, rope_dims, pos, max_ctx, n_chunks;
     float eps, theta, scale;
-    uint32_t stride, rows;
+    uint32_t stride, rows, group;
 };
 
 struct EmbedParams {
@@ -337,25 +339,24 @@ void QwenGpu::encode_layer(Layer &L, uint64_t xa, uint32_t p, uint32_t nb) {
         gemv_batch("add", L.proj_out, lin_y.addr, xa, nullptr, nb);
     } else {
         const uint64_t qs = (uint64_t)c.heads * c.head_dim * 4, ps = (uint64_t)c.heads * (max_ctx / kChunk) * (c.head_dim + 2) * 4;
-        for (uint32_t b = 0; b < nb; b++) {
-            AttnParams ap{(uint32_t)c.heads, (uint32_t)c.kv_heads, (uint32_t)c.rope_dims, p + b, max_ctx,
-                          max_ctx / kChunk, c.eps, c.rope_theta, 1.0f / std::sqrt((float)c.head_dim), 0, 0};
-            gpu.dispatch("attn_prep", c.heads + c.kv_heads, 1, c.head_dim,
-                         {proj.addr + (uint64_t)b * stride * 4, gpu.addr(*L.q_norm), gpu.addr(*L.k_norm), q.addr + b * qs,
-                          L.kcache.addr, L.vcache.addr},
-                         &ap, sizeof(ap));
-        }
+        const bool mm = tensor && nb > 1;
+        AttnParams pp{(uint32_t)c.heads, (uint32_t)c.kv_heads, (uint32_t)c.rope_dims, p, max_ctx, max_ctx / kChunk, c.eps,
+                      c.rope_theta, 1.0f / std::sqrt((float)c.head_dim), stride, nb, mm ? nb : 0};
+        gpu.dispatch("attn_prep", c.heads + c.kv_heads, nb, c.head_dim,
+                     {proj.addr, gpu.addr(*L.q_norm), gpu.addr(*L.k_norm), q.addr, L.kcache.addr, L.vcache.addr}, &pp, sizeof(pp));
         gpu.barrier();
-        for (uint32_t b = 0; b < nb; b++) {
-            AttnParams ap{(uint32_t)c.heads, (uint32_t)c.kv_heads, (uint32_t)c.rope_dims, p + b, max_ctx,
-                          max_ctx / kChunk, c.eps, c.rope_theta, 1.0f / std::sqrt((float)c.head_dim), 0, 0};
+        if (mm)
+            gpu.dispatch("attn_partial_mm", c.kv_heads, (p + nb - 1 + kChunk) / kChunk, 128, {q.addr, L.kcache.addr, L.vcache.addr, part.addr},
+                         &pp, sizeof(pp));
+        for (uint32_t b = 0; b < nb && !mm; b++) {
+            pp.pos = p + b;
             gpu.dispatch("attn_partial", c.kv_heads, (p + b + kChunk) / kChunk, 128,
-                         {q.addr + b * qs, L.kcache.addr, L.vcache.addr, part.addr + b * ps}, &ap, sizeof(ap));
+                         {q.addr + b * qs, L.kcache.addr, L.vcache.addr, part.addr + b * ps}, &pp, sizeof(pp));
         }
         gpu.barrier();
         for (uint32_t b = 0; b < nb; b++) {
             AttnParams ap{(uint32_t)c.heads, (uint32_t)c.kv_heads, (uint32_t)c.rope_dims, p + b, max_ctx,
-                          max_ctx / kChunk, c.eps, c.rope_theta, 1.0f / std::sqrt((float)c.head_dim), 0, 0};
+                          max_ctx / kChunk, c.eps, c.rope_theta, 1.0f / std::sqrt((float)c.head_dim), 0, 0, 0};
             gpu.dispatch("attn_combine", c.heads, 1, c.head_dim,
                          {part.addr + b * ps, proj.addr + (uint64_t)b * stride * 4, att.addr + b * qs}, &ap, sizeof(ap));
         }
@@ -511,14 +512,15 @@ void QwenGpu::adapt_drafts(uint32_t n, uint32_t kmax) {
         n = kmax;
     }
     static const float tv_mm[7] = {65, 79, 86, 87, 88, 89, 91}, tv_gemv[7] = {65, 79, 107, 125, 148, 197, 235};
-    const float *tv = tensor ? tv_mm : tv_gemv;
+    const float *tv = tensor ? tv_mm : tv_gemv, kctx = (float)chain_p0 / 1024.0f;
     float e = 1.0f, best = 0.0f;
     uint32_t r = 1;
     p = 1.0f;
     for (uint32_t i = 0; i < n && i < 7; i++) {
         p *= cf[chain_s0 + 1 + i];
         e += p;
-        const float v = e / (kDraftMs * n + tv[i]);
+        const float verify = tv[i] + kctx * (tensor ? kVerifyAttnMsPerK : kAttnMsPerK * (float)(i + 2));
+        const float v = e / ((kDraftMs + kMtpAttnMsPerK * kctx) * n + verify);
         if (v > best) best = v, r = i + 1;
     }
     spec.drafts.assign(t + chain_s0 + 1, t + chain_s0 + 1 + r);
@@ -638,7 +640,7 @@ void QwenGpu::encode_prefill_layer(Layer &L, uint64_t xa, uint32_t p, uint32_t r
         gemm(L.proj_out, pf_y.addr, (uint32_t)(c.lin_v_heads * c.lin_v_dim), nullptr, false, xa, true, rows);
     } else {
         AttnParams ap{(uint32_t)c.heads, (uint32_t)c.kv_heads, (uint32_t)c.rope_dims, p, max_ctx, max_ctx / kChunk, c.eps,
-                      c.rope_theta, 1.0f / std::sqrt((float)c.head_dim), stride, rows};
+                      c.rope_theta, 1.0f / std::sqrt((float)c.head_dim), stride, rows, 0};
         gpu.dispatch("attn_prep", c.heads + c.kv_heads, rows, c.head_dim,
                      {pf_proj.addr, gpu.addr(*L.q_norm), gpu.addr(*L.k_norm), pf_q.addr, L.kcache.addr, L.vcache.addr}, &ap, sizeof(ap));
         gpu.barrier();

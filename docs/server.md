@@ -29,6 +29,7 @@ Any other route returns 404.
 - `messages`: `role` is `system`, `user`, `assistant` or `tool`. `content` is a string or an array of text parts. Assistant messages may carry `reasoning_content` and `tool_calls`. Tool messages may carry `tool_call_id` and `name`.
 - `tools` (OpenAI format), `stream`, `stream_options.include_usage`.
 - `max_tokens` or `max_completion_tokens` (default 2048).
+- `ignore_eos`: when true, generation continues past end-of-sequence tokens until `max_tokens` (for benchmarks with a fixed output length).
 - Sampling: `temperature`, `top_p`, `top_k`, `min_p`, `presence_penalty`, `repetition_penalty`, `seed`.
 - `reasoning_effort`. For Inkling: none, minimal, low, medium, high, xhigh or max (0.9 when not given). For Qwen: `none` turns thinking off; low, medium and xhigh pass through; high or not given maps to xhigh.
 

@@ -11,47 +11,56 @@ int main(int argc, char **argv) {
     QwenGpu m(argv[1], 512);
     const size_t V = (size_t)m.cfg.vocab;
     std::vector<int32_t> seq;
-    for (int i = 0; i < 40; i++) seq.push_back(1000 + (i * 7919) % 50000);
+    for (int i = 0; i < 270; i++) seq.push_back(1000 + (i * 7919) % 50000);
     std::vector<std::vector<float>> ref;
-    for (int32_t t : seq) {
-        const float *l = m.forward(t);
+    for (int i = 0; i < 40; i++) {
+        const float *l = m.forward(seq[i]);
         ref.emplace_back(l, l + V);
     }
     auto argmax = [](const float *l, size_t n) { return (int32_t)(std::max_element(l, l + n) - l); };
     int fails = 0;
-    for (uint32_t nb : {2u, 3u, 4u, 5u, 6u, 7u, 8u}) {
-        const size_t start = 24;
-        for (int mode = 0; mode < 2; mode++) {
-            m.reset();
-            for (size_t i = 0; i < start; i++) m.forward(seq[i]);
-            double worst = 0, scale = 0;
-            bool arg_ok = true;
-            if (mode == 0) {
-                const float *l = m.forward_batch(seq.data() + start, nb);
-                for (uint32_t b = 0; b < nb; b++) {
-                    const std::vector<float> &r = ref[start + b];
-                    for (size_t i = 0; i < V; i++) {
-                        worst = std::max(worst, (double)std::fabs(l[b * V + i] - r[i]));
-                        scale = std::max(scale, (double)std::fabs(r[i]));
+    for (size_t start : {24u, 252u}) {
+        m.reset();
+        m.prefill(seq.data(), (uint32_t)start, nullptr);
+        m.snapshot(std::vector<int32_t>(seq.begin(), seq.begin() + (long)start), false);
+        const std::vector<uint8_t> state = m.snap;
+        std::vector<std::vector<float>> sref(start);
+        for (size_t i = start; i < start + 11; i++) {
+            const float *l = m.forward(seq[i]);
+            sref.emplace_back(l, l + V);
+        }
+        for (uint32_t nb : {2u, 3u, 4u, 5u, 6u, 7u, 8u}) {
+            for (int mode = 0; mode < 2; mode++) {
+                m.restore(state, seq, false, "batch_test");
+                double worst = 0, scale = 0;
+                bool arg_ok = true;
+                if (mode == 0) {
+                    const float *l = m.forward_batch(seq.data() + start, nb);
+                    for (uint32_t b = 0; b < nb; b++) {
+                        const std::vector<float> &r = sref[start + b];
+                        for (size_t i = 0; i < V; i++) {
+                            worst = std::max(worst, (double)std::fabs(l[b * V + i] - r[i]));
+                            scale = std::max(scale, (double)std::fabs(r[i]));
+                        }
+                        arg_ok &= argmax(l + b * V, V) == argmax(r.data(), V);
                     }
-                    arg_ok &= argmax(l + b * V, V) == argmax(r.data(), V);
+                } else {
+                    const std::vector<int32_t> &v = m.verify(seq.data() + start, nb);
+                    for (uint32_t b = 0; b < nb; b++) arg_ok &= v[b] == argmax(sref[start + b].data(), V);
                 }
-            } else {
-                const std::vector<int32_t> &v = m.verify(seq.data() + start, nb);
-                for (uint32_t b = 0; b < nb; b++) arg_ok &= v[b] == argmax(ref[start + b].data(), V);
-            }
-            for (size_t i = start + nb; i < start + nb + 3; i++) {
-                const float *l = m.forward(seq[i]);
-                for (size_t j = 0; j < V; j++) {
-                    worst = std::max(worst, (double)std::fabs(l[j] - ref[i][j]));
-                    scale = std::max(scale, (double)std::fabs(ref[i][j]));
+                for (size_t i = start + nb; i < start + nb + 3; i++) {
+                    const float *l = m.forward(seq[i]);
+                    for (size_t j = 0; j < V; j++) {
+                        worst = std::max(worst, (double)std::fabs(l[j] - sref[i][j]));
+                        scale = std::max(scale, (double)std::fabs(sref[i][j]));
+                    }
+                    arg_ok &= argmax(l, V) == argmax(sref[i].data(), V);
                 }
-                arg_ok &= argmax(l, V) == argmax(ref[i].data(), V);
+                bool ok = arg_ok && std::isfinite(worst) && worst <= 1e-3 * scale;
+                fails += !ok;
+                printf("%s %s nb=%u at %u: max_abs_diff=%.3g (logit range %.3g), argmax %s, 3 single steps after the batch included\n",
+                       ok ? "OK  " : "FAIL", mode ? "verify       " : "forward_batch", nb, (unsigned)start, worst, scale, arg_ok ? "equal" : "DIFFERS");
             }
-            bool ok = arg_ok && std::isfinite(worst) && worst <= 1e-3 * scale;
-            fails += !ok;
-            printf("%s %s nb=%u: max_abs_diff=%.3g (logit range %.3g), argmax %s, 3 single steps after the batch included\n",
-                   ok ? "OK  " : "FAIL", mode ? "verify       " : "forward_batch", nb, worst, scale, arg_ok ? "equal" : "DIFFERS");
         }
     }
     for (uint32_t chunk : {5u, 16u, 512u}) {

@@ -133,6 +133,10 @@ Status: `[ ]` open, `[x]` done, `[!]` tried and not adopted or not achieved (rea
 - [x] T12.2 Stream tool-call arguments as they are generated; ignore SIGPIPE in the server.
 - [x] T12.3 Unsorted CPU sampling for top_k 0 / top_p 1: Inkling temperature 1 decode 28.4 → 49 tok/s.
 - [x] T12.4 MTP speculative sampling in the server for Qwen: pi snake task 188 → 123 s, decode 15.8 → 33.0 tok/s.
+- [x] T12.5 AIPerf serving benchmark (`bench/aiperf.sh`, `bench/aiperf.md`) and the `ignore_eos` request field.
+- [x] T12.6 Qwen batched verify attention reads the KV cache once per batch (`attn_partial_mm`): 8-token verify at 32K context 233 → 122 ms; AIPerf 32K decode 14.5 → 18.3 tok/s.
+- [x] T12.7 CPU sampling without a full vocabulary sort for top_k 0 with top_p < 1, and the unsorted path in speculative sampling (8 positions 131 → 6 ms).
+- [x] T12.8 MTP draft-length cost model includes context-dependent attention cost.
 
 ## Later
 
