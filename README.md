@@ -43,7 +43,7 @@ Inkling can use the DSpark Q8_0 draft from [`unsloth/Inkling-2-Mini-GGUF`](https
 
 ## Benchmarks
 
-The following end-to-end results come from a Mac mini with an Apple M5 Pro, a 16-core GPU, and 48 GB of unified memory. One client used each engine's OpenAI-compatible streaming API with `temperature=0` and 256 output tokens. The mINF Inkling DSpark result comes from the CLI because the server does not run DSpark. The short prompt asks why ice floats. The long prompt contains about 3,300 to 3,500 input tokens. Decode rates are the average of two runs. The comparison uses ollama 0.40.17 and oMLX 0.8.3.
+The following end-to-end results come from a Mac mini with an Apple M5 Pro, a 16-core GPU, and 48 GB of unified memory. One client used each engine's OpenAI-compatible streaming API with `temperature=0` and 256 output tokens. The mINF Inkling DSpark result comes from `minf run`. The short prompt asks why ice floats. The long prompt contains about 3,300 to 3,500 input tokens. Decode rates are the average of two runs. The comparison uses ollama 0.40.17 and oMLX 0.8.3.
 
 Higher decode throughput is better. Lower time to first token is better.
 

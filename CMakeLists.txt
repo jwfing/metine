@@ -135,3 +135,8 @@ add_executable(inkling_gpu_test tests/inkling_gpu_test.cpp src/inkling_gpu.cpp s
 add_dependencies(inkling_gpu_test minf_metallib)
 target_compile_definitions(inkling_gpu_test PRIVATE MINF_METALLIB="${CMAKE_BINARY_DIR}/minf.metallib")
 target_link_libraries(inkling_gpu_test "-framework Accelerate" "-framework Metal" "-framework Foundation" "-framework IOKit")
+
+add_executable(dspark_logits_test tests/dspark_logits_test.cpp src/dspark_gpu.cpp src/inkling_gpu.cpp src/inkling_ref.cpp src/json.cpp src/weights.cpp src/dequant.cpp src/gpu.mm)
+add_dependencies(dspark_logits_test minf_metallib)
+target_compile_definitions(dspark_logits_test PRIVATE MINF_METALLIB="${CMAKE_BINARY_DIR}/minf.metallib")
+target_link_libraries(dspark_logits_test "-framework Accelerate" "-framework Metal" "-framework Foundation" "-framework IOKit")

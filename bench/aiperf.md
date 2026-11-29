@@ -33,4 +33,27 @@ OMLX_API_KEY=<key> bench/aiperf.sh inkling minf omlx
 .venv/bin/python bench/aiperf_report.py inkling
 ```
 
-`TRIALS`, `REQUESTS` and `CELLS` override the defaults. oMLX writes its command-line options into `~/.omlx/settings.json`; the script restores the file afterwards.
+`TRIALS`, `REQUESTS` and `CELLS` override the defaults. `DSPARK=<gguf>` starts mINF with `--dspark`, and `OUT` sets the output directory (`aiperf_report.py <model> <dir>` reads it). oMLX writes its command-line options into `~/.omlx/settings.json`; the script restores the file afterwards.
+
+## Results
+
+### Inkling 2 Mini
+
+3 trials × 3 requests per cell, mean ± standard deviation of the per-trial averages. mINF decodes one token per step; oMLX uses its MTP draft.
+
+| ISL × OSL | Engine | TTFT s | Prefill tok/s | Decode tok/s | Request latency s |
+|---|---|---:|---:|---:|---:|
+| 1024 × 256 | mINF | 1.15 ± 0.01 | 907 ± 10 | **47.8 ± 0.2** | **6.5 ± 0.0** |
+| 1024 × 256 | oMLX | 1.16 ± 0.01 | 893 ± 4 | 33.9 ± 1.4 | 8.7 ± 0.3 |
+| 4096 × 512 | mINF | 4.39 ± 0.14 | 938 ± 30 | **46.5 ± 0.1** | **15.4 ± 0.2** |
+| 4096 × 512 | oMLX | 4.33 ± 0.03 | 949 ± 7 | 34.3 ± 2.3 | 19.3 ± 1.0 |
+| 16384 × 1024 | mINF | 17.97 ± 0.05 | 912 ± 3 | **43.2 ± 0.0** | **41.6 ± 0.1** |
+| 16384 × 1024 | oMLX | 17.39 ± 0.05 | 943 ± 3 | 31.1 ± 0.9 | 50.3 ± 1.0 |
+| 32768 × 1024 | mINF | 38.81 ± 0.03 | 845 ± 1 | **39.4 ± 0.0** | **64.7 ± 0.0** |
+| 32768 × 1024 | oMLX | 37.38 ± 0.02 | 877 ± 0 | 31.8 ± 5.5 | 70.2 ± 5.3 |
+
+Server and output token counts are the same on both engines (1039 / 4111 / 16399 / 32783 input tokens; every request reached its output length).
+
+mINF with `--dspark` (DSpark draft length 2, speculative sampling, 1 trial × 3 requests): 37.5 tok/s at 1024 × 256, 35.7 at 4096 × 512 and 25.7 at 32768 × 1024, 1.7–1.9 tokens per round. A round costs more than the tokens it yields; see [inkling.md](../docs/inkling.md#dspark-speculative-decoding).
+
+Qwen3.8-27B results are pending a rerun after the batched-verify attention change.

@@ -26,7 +26,7 @@ def fmt(xs, scale=1.0, digits=0):
 
 def main():
     model = sys.argv[1]
-    base = ROOT / ".tmp/aiperf" / model
+    base = Path(sys.argv[2]) / model if len(sys.argv) > 2 else ROOT / ".tmp/aiperf" / model
     rows = []
     for engine_dir in sorted(p for p in base.iterdir() if p.is_dir()):
         for cell in sorted((p for p in engine_dir.iterdir() if p.is_dir()), key=lambda p: int(p.name.split("x")[0])):

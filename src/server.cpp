@@ -1,6 +1,7 @@
 #include "server.h"
 
 #include "chat.h"
+#include "dspark_gpu.h"
 #include "inkling_gpu.h"
 #include "json.h"
 #include "log.h"
@@ -39,18 +40,22 @@ std::string jstr(const std::string &s) {
     return o + "\"";
 }
 
+const uint32_t kInkDraft = 2;
+
 struct Engine {
     std::string name, dir;
     bool inkling = false;
     uint32_t ctx = 0;
     std::unique_ptr<QwenGpu> qwen;
     std::unique_ptr<InklingGpu> ink;
+    std::string dspark;
+    std::unique_ptr<DsparkGpu> draft;
     std::unique_ptr<Tokenizer> tok;
     std::set<int32_t> eos;
     std::unordered_map<int32_t, std::string> markers;
     struct Cached {
         std::vector<int32_t> toks;
-        std::vector<uint8_t> state;
+        std::vector<uint8_t> state, draft;
     };
     std::list<Cached> cache;
     uint64_t cache_budget = 0, cache_bytes = 0;
@@ -69,6 +74,7 @@ std::set<int32_t> read_eos(const std::string &dir) {
 
 void load(Engine &e, const std::string &name, const std::string &dir, uint32_t ctx) {
     const double t0 = now();
+    e.draft.reset();
     e.qwen.reset();
     e.ink.reset();
     e.name = name, e.dir = dir, e.ctx = ctx;
@@ -84,6 +90,7 @@ void load(Engine &e, const std::string &name, const std::string &dir, uint32_t c
     if (e.inkling) {
         e.ink = std::make_unique<InklingGpu>(dir, ctx);
         e.ink->warmup();
+        if (!e.dspark.empty()) e.draft = std::make_unique<DsparkGpu>(*e.ink, e.dspark);
     } else {
         e.qwen = std::make_unique<QwenGpu>(dir, ctx);
         e.qwen->warmup();
@@ -100,27 +107,32 @@ uint32_t cache_restore(Engine &e, const std::vector<int32_t> &head) {
             best = it;
     if (best == e.cache.end()) return 0;
     e.cache.splice(e.cache.begin(), e.cache, best);
-    const std::vector<uint8_t> &st = e.cache.front().state;
-    return e.inkling ? e.ink->restore(st, head, "memory") : e.qwen->restore(st, head, e.qwen->has_mtp, "memory");
+    const Engine::Cached &c = e.cache.front();
+    if (!e.inkling) return e.qwen->restore(c.state, head, e.qwen->has_mtp, "memory");
+    const uint32_t n = e.ink->restore(c.state, head, "memory");
+    if (n && e.draft) e.draft->restore(c.draft, n);
+    return n;
 }
 
 void cache_save(Engine &e, const std::vector<int32_t> &head) {
     if (head.empty() || !e.cache_budget) return;
     for (auto it = e.cache.begin(); it != e.cache.end();)
         if (it->toks.size() <= head.size() && std::equal(it->toks.begin(), it->toks.end(), head.begin()))
-            e.cache_bytes -= it->state.size(), it = e.cache.erase(it);
+            e.cache_bytes -= it->state.size() + it->draft.size(), it = e.cache.erase(it);
         else
             ++it;
-    std::vector<uint8_t> st;
+    std::vector<uint8_t> st, dr;
     if (e.inkling) e.ink->snapshot(head), st.swap(e.ink->snap);
     else e.qwen->snapshot(head, e.qwen->has_mtp), st.swap(e.qwen->snap);
-    if (st.size() > e.cache_budget) {
-        MINF_LOG("prompt cache: state of %zu tokens (%.2f GB) exceeds the cache budget, not kept", head.size(), st.size() / 1e9);
+    if (e.draft) e.draft->snapshot((uint32_t)head.size(), dr);
+    const uint64_t bytes = st.size() + dr.size();
+    if (bytes > e.cache_budget) {
+        MINF_LOG("prompt cache: state of %zu tokens (%.2f GB) exceeds the cache budget, not kept", head.size(), bytes / 1e9);
         return;
     }
-    while (e.cache_bytes + st.size() > e.cache_budget) e.cache_bytes -= e.cache.back().state.size(), e.cache.pop_back();
-    e.cache_bytes += st.size();
-    e.cache.push_front({head, std::move(st)});
+    while (e.cache_bytes + bytes > e.cache_budget) e.cache_bytes -= e.cache.back().state.size() + e.cache.back().draft.size(), e.cache.pop_back();
+    e.cache_bytes += bytes;
+    e.cache.push_front({head, std::move(st), std::move(dr)});
 }
 
 bool try_json(const std::string &t, Json &out) {
@@ -406,9 +418,11 @@ void chat(int fd, Engine &e, const Json &req, const std::map<std::string, std::s
     const bool greedy = sp.temperature == 0;
     const bool spec = !e.inkling && greedy && e.qwen->has_mtp && sp.presence_penalty == 0 && sp.repetition_penalty == 1;
     const bool spec_sample = !e.inkling && !greedy && e.qwen->has_mtp;
+    const bool ink_greedy = greedy && sp.presence_penalty == 0 && sp.repetition_penalty == 1;
     std::vector<int32_t> spec_in;
     const double t0 = now();
     const std::vector<int32_t> head(prompt.begin(), prompt.end() - 1);
+    const uint64_t rounds0 = e.draft ? e.draft->rounds : 0, accepted0 = e.draft ? e.draft->accepted : 0;
     int32_t next;
     std::vector<int32_t> pending;
     const uint32_t cached = cache_restore(e, head);
@@ -416,7 +430,8 @@ void chat(int fd, Engine &e, const Json &req, const std::map<std::string, std::s
         if (!cached) e.ink->reset();
         e.ink->presence = greedy ? sp.presence_penalty : 0.0f;
         e.ink->repetition = greedy ? sp.repetition_penalty : 1.0f;
-        if (cached < head.size()) e.ink->prefill(head.data() + cached, (uint32_t)(head.size() - cached));
+        if (cached < head.size() && e.draft) e.draft->prefill(head.data() + cached, (uint32_t)(head.size() - cached));
+        else if (cached < head.size()) e.ink->prefill(head.data() + cached, (uint32_t)(head.size() - cached));
     } else {
         if (!cached) e.qwen->reset();
         if (cached < head.size())
@@ -424,7 +439,7 @@ void chat(int fd, Engine &e, const Json &req, const std::map<std::string, std::s
     }
     if (cached < head.size()) cache_save(e, head);
     const double t_cache = now();
-    if (e.inkling) next = e.ink->step(prompt.back());
+    if (e.inkling) next = e.draft ? e.draft->prefill(&prompt.back(), 1) : e.ink->step(prompt.back());
     else next = 0;
     const std::string id = "chatcmpl-" + std::to_string((long long)(t0 * 1e6));
     const std::string created = std::to_string((long long)time(nullptr));
@@ -514,7 +529,23 @@ void chat(int fd, Engine &e, const Json &req, const std::map<std::string, std::s
     };
     while (n_out < max_tokens && alive) {
         int32_t tokid;
-        if (e.inkling) {
+        if (e.draft) {
+            if (pending.empty() && n_out == 0) {
+                pending.assign(1, ink_greedy ? next : sampler.speculate(e.ink->plog_rows(), (size_t)e.ink->cfg.vocab_unpadded, {last}).back());
+            } else if (pending.empty() && ink_greedy) {
+                pending = e.draft->step(last, kInkDraft);
+                std::reverse(pending.begin(), pending.end());
+            } else if (pending.empty()) {
+                const float *l = e.draft->draft_verify(last, kInkDraft);
+                std::vector<int32_t> in(1, last);
+                in.insert(in.end(), e.draft->drafts(), e.draft->drafts() + kInkDraft);
+                pending = sampler.speculate(l, (size_t)e.ink->cfg.vocab_unpadded, in);
+                e.draft->commit((uint32_t)pending.size() - 1);
+                std::reverse(pending.begin(), pending.end());
+            }
+            tokid = pending.back();
+            pending.pop_back();
+        } else if (e.inkling) {
             tokid = greedy ? next : sampler.sample(e.ink->read_logits());
         } else if (spec) {
             if (pending.empty() && spec_in.empty()) {
@@ -572,7 +603,7 @@ void chat(int fd, Engine &e, const Json &req, const std::map<std::string, std::s
             e.tok->decode_append(tokid, bytes);
             flush_text(false);
         }
-        if (e.inkling && n_out < max_tokens) next = e.ink->step(tokid);
+        if (e.inkling && !e.draft && n_out < max_tokens) next = e.ink->step(tokid);
     }
     flush_text(true);
     if (tool_mode) end_tool();
@@ -581,6 +612,9 @@ void chat(int fd, Engine &e, const Json &req, const std::map<std::string, std::s
     if (!alive) finish = "client disconnected";
     MINF_LOG("serve: %s prompt %zu tokens (%u cached), prefill %.2f s, %d generated in %.2f s, finish %s, cache %zu entries %.2f GB", e.name.c_str(),
              prompt.size(), cached, t_cache - t0, n_out, t1 - t0, finish.c_str(), e.cache.size(), e.cache_bytes / 1e9);
+    if (e.draft && e.draft->rounds > rounds0)
+        MINF_LOG("serve: dspark %llu rounds, %.2f tokens per round", (unsigned long long)(e.draft->rounds - rounds0),
+                 1.0 + (double)(e.draft->accepted - accepted0) / (double)(e.draft->rounds - rounds0));
     if (!alive) return;
     const std::string usage = "{\"prompt_tokens\":" + std::to_string(prompt.size()) + ",\"completion_tokens\":" + std::to_string(n_out) +
                               ",\"total_tokens\":" + std::to_string(prompt.size() + n_out) + "}";
@@ -608,9 +642,10 @@ void chat(int fd, Engine &e, const Json &req, const std::map<std::string, std::s
 
 }
 
-int serve(const std::map<std::string, std::string> &models, const std::string &first, uint32_t ctx, int port, double cache_gb) {
+int serve(const std::map<std::string, std::string> &models, const std::string &first, uint32_t ctx, int port, double cache_gb, const std::string &dspark) {
     Engine e;
     e.cache_budget = (uint64_t)(cache_gb * 1e9);
+    e.dspark = dspark;
     signal(SIGPIPE, SIG_IGN);
     load(e, first, models.at(first), ctx);
     const int srv = socket(AF_INET, SOCK_STREAM, 0);

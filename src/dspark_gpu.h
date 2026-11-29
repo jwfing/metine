@@ -23,8 +23,15 @@ struct DsparkGpu {
     DsparkGpu(InklingGpu &target, const std::string &gguf);
     int32_t prefill(const int32_t *toks, uint32_t n);
     std::vector<int32_t> step(int32_t last, uint32_t n);
+    const float *draft_verify(int32_t last, uint32_t n);
+    const int32_t *drafts() const { return (const int32_t *)t.ptok.cpu + 1; }
+    void commit(uint32_t a);
+    void snapshot(uint32_t n, std::vector<uint8_t> &out);
+    void restore(const std::vector<uint8_t> &s, uint32_t n);
 
   private:
+    uint32_t round_pos = 0, round_n = 0;
+    template <typename F> void state_segments(uint32_t n, F &&f);
     void q8(const Tensor &w, uint64_t x, uint64_t out, uint32_t k, uint32_t rows, uint32_t T, uint32_t in_tok, uint32_t out_tok, uint32_t row0);
     void encode_inject(uint32_t pos0, uint32_t T);
     void encode_draft(uint32_t pos0, uint32_t n);

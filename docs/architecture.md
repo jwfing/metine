@@ -49,7 +49,7 @@ Generation is synchronous: encode, commit, wait, read back a few bytes. Greedy d
 | `src/qwen_gpu.h`, `src/qwen_gpu.cpp` | `QwenGpu`: decode, batched prefill, MTP speculative decoding, prompt cache |
 | `src/inkling_ref.h`, `src/inkling_ref.cpp` | `InklingRef`: Inkling CPU fp32 reference; reads native, GGUF or mtw |
 | `src/inkling_gpu.h`, `src/inkling_gpu.cpp` | `InklingGpu`: decode, batched prefill, `InkTune`, memory budget, prompt cache |
-| `src/dspark_gpu.h`, `src/dspark_gpu.cpp` | `DsparkGpu`: DSpark draft for Inkling (greedy only) |
+| `src/dspark_gpu.h`, `src/dspark_gpu.cpp` | `DsparkGpu`: DSpark draft (Inkling's MTP head) for greedy and sampled speculative decoding |
 | `src/tune.h`, `src/tune.cpp` | `minf tune`: measures Inkling prefill parameters and writes the tune file |
 | `src/server.h`, `src/server.cpp` | `minf serve`: OpenAI-compatible HTTP server |
 | `src/log.h` | `MINF_LOG`, `MINF_FAIL`, `MinfError` |

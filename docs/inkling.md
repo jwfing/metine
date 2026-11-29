@@ -145,12 +145,12 @@ minf run -m <inkling_mtw> -p "..." --temp 0 --dspark <DSPARK Q8_0 gguf> [--spec 
 
 `DsparkGpu` (`src/dspark_gpu.cpp`, kernels in `dspark.metal`) reads the DSPARK Q8_0 GGUF draft directly. It shares the `Gpu`, the embedding and the unembed with `InklingGpu`.
 
-- **Draft model.** 3 layers, hidden 2304, 24/8 heads of 128, FFN 9216, RoPE θ = 1e6, layers 0 and 2 sliding (window 1024). It drafts a DFlash-style block: an anchor plus mask positions in one forward pass.
+- **Draft model.** The DSpark draft is Inkling's MTP head (`mtp.safetensors` in the native release); the GGUF stores it as Q8_0 with the Markov output projection folded into the unembedding. 3 layers, hidden 2304, 24/8 heads of 128, FFN 9216, RoPE θ = 1e6, layers 0 and 2 sliding (window 1024). It drafts a DFlash-style block: an anchor plus mask positions in one forward pass.
 - **Target features.** The inputs of visits 5, 23 and 41 (in execution order) and the final normalized output are injected into the draft's KV cache through per-layer context mixes.
 - **Draft head.** An RNN Markov head (rank 256) runs position by position inside the block and adds a logit bias before softcap 30 and argmax. The draft has no confidence head.
-- **Verification.** One batched target pass over [anchor, drafts] (`encode_verify`) produces logits and argmax for every row. The longest matching prefix is accepted, plus the target's token at the first mismatch.
+- **Verification.** One batched target pass over [anchor, drafts] (`encode_verify`) produces softcapped logits and argmax for every row. Greedy accepts the longest matching prefix plus the target's token at the first mismatch. Sampling uses the same speculative sampling as Qwen MTP (`Sampler::speculate`): draft d is accepted with probability p(d), and a rejection samples from p without d. `DsparkGpu::draft_verify` and `commit` split a round so the CPU can decide in between.
 - **Rollback.** The position resets and later KV rows are overwritten. Short-convolution history is logged during verification and restored with `ink_hist_roll`. One round is one command buffer: restore, inject, draft, verify.
-- **Restrictions.** Greedy only: `--temp 0`, no penalties, no `--prompt-cache`. `--spec` takes 1–7 and defaults to 2. `minf serve` does not use DSpark.
+- **Restrictions.** `minf run --dspark` is greedy only: `--temp 0`, no penalties, no `--prompt-cache`. `--spec` takes 1–7 and defaults to 2. `minf serve --dspark` supports greedy and sampling with draft length 2, and its prompt cache also keeps the draft KV (the last `window` rows for sliding layers).
 
 The output matches plain greedy decoding token for token (`tests/check_dspark.py`, 4 prompts, draft lengths 1, 2, 3, 7). Rare exceptions occur at near-ties, because DSpark prefills every prompt token in one batch while plain greedy decodes the last prompt token alone. On the same code prompt with draft length 3, mINF accepts 2.69 tokens per round and llama.cpp accepts 2.83.
 
@@ -161,6 +161,10 @@ The output matches plain greedy decoding token for token (`tests/check_dspark.py
 | End-to-end long prompt | 2.55 | 52.0 tok/s (plain serve 48.6) |
 
 Gains are small because a verify pass over several tokens touches many more experts: 3 tokens use about 22 distinct experts, against 8 for one token. Even with weights read at peak bandwidth and llama.cpp's acceptance rates, the estimate is about 74 tok/s. In practice the gain is about 1.1× plain decoding, and DSpark is slower on short replies and with `--no-think`.
+
+Cost of one round (`DsparkGpu` timing, synthetic tokens): at position 1024 a plain token takes 20.7 ms, a target pass over 2 / 3 tokens 32.9 / 37.9 ms, and a round with draft length 2 43.3 ms, so a round must yield at least 2.1 tokens to beat plain decoding. At position 32768 the numbers are 25.3, 60.1 / 64.6 and 77.8 ms: `ink_attn_bs`, used for small batches, scans the context in one threadgroup per (kv head, token) and is not split across the context.
+
+Sampling at temperature 1 yields 1.7–1.9 tokens per round, so `minf serve --dspark` is slower than plain decoding in the AIPerf benchmark ([bench/aiperf.md](../bench/aiperf.md)): 37.5 vs 47.8 tok/s at 1K input and 25.7 vs 39.4 tok/s at 32K. The server therefore runs DSpark only when `--dspark` is given.
 
 ## Prompt cache
 

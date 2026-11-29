@@ -1,7 +1,8 @@
 #!/bin/zsh
 # AIPerf serving benchmark: one engine resident at a time, concurrency 1, thinking off.
 # Usage: bench/aiperf.sh <qwen|inkling> <engine...>   engines: minf ollama omlx
-# Env: OMLX_API_KEY (required for omlx), TRIALS (3), REQUESTS (3), CELLS ("1024:256 4096:512 16384:1024 32768:1024")
+# Env: OMLX_API_KEY (required for omlx), TRIALS (3), REQUESTS (3), CELLS ("1024:256 4096:512 16384:1024 32768:1024"),
+#      DSPARK (inkling draft gguf for minf --dspark), OUT (output directory)
 [ -z "$AIPERF_AWAKE" ] && exec env AIPERF_AWAKE=1 caffeinate -i zsh "$0" "$@"
 ROOT=${0:A:h:h}
 MODEL=$1; shift
@@ -9,7 +10,7 @@ ENGINES=($@)
 TRIALS=${TRIALS:-3}
 REQUESTS=${REQUESTS:-3}
 CELLS=(${=CELLS:-1024:256 4096:512 16384:1024 32768:1024})
-OUT=$ROOT/.tmp/aiperf/$MODEL
+OUT=${OUT:-$ROOT/.tmp/aiperf/$MODEL}
 AIPERF=$ROOT/.venv/bin/aiperf
 case $MODEL in
   qwen)
@@ -48,7 +49,9 @@ stop_all() {
 start_engine() {
   case $1 in
     minf)
-      (cd $ROOT && nohup build/minf serve --models $MINF_MODEL=$MINF_DIR --port 8080 --ctx 65536 --cache-gb 12 > $OUT/minf.log 2>&1 &)
+      local -a draft=()
+      [ -n "$DSPARK" ] && draft=(--dspark $DSPARK)
+      (cd $ROOT && nohup build/minf serve --models $MINF_MODEL=$MINF_DIR --port 8080 --ctx 65536 --cache-gb 12 "${draft[@]}" > $OUT/minf.log 2>&1 &)
       URL=http://127.0.0.1:8080; NAME=$MINF_MODEL; KEY=""; HEALTH=$URL/health ;;
     ollama)
       OLLAMA_CONTEXT_LENGTH=65536 OLLAMA_KEEP_ALIVE=2h nohup ollama serve > $OUT/ollama.log 2>&1 &

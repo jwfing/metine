@@ -68,6 +68,7 @@ struct InklingGpu {
     uint32_t load_state(const std::string &path, const std::vector<int32_t> &prompt);
     uint32_t restore(const std::vector<uint8_t> &s, const std::vector<int32_t> &prompt, const std::string &src);
     std::vector<float> read_logits() const;
+    const float *plog_rows() const { return (const float *)plog.cpu; }
     void reset();
     void warmup();
     void encode_chunk(uint32_t T);
@@ -75,6 +76,7 @@ struct InklingGpu {
     void encode_rows_out(uint32_t T);
     void encode_verify(uint32_t T);
     void encode_rollback(uint32_t keep);
+    void encode_softcap(uint32_t rows);
 
   private:
     template <typename F> void state_segments(uint32_t n_pos, F &&f);

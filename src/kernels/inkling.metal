@@ -175,3 +175,12 @@ kernel void ink_copy(device const float4 *src [[buffer(0)]], device float4 *dst 
                      uint i [[thread_position_in_grid]]) {
     if (i < n4) dst[i] = src[i];
 }
+
+struct SoftcapParams {
+    float cap;
+    uint n;
+};
+
+kernel void ink_softcap(device float *x [[buffer(0)]], constant SoftcapParams &p [[buffer(1)]], uint i [[thread_position_in_grid]]) {
+    if (i < p.n) x[i] = precise::tanh(x[i] / p.cap) * p.cap;
+}

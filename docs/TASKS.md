@@ -137,6 +137,7 @@ Status: `[ ]` open, `[x]` done, `[!]` tried and not adopted or not achieved (rea
 - [x] T12.6 Qwen batched verify attention reads the KV cache once per batch (`attn_partial_mm`): 8-token verify at 32K context 233 → 122 ms; AIPerf 32K decode 14.5 → 18.3 tok/s.
 - [x] T12.7 CPU sampling without a full vocabulary sort for top_k 0 with top_p < 1, and the unsorted path in speculative sampling (8 positions 131 → 6 ms).
 - [x] T12.8 MTP draft-length cost model includes context-dependent attention cost.
+- [x] T12.9 DSpark (Inkling MTP head) in the server with speculative sampling, draft KV in the prompt cache, softcapped verify logits; opt-in with `--dspark` because temperature-1 sampling is slower than plain decoding (37.5 vs 47.8 tok/s at 1K).
 
 ## Later
 

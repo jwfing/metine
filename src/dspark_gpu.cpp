@@ -266,6 +266,7 @@ int32_t DsparkGpu::prefill(const int32_t *toks, uint32_t n) {
         if (t0 + T == n) {
             q8(*t.unembed, t.pfeat.addr + (3ull * t.chunk + T - 1) * H * 4, t.plog.addr, H, V, 1, H, V, 0);
             t.gpu.barrier();
+            t.encode_softcap(1);
             const SampleParams sp{V, 1, kTopGroups, 0, 0.0f, 1.0f};
             t.gpu.dispatch("topk_partial", kTopGroups, 1, 128, {t.plog.addr, t.scratch_seen.addr, top.addr}, &sp, sizeof(sp));
             t.gpu.barrier();
@@ -278,7 +279,7 @@ int32_t DsparkGpu::prefill(const int32_t *toks, uint32_t n) {
     return ((const int32_t *)t.vtok.cpu)[0];
 }
 
-std::vector<int32_t> DsparkGpu::step(int32_t last, uint32_t n) {
+const float *DsparkGpu::draft_verify(int32_t last, uint32_t n) {
     if (n < 1 || n + 1 > kSpecMax || n + 1 > block) MINF_FAIL("dspark: draft length %u outside 1..%u", n, std::min(kSpecMax, block) - 1);
     if (last < 0 || last >= t.cfg.vocab_unpadded) MINF_FAIL("dspark: token %d out of range", last);
     const uint32_t pos0 = (uint32_t)t.pos;
@@ -290,14 +291,49 @@ std::vector<int32_t> DsparkGpu::step(int32_t last, uint32_t n) {
     encode_draft(pos0, n);
     t.encode_verify(n + 1);
     t.gpu.end_and_wait();
-    const int32_t *d = (const int32_t *)t.ptok.cpu, *g = (const int32_t *)t.vtok.cpu;
-    uint32_t a = 0;
-    while (a < n && d[1 + a] == g[a]) a++;
-    std::vector<int32_t> out(d + 1, d + 1 + a);
-    out.push_back(g[a]);
-    t.pos = (int)(pos0 + a + 1);
-    keep = a < n ? a + 1 : 0;
-    inject_pos = pos0, inject_rows = a + 1;
+    round_pos = pos0, round_n = n;
+    return (const float *)t.plog.cpu;
+}
+
+void DsparkGpu::commit(uint32_t a) {
+    if (a > round_n) MINF_FAIL("dspark: %u drafts accepted out of %u", a, round_n);
+    t.pos = (int)(round_pos + a + 1);
+    keep = a < round_n ? a + 1 : 0;
+    inject_pos = round_pos, inject_rows = a + 1;
     rounds++, accepted += a;
+}
+
+std::vector<int32_t> DsparkGpu::step(int32_t last, uint32_t n) {
+    draft_verify(last, n);
+    const int32_t *d = drafts(), *g = (const int32_t *)t.vtok.cpu;
+    uint32_t a = 0;
+    while (a < n && d[a] == g[a]) a++;
+    std::vector<int32_t> out(d, d + a);
+    out.push_back(g[a]);
+    commit(a);
     return out;
+}
+
+template <typename F> void DsparkGpu::state_segments(uint32_t n, F &&f) {
+    const uint64_t row = kHead * 2;
+    for (size_t l = 0; l < layers.size(); l++) {
+        const uint32_t lo = layers[l].swa && n > window ? n - window : 0;
+        for (GpuBuf *c : {&kc[l], &vc[l]})
+            for (uint32_t h = 0; h < kKvHeads; h++) f(c->cpu + ((uint64_t)h * t.max_ctx + lo) * row, (uint64_t)(n - lo) * row);
+    }
+}
+
+void DsparkGpu::snapshot(uint32_t n, std::vector<uint8_t> &out) {
+    out.clear();
+    state_segments(n, [&](const uint8_t *p, uint64_t b) { out.insert(out.end(), p, p + b); });
+}
+
+void DsparkGpu::restore(const std::vector<uint8_t> &s, uint32_t n) {
+    uint64_t off = 0;
+    state_segments(n, [&](uint8_t *p, uint64_t b) {
+        if (off + b > s.size()) MINF_FAIL("dspark: saved draft state is smaller than %u positions need", n);
+        memcpy(p, s.data() + off, b), off += b;
+    });
+    if (off != s.size()) MINF_FAIL("dspark: saved draft state does not match %u positions", n);
+    keep = 0, inject_rows = 0;
 }

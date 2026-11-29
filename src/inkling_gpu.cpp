@@ -763,6 +763,7 @@ void InklingGpu::encode_verify(uint32_t T) {
     const Q8MParams up{H, V, T, H, V, 0};
     gpu.dispatch("ink_q8_gv", (V + 7) / 8, (T + 7) / 8, 64, {gpu.addr(*unembed), pfeat.addr + 3ull * chunk * H * 4, plog.addr}, &up, sizeof(up));
     gpu.barrier();
+    encode_softcap(T);
     for (uint32_t r = 0; r < T; r++) {
         const SampleParams sp{V, 1, kTopGroups, r, 0.0f, 1.0f};
         gpu.dispatch("topk_partial", kTopGroups, 1, 128, {plog.addr + (uint64_t)r * V * 4, scratch_seen.addr, top.addr + (uint64_t)r * kTopGroups * 8}, &sp,
@@ -773,6 +774,15 @@ void InklingGpu::encode_verify(uint32_t T) {
         const SampleParams sp{V, 1, kTopGroups, r, 0.0f, 1.0f};
         gpu.dispatch("argmax_final", 1, 1, 32, {top.addr + (uint64_t)r * kTopGroups * 8, vtok.addr, scratch_seen.addr}, &sp, sizeof(sp));
     }
+}
+
+void InklingGpu::encode_softcap(uint32_t rows) {
+    const struct {
+        float cap;
+        uint32_t n;
+    } cp{cfg.final_softcap, rows * (uint32_t)cfg.vocab_unpadded};
+    gpu.dispatch("ink_softcap", (cp.n + 255) / 256, 1, 256, {plog.addr}, &cp, sizeof(cp));
+    gpu.barrier();
 }
 
 void InklingGpu::encode_rollback(uint32_t keep) {

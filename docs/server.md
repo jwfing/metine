@@ -1,11 +1,12 @@
 # HTTP server
 
 ```
-minf serve --models inkling=models/inkling-2-mini-mtw,qwen=models/qwen3.8-27b-mtw [--port 8080] [--ctx 32768] [--cache-gb 8]
+minf serve --models inkling=models/inkling-2-mini-mtw,qwen=models/qwen3.8-27b-mtw [--port 8080] [--ctx 32768] [--cache-gb 8] [--dspark <draft gguf>]
 ```
 
 - The server listens on 127.0.0.1 only. The default port is 8080 and the default context is 32768 tokens.
 - `--cache-gb` is the memory budget of the prompt cache (default 8 GB; 0 turns it off).
+- `--dspark` loads the DSpark draft (Inkling's MTP head as a Q8_0 GGUF) with every Inkling model and decodes Inkling speculatively, draft length 2. It is off by default: with sampling at temperature 1 it is slower than plain decoding ([inkling.md](inkling.md#dspark-speculative-decoding)).
 - SIGPIPE is ignored; a failed send is treated as a client disconnect.
 - It loads the first model in `--models` at startup.
 - One model is resident at a time. When a request names a different model, the server frees the current one, then loads and warms up the new one.
@@ -98,7 +99,7 @@ The prompt, minus its last token, is batch-prefilled (after restoring a cached p
 | Inkling, greedy | GPU argmax per token, penalties applied on the GPU |
 | Inkling, sampling | CPU sampling from the full logits; no sort with the default top_k 0 / top_p 1 (decode 49 tok/s short, 38.7 tok/s at 35K context, the same as greedy) |
 
-Inkling does not use speculative decoding in the server. DSpark is available only through `minf run` ([inkling.md](inkling.md#dspark-speculative-decoding)).
+With `--dspark`, Inkling greedy requests without penalties compare drafts with the GPU argmax, and all other requests use CPU speculative sampling over the verified rows; the log reports tokens per round. Without it Inkling decodes one token per step.
 
 ## Errors
 
@@ -128,5 +129,5 @@ Each switch leaves about 0.01 GB more allocated. The cause is not identified; de
 
 - One resident model and one request at a time; no concurrent requests.
 - Text only: non-text content parts are rejected.
-- No DSpark for Inkling in the server.
+- DSpark in the server uses a fixed draft length of 2 and does not pay off for sampling at temperature 1.
 - Local only: it binds to 127.0.0.1 and has no authentication.
