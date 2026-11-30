@@ -22,6 +22,9 @@ struct Device {
     std::string describe() const;
 };
 
+// minf.metallib next to the running executable (symlinks resolved).
+std::string minf_metallib();
+
 struct Gpu {
     Device device;
     void *dev = nullptr, *queue = nullptr, *alloc = nullptr, *cb = nullptr, *enc = nullptr;

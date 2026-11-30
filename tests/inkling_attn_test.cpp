@@ -15,7 +15,7 @@ int main(int argc, char **argv) {
     const uint32_t T = (uint32_t)atoi(argv[2]), D = c.head_dim, Hq = c.heads, Hkv = c.kv_heads, Q = Hq * D, KV = Hkv * D, R = Hq * c.d_rel,
                    KC = c.conv;
     if (D != 128 || Hq != 3 * Hkv || c.d_rel > 32 || T == 0) MINF_FAIL("inkling_attn_test: unsupported sizes");
-    Gpu gpu(MINF_METALLIB);
+    Gpu gpu(minf_metallib());
     struct Params {
         uint32_t hq, hkv, pos, lo, cap, n_chunks, ext, d_rel, full, conv;
         uint32_t off_q, off_k, off_v, off_gate, off_r, off_sink, off_kd, off_vd;

@@ -597,7 +597,7 @@ struct Case {
 }
 
 int main(int argc, char **argv) {
-    Gpu gpu(MINF_METALLIB);
+    Gpu gpu(minf_metallib());
     std::vector<Case> cases = {
         {"gemv_q4 16480x5120", 1e-5, [](Gpu &g) { return test_gemv_q4(g, 16480, 5120, kPlain); }},
         {"gemv_q4 5120x17408", 1e-5, [](Gpu &g) { return test_gemv_q4(g, 5120, 17408, kPlain); }},

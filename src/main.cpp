@@ -56,7 +56,7 @@ std::string shape_str(const std::vector<int64_t> &shape) {
 }
 
 int cmd_device() {
-    Gpu gpu(MINF_METALLIB);
+    Gpu gpu(minf_metallib());
     const Device &d = gpu.device;
     bool tensor = d.tensor;
     for (const char *k : {"ink_q8_m2d", "ink_attn_b", "moe_gate_up_mm", "moe_down_mm", "gemm_q4"}) tensor = tensor && gpu.has_pipeline(k);

@@ -129,7 +129,7 @@ std::string InkTune::path(const std::string &dir, const Device &d, bool tensor) 
 }
 
 InklingGpu::InklingGpu(const std::string &dir, uint32_t max_ctx_, bool tune_file)
-    : cfg(load_inkling_config(dir)), wf(load_weights(dir)), gpu(MINF_METALLIB), max_ctx(max_ctx_) {
+    : cfg(load_inkling_config(dir)), wf(load_weights(dir)), gpu(minf_metallib()), max_ctx(max_ctx_) {
     const InklingConfig &c = cfg;
     if (wf.format != "mtw" || std::find(wf.st_meta.begin(), wf.st_meta.end(), std::make_pair(std::string("model"), std::string("inkling2_loop"))) == wf.st_meta.end())
         MINF_FAIL("inkling gpu: %s is not an inkling mtw directory (run minf convert)", dir.c_str());

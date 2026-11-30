@@ -10,7 +10,7 @@ int main(int argc, char **argv) {
     if (argc < 2) MINF_FAIL("usage: gemv_bench <mtw_dir> [threadgroup_simdgroups]");
     uint32_t sgs = argc > 2 ? (uint32_t)atoi(argv[2]) : 2;
     WeightFile w = load_weights(argv[1]);
-    Gpu gpu(MINF_METALLIB);
+    Gpu gpu(minf_metallib());
     gpu.map_weights(w, UINT64_MAX);
     GpuBuf x = gpu.alloc_buffer(32768 * 4), y = gpu.alloc_buffer(262144 * 4);
     for (int i = 0; i < 32768; i++) ((float *)x.cpu)[i] = 0.01f * (float)(i % 97);

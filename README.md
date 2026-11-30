@@ -87,11 +87,22 @@ mINF decodes Inkling one token per step. oMLX uses its MTP draft. The mINF weigh
 
 The engines use different weight formats and chat templates, so these numbers compare speed, not output quality. See the [AIPerf method and full results](bench/aiperf.md), the [performance notes](docs/performance.md), and the [regression benchmark](bench/regression.md).
 
+## Download a release
+
+Each [GitHub release](https://github.com/jwfing/minf/releases) has a prebuilt `minf-macos-arm64.tar.gz` for Apple Silicon Macs on macOS 26 or later. It contains `minf` and `minf.metallib`, which must stay in the same directory.
+
+```sh
+curl -L https://github.com/jwfing/minf/releases/latest/download/minf-macos-arm64.tar.gz | tar xz
+minf-macos-arm64/minf device
+```
+
+The binary is ad-hoc signed, not notarized. If you download the archive with a browser, remove the quarantine attribute before running it: `xattr -dr com.apple.quarantine minf-macos-arm64`. The examples below use `build/minf`; replace it with the path to the downloaded `minf`. You can link `minf` into a directory on your `PATH`; it finds `minf.metallib` next to the real file.
+
 ## Build from source
 
 ### Requirements
 
-- A Mac with Apple Silicon and Metal 4 support
+- A Mac with Apple Silicon and Metal 4 support, on macOS 26 or later
 - Xcode or Xcode Command Line Tools with `xcrun metal`
 - CMake 3.28 or later
 - Enough unified memory for the selected model
@@ -106,7 +117,7 @@ cmake -S . -B build
 cmake --build build -j
 ```
 
-The build produces `build/minf` and `build/minf.metallib`. CMake uses `-mcpu=native`, so build mINF on the Mac that will run it.
+The build produces `build/minf` and `build/minf.metallib`. `minf` loads `minf.metallib` from its own directory. The build targets every Apple Silicon CPU and macOS 26 or later.
 
 ### Install the model download tool
 

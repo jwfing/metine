@@ -11,6 +11,8 @@ cmake --build build -j
 
 This builds `build/minf`, `build/minf.metallib`, the test binaries and the benchmark tools. Warnings are errors (`-Wall -Wextra -Werror`).
 
+`scripts/release.sh` builds a clean Release of a committed tree and writes `.tmp/release/minf-macos-arm64.tar.gz` (`minf`, `minf.metallib`, `LICENSE`, `README.md`) for a GitHub release.
+
 ## Models
 
 Tests expect converted models at fixed paths under `models/` (see the model table in [README.md](README.md)): `models/qwen3.8-27b-mtw`, `models/qwen3.8-27b-iq3s-mtw`, `models/inkling-2-mini-mtw`, plus the source directories. [`tools/download_models.sh`](tools/download_models.sh) fetches every file the tests and baselines use.

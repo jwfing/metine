@@ -7,6 +7,9 @@
 
 #include <algorithm>
 #include <cstring>
+#include <climits>
+#include <cstdlib>
+#include <mach-o/dyld.h>
 #include <unistd.h>
 
 #define DEV ((__bridge id<MTLDevice>)dev)
@@ -74,6 +77,14 @@ std::string Device::describe() const {
     snprintf(b, sizeof(b), "Apple%u, %u GPU cores, neural accelerators %s, memory %.1f GB, working set %.1f GB", family, cores, neural ? "yes" : "no",
              memory / 1e9, working_set / 1e9);
     return name + ", " + b + (overrides.empty() ? "" : ", overrides:" + overrides);
+}
+
+std::string minf_metallib() {
+    char buf[PATH_MAX], real[PATH_MAX];
+    uint32_t n = sizeof(buf);
+    if (_NSGetExecutablePath(buf, &n) != 0 || !realpath(buf, real)) MINF_FAIL("gpu: cannot resolve the executable path");
+    std::string p = real;
+    return p.substr(0, p.rfind('/') + 1) + "minf.metallib";
 }
 
 Gpu::Gpu(const std::string &metallib) {

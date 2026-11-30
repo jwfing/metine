@@ -149,6 +149,10 @@ Status: `[ ]` open, `[x]` done, `[!]` tried and not adopted or not achieved (rea
 - [x] T13.6 Full AIPerf matrix (bench/aiperf.md): Qwen ahead of ollama in TTFT and request latency at every length and in decode up to 16K (32K decode 31.3 vs 34.4 tok/s); Inkling ahead of oMLX in every metric.
 - [ ] T13.7 Qwen decode at 32K context: close the gap to ollama.
 
+## M14 Binary release
+
+- [x] T14.1 Relocatable build: `minf.metallib` is loaded next to the executable; host code targets `-mcpu=apple-m1` and macOS 26; `scripts/release.sh` packages `minf-macos-arm64.tar.gz` for GitHub releases.
+
 ## Later
 
 - Vision input.

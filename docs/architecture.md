@@ -73,7 +73,7 @@ Generation is synchronous: encode, commit, wait, read back a few bytes. Greedy d
 | `dspark.metal` | DSpark draft: context mix, QKV + RoPE, attention, Markov head |
 | `conv.h` | Shared short-convolution helper |
 
-Kernels are compiled ahead of time with `xcrun metal -std=metal4.1 -O3` into `build/minf.metallib`. The binary has no runtime shader compilation.
+Kernels are compiled ahead of time with `xcrun metal -std=metal4.1 -O3` into `build/minf.metallib` (`-mmacosx-version-min=26.0`). The binary has no runtime shader compilation; `minf_metallib()` loads the library from the directory of the resolved executable path. Host code targets `-mcpu=apple-m1` and macOS 26, so one build runs on every Apple Silicon Mac with Metal 4.
 
 ## Weight loading (`src/weights.cpp`)
 

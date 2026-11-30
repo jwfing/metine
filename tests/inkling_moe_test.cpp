@@ -14,7 +14,7 @@ int main(int argc, char **argv) {
     const InklingConfig &c = m.cfg;
     const uint32_t H = c.hidden, F = c.ffn, E = c.experts, K = c.top_k;
     if (E > 256 || K > 32 || H % 32 || F % 32) MINF_FAIL("inkling_moe_test: unsupported sizes");
-    Gpu gpu(MINF_METALLIB);
+    Gpu gpu(minf_metallib());
     gpu.map_weights(m.wf, UINT64_MAX);
     std::unordered_map<std::string, const Tensor *> by;
     for (const Tensor &t : m.wf.tensors) by[t.name] = &t;

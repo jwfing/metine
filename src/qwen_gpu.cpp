@@ -78,7 +78,7 @@ const float kAcceptPrior = 0.7f, kAcceptDecay = 0.95f;
 }
 
 QwenGpu::QwenGpu(const std::string &dir, uint32_t max_ctx_)
-    : cfg(load_qwen_config(dir)), wf(load_weights(dir)), gpu(MINF_METALLIB), max_ctx(max_ctx_) {
+    : cfg(load_qwen_config(dir)), wf(load_weights(dir)), gpu(minf_metallib()), max_ctx(max_ctx_) {
     const QwenConfig &c = cfg;
     if (wf.format != "mtw") MINF_FAIL("qwen gpu: %s is not an mtw directory (run minf convert)", dir.c_str());
     std::string v_heads, q4;

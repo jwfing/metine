@@ -6,7 +6,7 @@
 #include <random>
 
 int main() {
-    Gpu gpu(MINF_METALLIB);
+    Gpu gpu(minf_metallib());
     struct Shape {
         const char *name;
         int m, n, k;
