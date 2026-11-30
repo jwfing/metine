@@ -34,11 +34,6 @@ Consequences for the design: decode is bound by weight bandwidth, so the CPU doe
 | | tg_spec_code (MTP, adaptive ≤ 7) | 44.69 tok/s | | | 2.43 |
 | | decode bandwidth | 253.6 GB/s | | | |
 | | submit overhead | 0.18% | | | |
-| Qwen3.8-27B IQ3_S | pp512 | 15.82 tok/s | 317.10 | | 0.05 |
-| | pp2048 | 15.88 tok/s | 304.91 | | 0.05 |
-| | tg128 | 15.97 tok/s | 18.15 | | 0.88 |
-| | decode bandwidth | 181.3 GB/s | | | |
-| | submit overhead | 0.31% | | | |
 | Inkling 2 Mini | pp512 | 1018.02 tok/s | 435.26 | | 2.34 |
 | | pp2048 | 1119.36 tok/s | 372.62 | | 3.00 |
 | | tg128 | 49.30 tok/s | 35.33 | | 1.40 |
@@ -48,9 +43,8 @@ Consequences for the design: decode is bound by weight bandwidth, so the CPU doe
 
 Notes:
 
-- llama.cpp files: Qwen 4-bit rows compare against lmstudio Q4_K_M (mINF reads the MLX 4-bit weights); IQ3_S rows use the same ISTA IQ3_S file; Inkling rows use ggml-org IQ4_NL. mlx-lm does not support Inkling.
+- llama.cpp files: Qwen 4-bit rows compare against lmstudio Q4_K_M (mINF reads the MLX 4-bit weights); Inkling rows use ggml-org IQ4_NL. mlx-lm does not support Inkling.
 - `tg_spec_code` uses a code prompt ("Write a Python function that parses an ISO 8601 date string and returns a datetime, with unit tests."), greedy, 256 tokens. It is compared with the fastest token-by-token decode.
-- Qwen IQ3_S has no batched prefill; its pp numbers are token-by-token.
 - Inkling short-prompt prefill: pp16 169 tok/s, pp48 346 tok/s.
 - The regression script flags a throughput drop over 5% or an overhead rise over 1 percentage point.
 
@@ -59,11 +53,10 @@ Notes:
 | Engine | Model / file | Size | pp512 | pp2048 | tg128 |
 |---|---|---|---|---|---|
 | llama.cpp | Qwen3.8-27B lmstudio Q4_K_M | 15.65 GiB | 308.91 | 306.92 | 16.06 |
-| llama.cpp | Qwen3.8-27B ISTA GSQ-RCO IQ3_S | 10.95 GiB | 317.10 | 304.91 | 18.15 |
 | llama.cpp | Inkling 2 Mini ggml-org IQ4_NL | 16.41 GiB | 435.26 | 372.62 | 35.33 |
 | MLX | Qwen3.8-27B `mlx-community/Qwen3.8-27B-4bit` | 14.97 GiB | 391.6 (max) | 411.2 (max) | 18.36 (max) |
 
-MLX varied between sessions by about 4% in decode and 8% in pp2048, so the maximum over all trials is used. Weight bytes read per decoded token: MLX 4-bit 14.418 GB, Q4_K_M 15.822 GB, IQ3_S 11.353 GB.
+MLX varied between sessions by about 4% in decode and 8% in pp2048, so the maximum over all trials is used. Weight bytes read per decoded token: MLX 4-bit 14.418 GB, Q4_K_M 15.822 GB.
 
 ## End-to-end comparison with oMLX and ollama
 
@@ -123,14 +116,13 @@ Targets come from the PRD (section 6; revised targets in 6.1, see [PRD.md](./PRD
 |---|---|---|---|---|
 | Decode, 4-bit | ≥ 18.4 tok/s | ≥ 17.4 tok/s | 17.29 tok/s (earlier runs 17.44–17.83) | At the revised line; latest run 0.6% below |
 | Speculative decode, code | ≥ 25.8 tok/s | – | 44.69 tok/s | Met |
-| Decode, 3.5 bpw (IQ3_S) | ≥ 23 tok/s | ≥ 15.3 tok/s | 15.97 tok/s | Met revised |
 | Prefill, 2K–4K prompts | ≥ 520 tok/s | ≥ 315 tok/s | pp2048 448 tok/s | Met revised |
 | Decode bandwidth | ≥ 90% of peak | ≥ 84% | 253.6 GB/s, 83.6% | At the revised line; latest run slightly below |
 | Prefill matmul throughput | ≥ 80% of `matmul2d` peak | ≥ 55% | 62% | Met revised |
 | Submit and sync overhead | < 3% | – | 0.18% | Met |
-| Load to ready (warm cache) | ≤ 3 s | – | 0.49 s (4-bit), 1.88 s (IQ3_S) † | Met |
+| Load to ready (warm cache) | ≤ 3 s | – | 0.49 s † | Met |
 | Greedy output vs mlx-lm | first 256 tokens | – | 256/256 † | Met |
-| GPU memory (context 32768) | ≤ 24 GB | – | 18.44 GB (4-bit), 14.62 GB (IQ3_S) † | Met |
+| GPU memory (context 32768) | ≤ 24 GB | – | 18.44 GB † | Met |
 | TTFT, prompt cache hit | ≤ 200 ms | ≤ 200 ms for ≤ 8 new tokens; ≤ 400 ms for 9–32 | 1725-token prompt: full hit 85 ms, 4 new 177 ms, 31 new 217 ms; 3698-token prompt: 4 new 194–218 ms | near the line on long prompts |
 
 ### Inkling 2 Mini
