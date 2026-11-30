@@ -420,6 +420,9 @@ void chat(int fd, Engine &e, const Json &req, const std::map<std::string, std::s
     const bool spec_sample = !e.inkling && !greedy && e.qwen->has_mtp;
     const bool ink_greedy = greedy && sp.presence_penalty == 0 && sp.repetition_penalty == 1;
     std::vector<int32_t> spec_in;
+    std::vector<std::vector<Candidate>> spec_q;
+    if (!e.inkling) e.qwen->set_draft_sampling(spec_sample ? &sp : nullptr);
+    uint64_t mtp_rounds = 0, mtp_drafts = 0, mtp_tokens = 0;
     const double t0 = now();
     const std::vector<int32_t> head(prompt.begin(), prompt.end() - 1);
     const uint64_t rounds0 = e.draft ? e.draft->rounds : 0, accepted0 = e.draft ? e.draft->accepted : 0;
@@ -562,13 +565,18 @@ void chat(int fd, Engine &e, const Json &req, const std::map<std::string, std::s
         } else if (spec_sample) {
             if (pending.empty()) {
                 const size_t V = (size_t)e.qwen->cfg.vocab;
-                const QwenGpu::SpecResult &r =
-                    spec_in.empty() ? e.qwen->spec_commit(sampler.speculate(e.qwen->forward(last), V, {last}), kMtpDraft)
-                                    : e.qwen->spec_commit(sampler.speculate(e.qwen->forward_batch(spec_in.data(), (uint32_t)spec_in.size()), V, spec_in),
-                                                          kMtpDraft);
+                const std::vector<int32_t> emitted =
+                    spec_in.empty() ? sampler.speculate(e.qwen->forward(last), V, {last})
+                                    : sampler.speculate(e.qwen->forward_batch(spec_in.data(), (uint32_t)spec_in.size()), V, spec_in,
+                                                        spec_q.empty() ? nullptr : &spec_q);
+                if (spec_in.size() > 1) e.qwen->note_acceptance((uint32_t)emitted.size() - 1, (uint32_t)spec_in.size() - 1);
+                const QwenGpu::SpecResult &r = e.qwen->spec_commit(emitted, kMtpDraft);
+                mtp_rounds += spec_in.size() > 1, mtp_drafts += spec_in.empty() ? 0 : spec_in.size() - 1;
+                mtp_tokens += spec_in.size() > 1 ? r.emitted.size() : 0;
                 pending.assign(r.emitted.rbegin(), r.emitted.rend());
                 spec_in.assign(1, r.emitted.back());
                 spec_in.insert(spec_in.end(), r.drafts.begin(), r.drafts.end());
+                spec_q = r.q;
             }
             tokid = pending.back();
             pending.pop_back();
@@ -612,6 +620,9 @@ void chat(int fd, Engine &e, const Json &req, const std::map<std::string, std::s
     if (!alive) finish = "client disconnected";
     MINF_LOG("serve: %s prompt %zu tokens (%u cached), prefill %.2f s, %d generated in %.2f s, finish %s, cache %zu entries %.2f GB", e.name.c_str(),
              prompt.size(), cached, t_cache - t0, n_out, t1 - t0, finish.c_str(), e.cache.size(), e.cache_bytes / 1e9);
+    if (mtp_rounds)
+        MINF_LOG("serve: mtp %llu verify rounds, %.2f drafts and %.2f tokens per round", (unsigned long long)mtp_rounds, (double)mtp_drafts / mtp_rounds,
+                 (double)mtp_tokens / mtp_rounds);
     if (e.draft && e.draft->rounds > rounds0)
         MINF_LOG("serve: dspark %llu rounds, %.2f tokens per round", (unsigned long long)(e.draft->rounds - rounds0),
                  1.0 + (double)(e.draft->accepted - accepted0) / (double)(e.draft->rounds - rounds0));

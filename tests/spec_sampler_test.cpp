@@ -80,5 +80,43 @@ int main() {
         printf("%s %-45s TV pos0 %.4f (tol %.4f), pos1|accept %.4f (n=%.0f, tol %.4f), pos2|accept %.4f (n=%.0f, tol %.4f)\n",
                ok ? "OK  " : "FAIL", c.name, t0, tol0, t1, n1, tol1, t2, n2, tol2);
     }
+    const std::vector<std::vector<Candidate>> q = {{{d1, 0.5f}, {2, 0.2f}, {d2, 0.3f}}, {{d2, 0.6f}, {d1, 0.25f}, {9, 0.15f}}};
+    std::discrete_distribution<int> q0({0.5, 0.2, 0.3}), q1({0.6, 0.25, 0.15});
+    for (const Case &c : cases) {
+        if (c.p.temperature == 0) continue;
+        Sampler ref(c.p);
+        ref.seen = history;
+        std::vector<Candidate> p0 = ref.distribution(std::vector<float>(logits.begin(), logits.begin() + V));
+        ref.seen.push_back(d1);
+        std::vector<Candidate> p1 = ref.distribution(std::vector<float>(logits.begin() + V, logits.begin() + 2 * V));
+        ref.seen.push_back(d2);
+        std::vector<Candidate> p2 = ref.distribution(std::vector<float>(logits.begin() + 2 * V, logits.end()));
+        std::map<int32_t, double> h0, h1, h2;
+        double n1 = 0, n2 = 0;
+        SamplerParams sp = c.p;
+        sp.seed = 7;
+        Sampler s(sp);
+        std::mt19937 dr(5);
+        for (int i = 0; i < N; i++) {
+            s.seen = history;
+            const std::vector<int32_t> in = {5, q[0][(size_t)q0(dr)].id, q[1][(size_t)q1(dr)].id};
+            std::vector<int32_t> out = s.speculate(logits.data(), V, in, &q);
+            h0[out[0]]++;
+            if (in[1] == d1 && out[0] == d1) {
+                h1[out[1]]++;
+                n1++;
+                if (in[2] == d2 && out[1] == d2) {
+                    h2[out[2]]++;
+                    n2++;
+                }
+            }
+        }
+        double t0 = tv(h0, p0, N), t1 = tv(h1, p1, n1), t2 = n2 ? tv(h2, p2, n2) : 0;
+        double tol0 = 4.0 / std::sqrt((double)N), tol1 = 4.0 / std::sqrt(n1), tol2 = n2 ? 4.0 / std::sqrt(n2) : 0;
+        bool ok = t0 <= tol0 && t1 <= tol1 && t2 <= tol2 && n1 > 0;
+        fails += !ok;
+        printf("%s drafts sampled from q, %-28s TV pos0 %.4f (tol %.4f), pos1|accept %.4f (n=%.0f, tol %.4f), pos2|accept %.4f (n=%.0f, tol %.4f)\n",
+               ok ? "OK  " : "FAIL", c.name, t0, tol0, t1, n1, tol1, t2, n2, tol2);
+    }
     return fails ? 1 : 0;
 }

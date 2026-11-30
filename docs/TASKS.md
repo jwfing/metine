@@ -139,6 +139,16 @@ Status: `[ ]` open, `[x]` done, `[!]` tried and not adopted or not achieved (rea
 - [x] T12.8 MTP draft-length cost model includes context-dependent attention cost.
 - [x] T12.9 DSpark (Inkling MTP head) in the server with speculative sampling, draft KV in the prompt cache, softcapped verify logits; opt-in with `--dspark` because temperature-1 sampling is slower than plain decoding (37.5 vs 47.8 tok/s at 1K).
 
+## M13 AIPerf comparison with ollama and oMLX
+
+- [x] T13.1 Qwen MTP drafts sampled from the MTP distribution (`sample_draft`), standard speculative sampling with the draft distribution, request-level acceptance rate for the draft length.
+- [x] T13.2 Batched verify GEMV: vectorized fp32 for nb = 2, half2 for nb = 3–5 (nb = 4: 86 → 61 ms).
+- [x] T13.3 Decode attention reads 8 positions per step; batched verify attention in 16-row blocks (32K, nb = 8: 122 → 107 ms).
+- [x] T13.4 Prefill attention: 16 rows × 128 positions, half Q (Qwen pp32767 333 → 390 tok/s); Inkling prefill attention with half Q.
+- [x] T13.5 AIPerf sets presence_penalty 0 for every engine.
+- [x] T13.6 Full AIPerf matrix (bench/aiperf.md): Qwen ahead of ollama in TTFT and request latency at every length and in decode up to 16K (32K decode 31.3 vs 34.4 tok/s); Inkling ahead of oMLX in every metric.
+- [ ] T13.7 Qwen decode at 32K context: close the gap to ollama.
+
 ## Later
 
 - Vision input.

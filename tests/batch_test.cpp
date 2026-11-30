@@ -78,6 +78,26 @@ int main(int argc, char **argv) {
         printf("%s prefill (%s, chunk %u) of 39 tokens then 1 step vs token-by-token: max_abs_diff=%.3g (range %.3g), argmax %s\n",
                ok ? "OK  " : "FAIL", m.tensor ? "int8 GEMM path" : "batched GEMV path", chunk, err, scale, argmax(l, V) == argmax(ref[39].data(), V) ? "equal" : "DIFFERS");
     }
+    {
+        m.reset();
+        m.prefill_chunk = 512;
+        m.prefill(seq.data(), 252, nullptr);
+        for (int i = 252; i < 260; i++) m.forward(seq[i]);
+        const float *lr = m.forward(seq[260]);
+        const std::vector<float> ref260(lr, lr + V);
+        for (uint32_t chunk : {100u, 512u}) {
+            m.reset();
+            m.prefill_chunk = chunk;
+            m.prefill(seq.data(), 260, nullptr);
+            const float *l = m.forward(seq[260]);
+            double err = 0, scale = 0;
+            for (size_t j = 0; j < V; j++) err = std::max(err, (double)std::fabs(l[j] - ref260[j])), scale = std::max(scale, (double)std::fabs(ref260[j]));
+            const bool ok = argmax(l, V) == argmax(ref260.data(), V) && err <= 0.05 * scale;
+            fails += !ok;
+            printf("%s prefill (chunk %u) of 260 tokens then 1 step vs prefill 252 + 8 single steps: max_abs_diff=%.3g (range %.3g), argmax %s\n",
+                   ok ? "OK  " : "FAIL", chunk, err, scale, argmax(l, V) == argmax(ref260.data(), V) ? "equal" : "DIFFERS");
+        }
+    }
     m.prefill_chunk = 512;
     {
         const QwenGpu::QMat &w = m.layers[0].proj_in[0];

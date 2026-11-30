@@ -95,3 +95,75 @@ kernel void verify_h4(device half *x [[buffer(0)]], device const uint *w [[buffe
     }
     acc.store(mC);
 }
+
+// GEMV over up to 8 tokens in half2 arithmetic: x comes from half_rows (normalized, permuted per 8), weights are dequantized to half2 once
+// and shared by all tokens. Each simdgroup computes RS rows (RS gate + RS up rows for swiglu), 32 weights per lane per step.
+template <uint NB, uint MODE>
+inline void gemv_h4b(device const half2 *x, device const uint4 *w, device const bfloat2 *sb, device float *y, constant VerifyParams &p, uint tg,
+                     uint sg, uint nsg, uint lane) {
+    constexpr uint RS = (MODE == 2 ? 2 : 4) / (NB > 4 ? 2 : 1), R = MODE == 2 ? 2 * RS : RS;
+    const uint out_rows = MODE == 2 ? uint(p.n) / 2 : uint(p.n), row0 = (tg * nsg + sg) * RS;
+    if (row0 >= out_rows) return;
+    const uint n = min(RS, out_rows - row0), k = uint(p.k), words4 = k / 32, groups = k / 64, k2 = k / 2;
+    uint rows[R];
+    for (uint r = 0; r < RS; r++) {
+        rows[r] = row0 + min(r, n - 1);
+        if (MODE == 2) rows[RS + r] = out_rows + rows[r];
+    }
+    float acc[R][NB];
+    for (uint r = 0; r < R; r++)
+        for (uint b = 0; b < NB; b++) acc[r][b] = 0;
+    for (uint c = lane; c < words4; c += 32) {
+        uint4 q[R];
+        half2 sc[R], bi[R];
+        for (uint r = 0; r < R; r++) {
+            q[r] = w[(ulong)rows[r] * words4 + c];
+            const float2 s = float2(sb[(ulong)rows[r] * groups + c / 2]);
+            sc[r] = half2(half(s.x)), bi[r] = half2(half(s.y));
+        }
+        for (uint j = 0; j < 4; j++) {
+            half2 wv[R][4];
+            for (uint r = 0; r < R; r++) {
+                const uint v = q[r][j] ^ 0x88888888u;
+                for (uint e = 0; e < 4; e++) wv[r][e] = fma(as_type<half2>(((v >> (4 * e)) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h), sc[r], bi[r]);
+            }
+            for (uint b = 0; b < NB; b++) {
+                device const half2 *xb = x + (ulong)b * k2 + c * 16 + j * 4;
+                const half2 x0 = xb[0], x1 = xb[1], x2 = xb[2], x3 = xb[3];
+                for (uint r = 0; r < R; r++) {
+                    const half2 h = wv[r][0] * x0 + wv[r][1] * x1 + wv[r][2] * x2 + wv[r][3] * x3;
+                    acc[r][b] += float(h.x) + float(h.y);
+                }
+            }
+        }
+    }
+    for (uint b = 0; b < NB; b++)
+        for (uint r = 0; r < RS; r++) {
+            float v = simd_sum(acc[r][b]);
+            if (MODE == 2) {
+                const float u = simd_sum(acc[RS + r][b]);
+                v = v / (1.0f + exp(-v)) * u;
+            }
+            if (lane == r && r < n) {
+                device float *dst = y + (ulong)b * out_rows + row0 + r;
+                if (MODE == 1) *dst += v;
+                else *dst = v;
+            }
+        }
+}
+
+template <uint NB, uint MODE>
+kernel void gemv_h4b_k(device const half2 *x [[buffer(0)]], device const uint4 *w [[buffer(1)]], device const bfloat2 *sb [[buffer(2)]],
+                       device float *y [[buffer(3)]], constant VerifyParams &p [[buffer(4)]], uint tg [[threadgroup_position_in_grid]],
+                       uint sg [[simdgroup_index_in_threadgroup]], uint nsg [[simdgroups_per_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    gemv_h4b<NB, MODE>(x, w, sb, y, p, tg, sg, nsg, lane);
+}
+
+#define H4B_SIG (device const half2 *, device const uint4 *, device const bfloat2 *, device float *, constant VerifyParams &, uint, uint, uint, uint)
+#define H4B(NB)                                                                                     \
+    template [[host_name("gemv_h4b" #NB "_store")]] kernel void gemv_h4b_k<NB, 0> H4B_SIG;          \
+    template [[host_name("gemv_h4b" #NB "_add")]] kernel void gemv_h4b_k<NB, 1> H4B_SIG;            \
+    template [[host_name("gemv_h4b" #NB "_swiglu")]] kernel void gemv_h4b_k<NB, 2> H4B_SIG;
+H4B(3)
+H4B(4)
+H4B(5)

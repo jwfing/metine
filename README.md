@@ -39,47 +39,53 @@ mINF optimizes two model families instead of providing a general model runtime. 
 
 Qwen also supports the IQ3_S file from [`ISTA-DASLab/Qwen3.8-27B-GSQ-RCO-GGUF`](https://huggingface.co/ISTA-DASLab/Qwen3.8-27B-GSQ-RCO-GGUF). Add [`mlx-community/Qwen3.8-27B-MTP-4bit`](https://huggingface.co/mlx-community/Qwen3.8-27B-MTP-4bit) during conversion to enable MTP speculative decoding.
 
-Inkling can use the DSpark Q8_0 draft from [`unsloth/Inkling-2-Mini-GGUF`](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF) for greedy speculative decoding. See the [Inkling model guide](docs/inkling.md) and the [Qwen model guide](docs/qwen.md) for weight layouts and engine details.
+Inkling can use the DSpark Q8_0 draft from [`unsloth/Inkling-2-Mini-GGUF`](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF) for speculative decoding (`--dspark`). See the [Inkling model guide](docs/inkling.md) and the [Qwen model guide](docs/qwen.md) for weight layouts and engine details.
 
 ## Benchmarks
 
-The following end-to-end results come from a Mac mini with an Apple M5 Pro, a 16-core GPU, and 48 GB of unified memory. One client used each engine's OpenAI-compatible streaming API with `temperature=0` and 256 output tokens. The mINF Inkling DSpark result comes from `minf run`. The short prompt asks why ice floats. The long prompt contains about 3,300 to 3,500 input tokens. Decode rates are the average of two runs. The comparison uses ollama 0.40.17 and oMLX 0.8.3.
+The following results come from a Mac mini with an Apple M5 Pro, a 16-core GPU, and 48 GB of unified memory, measured on November 29, 2026 with [NVIDIA AIPerf](https://github.com/ai-dynamo/aiperf) 0.14.0. One client sends streaming requests to each engine's OpenAI-compatible API at concurrency 1. Prompts come from AIPerf's synthetic coding corpus, and every output runs to its full length (`ignore_eos`). Requests use each model's recommended sampling settings (temperature 1.0) with thinking off. Each cell is 3 trials of 3 requests. The comparison uses ollama 0.40.17 and oMLX 0.8.3.
 
-Higher decode throughput is better. Lower time to first token is better.
-
-### Inkling 2 Mini
-
-Measured on November 27, 2026.
-
-<p align="center">
-  <img src="docs/media/benchmark-inkling.svg" alt="Inkling 2 Mini benchmark. mINF reaches 51.2 tokens per second on the short prompt, 52.0 on the long prompt, and 3.2 seconds time to first token.">
-</p>
-
-| Engine | Short decode | Long decode | Long TTFT |
-| --- | ---: | ---: | ---: |
-| **mINF** | **51.2 tok/s** | **52.0 tok/s** | **3.2 s** |
-| ollama | 24.4 tok/s | 42.0 tok/s | 6.9 s |
-| oMLX | 33.0 tok/s | 35.0 tok/s | 3.4 s |
-
-mINF uses its plain decode path for the short prompt and DSpark with draft length 2 for the long prompt. The mINF weights contain Q8_0 dense matrices and native expert bytes. ollama uses NVFP4 weights, and oMLX uses BF16 dense weights with native experts.
+Higher decode throughput is better. Lower time to first token (TTFT) and request latency are better.
 
 ### Qwen3.8-27B
 
-Measured on November 28, 2026.
-
 <p align="center">
-  <img src="docs/media/benchmark-qwen.svg" alt="Qwen3.8-27B benchmark. mINF reaches 29.2 tokens per second on the short prompt, 31.5 on the long prompt, and 8.3 seconds time to first token.">
+  <img src="docs/media/benchmark-qwen.svg" alt="Qwen3.8-27B AIPerf benchmark. mINF decodes 37.2, 34.9, 33.9 and 31.3 tokens per second at 1K, 4K, 16K and 32K input tokens, against 35.2, 34.6, 33.4 and 34.4 for ollama, and has the lower time to first token at every length.">
 </p>
 
-| Engine | Short decode | Long decode | Long TTFT |
-| --- | ---: | ---: | ---: |
-| **mINF** | 29.2 tok/s | 31.5 tok/s | **8.3 s** |
-| ollama | **34.7 tok/s** | **36.4 tok/s** | 9.8 s |
-| oMLX | 29.6 tok/s | 27.8 tok/s | 9.5 s |
+| Input × output tokens | Engine | TTFT | Decode | Request latency |
+| --- | --- | ---: | ---: | ---: |
+| 1024 × 256 | **mINF** | **2.61 s** | **37.2 tok/s** | **9.5 s** |
+| | ollama | 2.75 s | 35.2 tok/s | 10.0 s |
+| 4096 × 512 | **mINF** | **9.49 s** | **34.9 tok/s** | **24.1 s** |
+| | ollama | 10.61 s | 34.6 tok/s | 25.4 s |
+| 16384 × 1024 | **mINF** | **39.97 s** | **33.9 tok/s** | **70.1 s** |
+| | ollama | 44.42 s | 33.4 tok/s | 75.2 s |
+| 32768 × 1024 | **mINF** | **86.89 s** | 31.3 tok/s | **119.7 s** |
+| | ollama | 95.56 s | **34.4 tok/s** | 124.2 s |
 
-All three Qwen rows use MTP speculative decoding with adaptive draft lengths. mINF and oMLX use the same MLX 4-bit model and MTP head. ollama uses NVFP4 weights.
+Both engines use MTP speculative sampling with adaptive draft lengths. mINF uses the MLX 4-bit model and MTP head, and ollama uses NVFP4 weights. Speculative decode rates vary between trials by about ±1–5 tok/s.
 
-The engines use different weight formats and chat templates, so these numbers compare speed, not output quality. Results vary with the prompt and speculative acceptance rate. See the [benchmark method, raw runs, and caveats](docs/performance.md) and the [regression benchmark](bench/regression.md).
+### Inkling 2 Mini
+
+<p align="center">
+  <img src="docs/media/benchmark-inkling.svg" alt="Inkling 2 Mini AIPerf benchmark. mINF decodes 48.2, 46.6, 43.3 and 39.4 tokens per second at 1K, 4K, 16K and 32K input tokens, against 33.0, 33.1, 31.7 and 29.0 for oMLX, and has the lower time to first token at every length.">
+</p>
+
+| Input × output tokens | Engine | TTFT | Decode | Request latency |
+| --- | --- | ---: | ---: | ---: |
+| 1024 × 256 | **mINF** | **1.11 s** | **48.2 tok/s** | **6.4 s** |
+| | oMLX | 1.17 s | 33.0 tok/s | 8.9 s |
+| 4096 × 512 | **mINF** | **4.21 s** | **46.6 tok/s** | **15.2 s** |
+| | oMLX | 4.34 s | 33.1 tok/s | 19.8 s |
+| 16384 × 1024 | **mINF** | **17.13 s** | **43.3 tok/s** | **40.7 s** |
+| | oMLX | 17.42 s | 31.7 tok/s | 49.7 s |
+| 32768 × 1024 | **mINF** | **36.48 s** | **39.4 tok/s** | **62.4 s** |
+| | oMLX | 37.00 s | 29.0 tok/s | 72.4 s |
+
+mINF decodes Inkling one token per step. oMLX uses its MTP draft. The mINF weights contain Q8_0 dense matrices and native expert bytes, and oMLX uses BF16 dense weights with native experts. ollama is not included for Inkling.
+
+The engines use different weight formats and chat templates, so these numbers compare speed, not output quality. See the [AIPerf method and full results](bench/aiperf.md), the [performance notes](docs/performance.md), and the [regression benchmark](bench/regression.md).
 
 ## Build from source
 

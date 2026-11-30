@@ -115,7 +115,7 @@ Performance (`minf bench -m <inkling_mtw> -p 2 -n 128`): 49–50 tok/s, 3.758 GB
 | Dense projections | `ink_q8_gv` (Q8_0 GEMV, 4 rows × 8 tokens per SIMD group) | `ink_norm_b` → `ink_to_half` → `ink_q8_m2d`: `matmul2d`, 128 tokens × 64 rows per threadgroup, Q8_0 decoded to half in threadgroup memory, fp32 accumulation |
 | Message gates | `ink_ctrl_down` / `ink_ctrl_apply` | `ink_ctrl_prep` → `ink_gemm_nt` (fp32 simdgroup matrix) → `ink_ctrl_mix` |
 | Routing | `moe_route` | `ink_norm_b` → `ink_gemm_nt` → `moe_topk_b` |
-| Attention | `ink_attn_bs` (per token) | `ink_attn_b`: one query head × 32 tokens, 32 keys per step, QKᵀ and PV with `matmul2d` (Q fp32; K, V, P fp16), relative bias from an 8×8 simdgroup band G = R·Rel over a zero-padded `rel_pad` |
+| Attention | `ink_attn_bs` (per token) | `ink_attn_b`: one query head × 32 tokens, 32 keys per step, QKᵀ and PV with `matmul2d` (Q staged as fp16 in threadgroup memory; K, V, P fp16), relative bias from an 8×8 simdgroup band G = R·Rel over a zero-padded `rel_pad` |
 | Experts | `moe_gate_up_g` / `moe_down_g` (grouped GEMV, each expert's weights read once) | `moe_group` → `moe_gather_half` → `moe_gate_up_mm` / `moe_down_mm` |
 | Convolution and residual | `ink_res_par` (one thread per token × channel) + `ink_res_hist`; K/V convolution history via `ink_attn_hist_b` | same |
 

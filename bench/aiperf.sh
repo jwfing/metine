@@ -16,11 +16,11 @@ case $MODEL in
   qwen)
     MINF_MODEL=qwen; MINF_DIR=models/qwen3.8-27b-mtw; OLLAMA_MODEL=qwen3.8:27b; OMLX_MODEL=qwen3.8-27b
     TOKENIZER=$ROOT/models/mlx-community__Qwen3.8-27B-4bit
-    SAMPLING='"temperature":1.0,"top_p":0.95,"top_k":20' ;;
+    SAMPLING='"temperature":1.0,"top_p":0.95,"top_k":20,"presence_penalty":0' ;;
   inkling)
     MINF_MODEL=inkling; MINF_DIR=models/inkling-2-mini-mtw; OLLAMA_MODEL=inkling-2-mini; OMLX_MODEL=inkling-2-mini
     TOKENIZER=$ROOT/models/thinkingmachines__Inkling-2-Mini
-    SAMPLING='"temperature":1.0' ;;
+    SAMPLING='"temperature":1.0,"presence_penalty":0' ;;
   *) echo "usage: $0 <qwen|inkling> <minf|ollama|omlx>..."; exit 1 ;;
 esac
 EXTRA="{$SAMPLING,\"reasoning_effort\":\"none\",\"ignore_eos\":true,\"stream_options\":{\"include_usage\":true}}"

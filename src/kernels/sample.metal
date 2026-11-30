@@ -129,3 +129,59 @@ kernel void conf_final(device const float2 *lse [[buffer(0)]], device const floa
     }
     conf[p.slot] = exp(logits[tokens[p.slot]] - M) / S;
 }
+
+struct DraftParams {
+    uint groups, k, slot;
+    float temperature, top_p, min_p;
+};
+
+// Merges per-group top-k lists (at most 128 groups), applies temperature, top_p and min_p, samples with unif[slot] and records q.
+kernel void sample_draft(device const float2 *part [[buffer(0)]], device uint *tokens [[buffer(1)]], device const float *unif [[buffer(2)]],
+                         device float2 *qdist [[buffer(3)]], constant DraftParams &p [[buffer(4)]], uint lane [[thread_index_in_simdgroup]]) {
+    uint ptr[4] = {0, 0, 0, 0};
+    float cv[KMAX];
+    uint ci[KMAX];
+    for (uint j = 0; j < p.k; j++) {
+        float bv = -INFINITY;
+        uint bi = 0xFFFFFFFFu, bs = 0;
+        for (uint s = 0; s < 4; s++) {
+            const uint g = lane + 32 * s;
+            if (g >= p.groups || ptr[s] >= p.k) continue;
+            const float2 c = part[g * p.k + ptr[s]];
+            const uint id = as_type<uint>(c.y);
+            if (better(c.x, id, bv, bi)) bv = c.x, bi = id, bs = s;
+        }
+        const float mv = simd_max(bv);
+        const uint mi = simd_min(bv == mv ? bi : 0xFFFFFFFFu);
+        if (bv == mv && bi == mi && mi != 0xFFFFFFFFu) ptr[bs]++;
+        cv[j] = mv, ci[j] = mi;
+    }
+    if (lane != 0) return;
+    float pr[KMAX], sum = 0;
+    for (uint j = 0; j < p.k; j++) sum += pr[j] = ci[j] == 0xFFFFFFFFu ? 0.0f : exp((cv[j] - cv[0]) / p.temperature);
+    uint keep = p.k;
+    float cum = 0;
+    for (uint j = 0; j < p.k; j++) {
+        const float q = pr[j] / sum;
+        if (q == 0 || (j > 0 && q < p.min_p * pr[0] / sum)) {
+            keep = j;
+            break;
+        }
+        cum += q;
+        if (p.top_p < 1.0f && cum >= p.top_p) {
+            keep = j + 1;
+            break;
+        }
+    }
+    float norm = 0;
+    for (uint j = 0; j < keep; j++) norm += pr[j];
+    for (uint j = 0; j < KMAX; j++) qdist[p.slot * KMAX + j] = j < keep ? float2(pr[j] / norm, as_type<float>(ci[j])) : float2(0.0f, as_type<float>(0xFFFFFFFFu));
+    const float u = unif[p.slot] * norm;
+    float acc = 0;
+    uint pick = keep - 1;
+    for (uint j = 0; j + 1 < keep; j++) {
+        acc += pr[j];
+        pick = u < acc ? min(pick, j) : pick;
+    }
+    tokens[p.slot] = ci[pick];
+}

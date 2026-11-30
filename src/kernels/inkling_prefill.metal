@@ -351,14 +351,19 @@ kernel void ink_attn_b(device float *q [[buffer(0)]], device const float *r [[bu
     using ext = dextents<int32_t, 2>;
     constexpr uint BQ = kAttnBQ, RT = BQ / 32, TPR = 128 / BQ, CPT = 32 / TPR;
     threadgroup float ss[BQ * 33], gb[BQ * 40], ms[BQ], ls[BQ], cs[BQ];
-    threadgroup half ps[BQ * 40];
+    threadgroup half ps[BQ * 40], qh[BQ * 128];
     const uint h = tg.x, t0 = tg.y * BQ, kvh = h / 3, n = min(BQ, p.T - t0), pos_lo = p.pos0 + t0, pos_hi = pos_lo + n - 1;
     const uint k_lo = (p.full || pos_lo + 1 <= p.window ? 0 : pos_lo + 1 - p.window) / 32 * 32;
     simdgroup_float8x8 rq[RT][2], x;
     for (uint a = 0; a < RT; a++)
         for (uint k = 0; k < p.d_rel / 8; k++) simdgroup_load(rq[a][k], r + ((ulong)(t0 + (sg * RT + a) * 8) * p.hq + h) * p.d_rel + k * 8, p.hq * p.d_rel);
     if (tid < BQ) ms[tid] = tid < n ? proj[(ulong)(t0 + tid) * p.in_tok + p.off_sink + h] : 0.0f, ls[tid] = 1.0f;
-    tensor<device float, ext, tensor_inline> Q(q + h * 128, ext(128, int(t0 + BQ)), array<int, 2>{1, int(p.hq * 128)});
+    for (uint i = tid; i < BQ * 32; i += 128) {
+        const uint row = i / 32, c4 = i % 32;
+        ((threadgroup half4 *)qh)[i] = row < n ? half4(((device const float4 *)(q + ((ulong)(t0 + row) * p.hq + h) * 128))[c4]) : half4(0);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    tensor<threadgroup half, ext, tensor_inline> Q(qh, ext(128, int(BQ)), array<int, 2>{1, 128});
     tensor<device half, ext, tensor_inline> K(kcache + (ulong)kvh * p.cap * 128, ext(128, int(p.cap)), array<int, 2>{1, 128});
     tensor<device half, ext, tensor_inline> V(vcache + (ulong)kvh * p.cap * 128, ext(128, int(p.cap)), array<int, 2>{1, 128});
     tensor<threadgroup half, ext, tensor_inline> P(ps, ext(32, int(BQ)), array<int, 2>{1, 40});
@@ -366,7 +371,7 @@ kernel void ink_attn_b(device float *q [[buffer(0)]], device const float *r [[bu
     constexpr auto d2 = matmul2d_descriptor(BQ, 128, 32, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
     matmul2d<d1, execution_simdgroups<4>> op1;
     matmul2d<d2, execution_simdgroups<4>> op2;
-    auto qa = Q.slice(0, t0);
+    auto qa = Q.slice(0, 0);
     auto v0 = V.slice(0, 0);
     auto o = op2.template get_destination_cooperative_tensor<decltype(P), decltype(v0), float>();
 #pragma unroll

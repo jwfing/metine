@@ -4,6 +4,7 @@
 #include "sampler.h"
 
 #include <functional>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -54,10 +55,13 @@ struct QwenGpu {
     const std::vector<int32_t> &verify(const int32_t *toks, uint32_t nb);
     struct SpecResult {
         std::vector<int32_t> emitted, drafts;
+        std::vector<std::vector<Candidate>> q;
     };
     const SpecResult &spec_step(const std::vector<int32_t> &in, uint32_t kmax);
     const SpecResult &spec_commit(const std::vector<int32_t> &emitted, uint32_t kmax);
     void mark_seen(int32_t token);
+    bool set_draft_sampling(const SamplerParams *sp);
+    void note_acceptance(uint32_t accepted, uint32_t drafted);
     void reset();
     void warmup();
     void prefill(const int32_t *toks, uint32_t n, const int32_t *next);
@@ -72,6 +76,12 @@ private:
     std::vector<int32_t> greedy_out;
     SpecResult spec;
     uint32_t chain_s0 = 0, chain_p0 = 0;
+    bool draft_sample = false;
+    SamplerParams draft_params;
+    std::mt19937_64 draft_rng;
+    float acc_s = 0.0f, acc_f = 0.0f;
+    GpuBuf unif, qdist;
+    void fill_uniforms();
     void adapt_drafts(uint32_t n, uint32_t kmax);
     void encode_embed(uint32_t slot, uint64_t out);
     void state_segments(bool with_mtp, uint32_t n, const std::function<void(uint8_t *, uint64_t)> &f);

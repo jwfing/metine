@@ -303,6 +303,8 @@ int cmd_run(int argc, char **argv) {
         }
     };
     std::vector<int32_t> out, pending, spec_in;
+    std::vector<std::vector<Candidate>> spec_q;
+    if (spec_k && !spec_fast) model.set_draft_sampling(&sp);
     size_t spec_steps = 0;
     std::string shown;
     out.reserve(n_max);
@@ -325,13 +327,17 @@ int cmd_run(int argc, char **argv) {
                     r = &model.spec_commit(sampler.speculate(model.forward(last), V, {last}), (uint32_t)spec_k);
                 else if (spec_fast)
                     r = &model.spec_step(spec_in, (uint32_t)spec_k);
-                else
-                    r = &model.spec_commit(sampler.speculate(model.forward_batch(spec_in.data(), (uint32_t)spec_in.size()), V, spec_in),
-                                           (uint32_t)spec_k);
+                else {
+                    const std::vector<int32_t> emitted = sampler.speculate(model.forward_batch(spec_in.data(), (uint32_t)spec_in.size()), V, spec_in,
+                                                                           spec_q.empty() ? nullptr : &spec_q);
+                    model.note_acceptance((uint32_t)emitted.size() - 1, (uint32_t)spec_in.size() - 1);
+                    r = &model.spec_commit(emitted, (uint32_t)spec_k);
+                }
                 spec_steps += !spec_in.empty();
                 pending = r->emitted;
                 spec_in.assign(1, r->emitted.back());
                 spec_in.insert(spec_in.end(), r->drafts.begin(), r->drafts.end());
+                spec_q = r->q;
                 std::reverse(pending.begin(), pending.end());
             }
             id = pending.back();

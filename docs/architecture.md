@@ -115,7 +115,7 @@ The converter dispatches on `model_type` (`qwen3_5` or `inkling2_loop`). For GGU
 - **Qwen top-k ≤ 32** (`minf run`): the GPU returns top-k candidates and the CPU finishes the distribution.
 - **Otherwise**: the CPU samples from the full logits. With top_k 0 and top_p 1 (Inkling's defaults) it skips sorting: one pass over the vocabulary in id order, min_p as a logit threshold. The distribution is the same as the sorted path (`tests/check_sampler.py`); a given seed draws different tokens. With top_k ≤ 1024 a partial sort keeps the top k. With a larger top_k (or 0) and top_p < 1, `nth_element` selects the top-k set, the softmax sum runs over it once, and only the prefix that top_p and min_p can keep is sorted, growing 64 → 512 → … until the cut is inside it. MTP speculative sampling uses the same paths per verified position (8 positions with top_k 0: 131 → 6 ms).
 - **CPU order** (HF / vLLM style): penalties, temperature, top-k, top-p on the renormalized distribution, min-p relative to the top probability. Penalties apply only to generated tokens, not to the prompt.
-- **Speculative sampling.** `Sampler::speculate` implements the standard accept / resample rule for Qwen MTP when sampling is not greedy (`minf run`). MTP draft confidence comes from `lse_partial` / `conf_final`.
+- **Speculative sampling.** When sampling, Qwen MTP drafts are sampled on the GPU (`sample_draft`, top_k ≤ 32), which records the draft distribution q. `Sampler::speculate` accepts each draft with probability min(1, p/q) and resamples from max(p − q, 0) on rejection (`minf run` and `minf serve`). Greedy MTP draft confidence comes from `lse_partial` / `conf_final`.
 
 ## Prompt cache
 

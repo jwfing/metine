@@ -122,7 +122,8 @@ int32_t Sampler::sample(const std::vector<float> &logits) {
     return id;
 }
 
-std::vector<int32_t> Sampler::speculate(const float *logits, size_t vocab, const std::vector<int32_t> &in) {
+std::vector<int32_t> Sampler::speculate(const float *logits, size_t vocab, const std::vector<int32_t> &in, const std::vector<std::vector<Candidate>> *q) {
+    if (q && q->size() + 1 != in.size()) MINF_FAIL("sampler: %zu draft distributions for %zu drafts", q->size(), in.size() - 1);
     std::vector<int32_t> out;
     std::uniform_real_distribution<double> uni(0.0, 1.0);
     for (size_t b = 0; b < in.size(); b++) {
@@ -134,18 +135,29 @@ std::vector<int32_t> Sampler::speculate(const float *logits, size_t vocab, const
             return out;
         }
         const int32_t draft = in[b + 1];
+        const std::vector<Candidate> one{{draft, 1.0f}}, &qd = q ? (*q)[b] : one;
+        auto qprob = [&](int32_t id) {
+            for (const Candidate &c : qd)
+                if (c.id == id) return (double)c.p;
+            return 0.0;
+        };
         double pd = 0;
         for (const Candidate &c : d)
             if (c.id == draft) pd = c.p;
-        if (uni(rng) < pd) {
+        if (qprob(draft) <= 0) MINF_FAIL("sampler: draft %d has probability 0 in its own draft distribution", draft);
+        if (uni(rng) * qprob(draft) < pd) {
             out.push_back(draft);
             seen.push_back(draft);
             continue;
         }
         std::vector<Candidate> rest;
-        for (const Candidate &c : d)
-            if (c.id != draft) rest.push_back({c.id, (float)(c.p / (1.0 - pd))});
-        out.push_back(pick(rest, uni(rng)));
+        double sum = 0;
+        for (const Candidate &c : d) {
+            const double w = c.p - qprob(c.id);
+            if (w > 0) rest.push_back({c.id, (float)w}), sum += w;
+        }
+        for (Candidate &c : rest) c.p = (float)(c.p / sum);
+        out.push_back(pick(rest.empty() ? d : rest, uni(rng)));
         seen.push_back(out.back());
         return out;
     }

@@ -1,27 +1,44 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1000" height="430" viewBox="0 0 1000 430" role="img" aria-labelledby="title desc">
-  <title id="title">Inkling 2 Mini end-to-end benchmark</title>
-  <desc id="desc">Grouped bars compare short and long decode throughput and long-prompt time to first token for mINF, ollama, and oMLX.</desc>
+  <title id="title">Inkling 2 Mini AIPerf benchmark</title>
+  <desc id="desc">Grouped bars compare decode throughput and time to first token for mINF and oMLX at four input and output lengths.</desc>
   <style>
-    text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;fill:#24292f}.title{font-size:20px;font-weight:600}.label{font-size:14px}.value{font-size:13px;font-weight:600;text-anchor:middle}.tick{font-size:12px;fill:#57606a;text-anchor:end}.axis{stroke:#8c959f}.grid{stroke:#d8dee4}.minf{fill:#2da44e}.ollama{fill:#57606a}.omlx{fill:#8250df}
+    text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;fill:#24292f}.title{font-size:20px;font-weight:600}.label{font-size:14px}.value{font-size:12px;font-weight:600;text-anchor:middle}.tick{font-size:12px;fill:#57606a;text-anchor:end}.axis{stroke:#8c959f}.grid{stroke:#d8dee4}.minf{fill:#2da44e}.omlx{fill:#8250df}
     @media(prefers-color-scheme:dark){text{fill:#e6edf3}.tick{fill:#8c959f}.axis{stroke:#6e7681}.grid{stroke:#30363d}.ollama{fill:#8c959f}}
   </style>
   <text class="title" x="60" y="35">Decode throughput</text>
   <text class="label" x="60" y="58">tokens per second · higher is better</text>
-  <path class="grid" d="M60 315H520M60 225H520M60 135H520M60 45H520"/>
-  <path class="axis" d="M60 45V315H520" fill="none"/>
-  <g class="tick"><text x="52" y="319">0</text><text x="52" y="229">20</text><text x="52" y="139">40</text><text x="52" y="49">60</text></g>
-  <rect class="minf" x="90" y="84.6" width="48" height="230.4" rx="3"/><rect class="ollama" x="148" y="205.2" width="48" height="109.8" rx="3"/><rect class="omlx" x="206" y="166.5" width="48" height="148.5" rx="3"/>
-  <g class="value"><text x="114" y="78">51.2</text><text x="172" y="199">24.4</text><text x="230" y="160">33.0</text></g>
-  <text class="label" x="172" y="340" text-anchor="middle">Short prompt</text>
-  <rect class="minf" x="326" y="81" width="48" height="234" rx="3"/><rect class="ollama" x="384" y="126" width="48" height="189" rx="3"/><rect class="omlx" x="442" y="157.5" width="48" height="157.5" rx="3"/>
-  <g class="value"><text x="350" y="74">52.0</text><text x="408" y="119">42.0</text><text x="466" y="151">35.0</text></g>
-  <text class="label" x="408" y="340" text-anchor="middle">Long prompt</text>
-  <text class="title" x="590" y="35">Time to first token</text>
-  <text class="label" x="590" y="58">seconds · lower is better</text>
-  <path class="grid" d="M590 315H950M590 251H950M590 187H950M590 123H950M590 59H950"/>
-  <path class="axis" d="M590 59V315H950" fill="none"/>
-  <g class="tick"><text x="582" y="319">0</text><text x="582" y="255">2</text><text x="582" y="191">4</text><text x="582" y="127">6</text><text x="582" y="63">8</text></g>
-  <rect class="minf" x="650" y="212.6" width="64" height="102.4" rx="3"/><rect class="ollama" x="740" y="94.2" width="64" height="220.8" rx="3"/><rect class="omlx" x="830" y="206.2" width="64" height="108.8" rx="3"/>
-  <g class="value"><text x="682" y="206">3.2</text><text x="772" y="88">6.9</text><text x="862" y="200">3.4</text></g>
-  <g class="label"><rect class="minf" x="305" y="390" width="14" height="14" rx="2"/><text x="326" y="402">mINF</text><rect class="ollama" x="415" y="390" width="14" height="14" rx="2"/><text x="436" y="402">ollama</text><rect class="omlx" x="545" y="390" width="14" height="14" rx="2"/><text x="566" y="402">oMLX</text></g>
+  <path class="grid" d="M60 315H500M60 256.25H500M60 197.5H500M60 138.75H500M60 80H500"/>
+  <path class="axis" d="M60 80V315H500" fill="none"/>
+  <g class="tick"><text x="52" y="319">0</text><text x="52" y="260.25">15</text><text x="52" y="201.5">30</text><text x="52" y="142.75">45</text><text x="52" y="84">60</text></g>
+  <rect class="minf" x="77" y="126.2" width="36" height="188.8" rx="3"/><rect class="omlx" x="117" y="185.8" width="36" height="129.2" rx="3"/>
+  <g class="value"><text x="95" y="120.2">48.2</text><text x="135" y="179.8">33.0</text></g>
+  <text class="label" x="115" y="340" text-anchor="middle">1K × 256</text>
+  <rect class="minf" x="187" y="132.5" width="36" height="182.5" rx="3"/><rect class="omlx" x="227" y="185.4" width="36" height="129.6" rx="3"/>
+  <g class="value"><text x="205" y="126.5">46.6</text><text x="245" y="179.4">33.1</text></g>
+  <text class="label" x="225" y="340" text-anchor="middle">4K × 512</text>
+  <rect class="minf" x="297" y="145.4" width="36" height="169.6" rx="3"/><rect class="omlx" x="337" y="190.8" width="36" height="124.2" rx="3"/>
+  <g class="value"><text x="315" y="139.4">43.3</text><text x="355" y="184.8">31.7</text></g>
+  <text class="label" x="335" y="340" text-anchor="middle">16K × 1K</text>
+  <rect class="minf" x="407" y="160.7" width="36" height="154.3" rx="3"/><rect class="omlx" x="447" y="201.4" width="36" height="113.6" rx="3"/>
+  <g class="value"><text x="425" y="154.7">39.4</text><text x="465" y="195.4">29.0</text></g>
+  <text class="label" x="445" y="340" text-anchor="middle">32K × 1K</text>
+  <text class="title" x="580" y="35">Time to first token</text>
+  <text class="label" x="580" y="58">seconds · lower is better</text>
+  <path class="grid" d="M580 315H960M580 256.25H960M580 197.5H960M580 138.75H960M580 80H960"/>
+  <path class="axis" d="M580 80V315H960" fill="none"/>
+  <g class="tick"><text x="572" y="319">0</text><text x="572" y="260.25">10</text><text x="572" y="201.5">20</text><text x="572" y="142.75">30</text><text x="572" y="84">40</text></g>
+  <rect class="minf" x="594" y="308.5" width="31.5" height="6.5" rx="3"/><rect class="omlx" x="629.5" y="308.1" width="31.5" height="6.9" rx="3"/>
+  <g class="value"><text x="609.75" y="302.5">1.1</text><text x="645.25" y="302.1">1.2</text></g>
+  <text class="label" x="627.5" y="340" text-anchor="middle">1K × 256</text>
+  <rect class="minf" x="689" y="290.3" width="31.5" height="24.7" rx="3"/><rect class="omlx" x="724.5" y="289.5" width="31.5" height="25.5" rx="3"/>
+  <g class="value"><text x="704.75" y="284.3">4.2</text><text x="740.25" y="283.5">4.3</text></g>
+  <text class="label" x="722.5" y="340" text-anchor="middle">4K × 512</text>
+  <rect class="minf" x="784" y="214.4" width="31.5" height="100.6" rx="3"/><rect class="omlx" x="819.5" y="212.7" width="31.5" height="102.3" rx="3"/>
+  <g class="value"><text x="799.75" y="208.4">17.1</text><text x="835.25" y="206.7">17.4</text></g>
+  <text class="label" x="817.5" y="340" text-anchor="middle">16K × 1K</text>
+  <rect class="minf" x="879" y="100.7" width="31.5" height="214.3" rx="3"/><rect class="omlx" x="914.5" y="97.6" width="31.5" height="217.4" rx="3"/>
+  <g class="value"><text x="894.75" y="94.7">36</text><text x="930.25" y="91.6">37</text></g>
+  <text class="label" x="912.5" y="340" text-anchor="middle">32K × 1K</text>
+  <text class="label" x="500" y="368" text-anchor="middle">input × output tokens</text>
+  <g class="label"><rect class="minf" x="370" y="390" width="14" height="14" rx="2"/><text x="391" y="402">mINF</text><rect class="omlx" x="500" y="390" width="14" height="14" rx="2"/><text x="521" y="402">oMLX</text></g>
 </svg>

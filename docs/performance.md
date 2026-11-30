@@ -67,6 +67,8 @@ MLX varied between sessions by about 4% in decode and 8% in pp2048, so the maxim
 
 ## End-to-end comparison with oMLX and ollama
 
+The current serving comparison (AIPerf, coding prompts up to 32K input tokens, sampling) is in [bench/aiperf.md](../bench/aiperf.md). The tables below are an earlier single-client greedy comparison.
+
 ### Method
 
 - One client for all engines: streaming OpenAI-compatible `/v1/chat/completions`, `temperature=0`, `seed=42`, `max_tokens=256`. Only one engine runs at a time.
@@ -99,7 +101,7 @@ MLX varied between sessions by about 4% in decode and 8% in pp2048, so the maxim
 | oMLX (MTP) | dense bf16 + native experts, 19 GB | 33.0 | 35.0 | 3.4 |
 | ollama (MTP) | nvfp4, 20.2 GB | 24.4 | 42.0 | 6.9 |
 
-Averages of 2 runs. ² Measured with `minf run --temp 0 -n 256 --dspark ... --spec 2` from log timing; the server does not run DSpark.
+Averages of 2 runs. ² Measured with `minf run --temp 0 -n 256 --dspark ... --spec 2` from log timing.
 
 - mINF is fastest on every column: 1.55× oMLX and 2.1× ollama on the short prompt without speculation, and 1.24× ollama and 1.49× oMLX on the long prompt with DSpark.
 - On the short prompt DSpark yields 1.88 tokens per step, which is slower than plain decode.

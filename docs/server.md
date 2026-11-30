@@ -101,6 +101,8 @@ The prompt, minus its last token, is batch-prefilled (after restoring a cached p
 
 With `--dspark`, Inkling greedy requests without penalties compare drafts with the GPU argmax, and all other requests use CPU speculative sampling over the verified rows; the log reports tokens per round. Without it Inkling decodes one token per step.
 
+Qwen sampling requests use MTP speculative sampling with sampled drafts ([qwen.md](qwen.md#sampling-mode)); the log line `serve: mtp N verify rounds, D drafts and T tokens per round` reports the average draft length and tokens per verify round.
+
 ## Errors
 
 Errors during request parsing and validation return HTTP 400 with `{"error":{"message":...,"type":"invalid_request_error"}}`, and the server keeps running. These include:

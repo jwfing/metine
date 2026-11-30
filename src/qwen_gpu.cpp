@@ -15,10 +15,10 @@ const uint32_t kChunk = 256;
 const uint32_t kTopGroups = 128;
 const uint32_t kTopMax = 32;
 const uint32_t kMaxSteps = 256;
-const uint32_t kMaxBatch = 8, kVerifyMin = 4;
+const uint32_t kMaxBatch = 8, kHalfGemvMax = 5;
 const float kDraftExtend = 0.7f, kDraftMs = 3.45f;
 // Attention cost per 1024 context tokens: one decode token, one batched verify (matmul2d path), one MTP draft step.
-const float kAttnMsPerK = 0.53f, kVerifyAttnMsPerK = 0.9f, kMtpAttnMsPerK = 0.035f;
+const float kAttnMsPerK = 0.31f, kVerifyAttnMsPerK = 0.5f, kMtpAttnMsPerK = 0.02f;
 const uint32_t kPrefillMax = 1024;
 
 struct QuantParams {
@@ -67,6 +67,13 @@ struct SampleParams {
     uint32_t vocab, k, groups, slot;
     float presence, repetition;
 };
+
+struct DraftParams {
+    uint32_t groups, k, slot;
+    float temperature, top_p, min_p;
+};
+
+const float kAcceptPrior = 0.7f, kAcceptDecay = 0.95f;
 
 }
 
@@ -204,6 +211,8 @@ QwenGpu::QwenGpu(const std::string &dir, uint32_t max_ctx_)
     top = gpu.alloc_buffer(B * kTopGroups * kTopMax * 8);
     lse = gpu.alloc_buffer(kTopGroups * 8);
     conf = gpu.alloc_buffer((uint64_t)kMaxSteps * 4);
+    unif = gpu.alloc_buffer((uint64_t)kMaxSteps * 4);
+    qdist = gpu.alloc_buffer((uint64_t)kMaxSteps * kTopMax * 8);
     if (has_mtp) {
         e = gpu.alloc_buffer(std::max<uint64_t>(B, S) * H * 4);
         cat = gpu.alloc_buffer(std::max<uint64_t>(B, S) * 2 * H * 4);
@@ -289,14 +298,20 @@ void QwenGpu::encode_embed(uint32_t slot, uint64_t out) {
 void QwenGpu::gemv_batch(const char *mode, const QMat &m, uint64_t in, uint64_t out, const Tensor *norm, uint32_t nb) {
     if (nb == 1) return gemv(mode, m, in, out, norm);
     if (!m.sb) MINF_FAIL("qwen gpu: batched forward needs the MLX 4-bit model (%s is %s)", m.w->name.c_str(), m.type.c_str());
-    if (tensor && nb >= kVerifyMin) {
+    const bool swiglu = !strcmp(mode, "swiglu_norm"), half_gemv = nb >= 3 && nb <= kHalfGemvMax;
+    if (half_gemv || (tensor && nb > kHalfGemvMax)) {
         if (m.k % 64) MINF_FAIL("qwen gpu: batched forward needs k divisible by 64 (%s has %u)", m.w->name.c_str(), m.k);
-        const bool swiglu = !strcmp(mode, "swiglu_norm");
         RmsRowsParams rp{m.k, cfg.eps, norm != nullptr};
         gpu.dispatch("half_rows", nb, 1, 256, {in, norm ? gpu.addr(*norm) : in, pf_a.addr}, &rp, sizeof(rp));
         gpu.barrier();
         const uint64_t a = pf_a.addr;
         GemmParams vp{(int32_t)nb, (int32_t)m.rows, (int32_t)m.k, !strcmp(mode, "add")};
+        if (half_gemv) {
+            const std::string kn = "gemv_h4b" + std::to_string(nb) + (swiglu ? "_swiglu" : !strcmp(mode, "add") ? "_add" : "_store");
+            const uint32_t per = (swiglu ? 4 : 8) / (nb > 4 ? 2 : 1), rows = swiglu ? m.rows / 2 : m.rows;
+            gpu.dispatch(kn.c_str(), (rows + per - 1) / per, 1, 64, {a, gpu.addr(*m.w), gpu.addr(*m.sb), out}, &vp, sizeof(vp));
+            return;
+        }
         gpu.dispatch("verify_h4", (m.rows + 31) / 32, 1, 128, {a, gpu.addr(*m.w), gpu.addr(*m.sb), swiglu ? pf_ffn.addr : out}, &vp, sizeof(vp));
         if (!swiglu) return;
         gpu.barrier();
@@ -304,9 +319,9 @@ void QwenGpu::gemv_batch(const char *mode, const QMat &m, uint64_t in, uint64_t 
         gpu.dispatch("swiglu_rows", (n + 255) / 256, nb, 256, {pf_ffn.addr, out}, &n, sizeof(n));
         return;
     }
-    std::string kernel = "gemv_q4_batch" + std::to_string(nb) + "_" + (*mode ? mode : "store");
-    GemvParams p{!strcmp(mode, "swiglu_norm") ? m.rows / 2 : m.rows, m.k, cfg.eps};
-    uint32_t per_group = nb == 4 ? 4 : 8, groups = (p.rows + per_group - 1) / per_group;
+    std::string kernel = std::string(nb == 2 ? "gemv_q4b" : "gemv_q4_batch") + std::to_string(nb) + "_" + (*mode ? mode : "store");
+    GemvParams p{swiglu ? m.rows / 2 : m.rows, m.k, cfg.eps};
+    uint32_t per_group = nb == 2 && swiglu ? 4 : 8, groups = (p.rows + per_group - 1) / per_group;
     if (norm) gpu.dispatch(kernel.c_str(), groups, 1, 64, {gpu.addr(*m.w), gpu.addr(*m.sb), in, out, gpu.addr(*norm)}, &p, sizeof(p));
     else gpu.dispatch(kernel.c_str(), groups, 1, 64, {gpu.addr(*m.w), gpu.addr(*m.sb), in, out}, &p, sizeof(p));
 }
@@ -346,13 +361,11 @@ void QwenGpu::encode_layer(Layer &L, uint64_t xa, uint32_t p, uint32_t nb) {
                      {proj.addr, gpu.addr(*L.q_norm), gpu.addr(*L.k_norm), q.addr, L.kcache.addr, L.vcache.addr}, &pp, sizeof(pp));
         gpu.barrier();
         if (mm)
-            gpu.dispatch("attn_partial_mm", c.kv_heads, (p + nb - 1 + kChunk) / kChunk, 128, {q.addr, L.kcache.addr, L.vcache.addr, part.addr},
-                         &pp, sizeof(pp));
-        for (uint32_t b = 0; b < nb && !mm; b++) {
-            pp.pos = p + b;
-            gpu.dispatch("attn_partial", c.kv_heads, (p + b + kChunk) / kChunk, 128,
-                         {q.addr + b * qs, L.kcache.addr, L.vcache.addr, part.addr + b * ps}, &pp, sizeof(pp));
-        }
+            gpu.dispatch("attn_partial_mm", c.kv_heads, (p + nb - 1 + kChunk) / kChunk * ((nb * 6 + 15) / 16), 128,
+                         {q.addr, L.kcache.addr, L.vcache.addr, part.addr}, &pp, sizeof(pp));
+        if (!mm)
+            gpu.dispatch("attn_partial", c.kv_heads, (p + nb - 1 + kChunk) / kChunk * nb, 128, {q.addr, L.kcache.addr, L.vcache.addr, part.addr}, &pp,
+                         sizeof(pp));
         gpu.barrier();
         for (uint32_t b = 0; b < nb; b++) {
             AttnParams ap{(uint32_t)c.heads, (uint32_t)c.kv_heads, (uint32_t)c.rope_dims, p + b, max_ctx,
@@ -414,9 +427,15 @@ void QwenGpu::encode_mtp(uint32_t slot, uint32_t p, uint32_t nb, uint64_t src, c
     if (!draft) return;
     gemv("norm", lm_head, mtp_x.addr + (nb - 1) * H * 4, mtp_logits.addr, mtp_norm);
     gpu.barrier();
-    encode_top(mtp_logits.addr, 1, 0.0f, 1.0f);
     SampleParams sp{(uint32_t)cfg.vocab, 1, kTopGroups, slot + nb, 0.0f, 1.0f};
-    gpu.dispatch("argmax_final", 1, 1, 32, {top.addr, tokens.addr, scratch_seen.addr}, &sp, sizeof(sp));
+    if (draft_sample) {
+        encode_top(mtp_logits.addr, (uint32_t)draft_params.top_k, 0.0f, 1.0f);
+        const DraftParams dp{kTopGroups, (uint32_t)draft_params.top_k, slot + nb, draft_params.temperature, draft_params.top_p, draft_params.min_p};
+        gpu.dispatch("sample_draft", 1, 1, 32, {top.addr, tokens.addr, unif.addr, qdist.addr}, &dp, sizeof(dp));
+    } else {
+        encode_top(mtp_logits.addr, 1, 0.0f, 1.0f);
+        gpu.dispatch("argmax_final", 1, 1, 32, {top.addr, tokens.addr, scratch_seen.addr}, &sp, sizeof(sp));
+    }
     gpu.dispatch("lse_partial", kTopGroups, 1, 128, {mtp_logits.addr, lse.addr}, &sp, sizeof(sp));
     gpu.barrier();
     gpu.dispatch("conf_final", 1, 1, 32, {lse.addr, mtp_logits.addr, tokens.addr, conf.addr}, &sp, sizeof(sp));
@@ -503,27 +522,74 @@ const std::vector<int32_t> &QwenGpu::greedy_draft(int32_t token, uint32_t k) {
 void QwenGpu::adapt_drafts(uint32_t n, uint32_t kmax) {
     const uint32_t *t = (const uint32_t *)tokens.cpu;
     const float *cf = (const float *)conf.cpu;
-    float p = 1.0f;
-    for (uint32_t i = 0; i < n; i++) p *= cf[chain_s0 + 1 + i];
-    if (n < kmax && p >= kDraftExtend) {
-        gpu.begin();
-        for (uint32_t j = n; j < kmax; j++) encode_mtp(chain_s0 + j, chain_p0 + j, 1, mtp_x.addr, mtp_norm, true);
-        gpu.end_and_wait();
-        n = kmax;
-    }
-    static const float tv_mm[7] = {65, 79, 86, 87, 88, 89, 91}, tv_gemv[7] = {65, 79, 107, 125, 148, 197, 235};
-    const float *tv = tensor ? tv_mm : tv_gemv, kctx = (float)chain_p0 / 1024.0f;
-    float e = 1.0f, best = 0.0f;
+    static const float tv_mm[7] = {60, 59, 61, 68, 88, 90, 91}, tv_gemv[7] = {60, 59, 61, 68, 148, 197, 235};
+    const float *tv = tensor ? tv_mm : tv_gemv, kctx = (float)chain_p0 / 1024.0f, draft_ms = kDraftMs + kMtpAttnMsPerK * kctx;
+    auto verify_ms = [&](uint32_t i) { return tv[i] + kctx * (tensor ? kVerifyAttnMsPerK : kAttnMsPerK * (float)(i + 2)); };
+    float e = 1.0f, best = 0.0f, p = 1.0f;
     uint32_t r = 1;
-    p = 1.0f;
-    for (uint32_t i = 0; i < n && i < 7; i++) {
-        p *= cf[chain_s0 + 1 + i];
-        e += p;
-        const float verify = tv[i] + kctx * (tensor ? kVerifyAttnMsPerK : kAttnMsPerK * (float)(i + 2));
-        const float v = e / ((kDraftMs + kMtpAttnMsPerK * kctx) * n + verify);
-        if (v > best) best = v, r = i + 1;
+    if (draft_sample) {
+        // Sampled drafts: the same acceptance rate at every position; draft exactly as many as the cost model verifies.
+        const float alpha = (acc_s + 2.0f * kAcceptPrior) / (acc_s + acc_f + 2.0f);
+        for (uint32_t i = 0; i < kmax && i < 7; i++) {
+            p *= alpha;
+            e += p;
+            const float v = e / (draft_ms * (float)std::max(i + 1, n) + verify_ms(i));
+            if (v > best) best = v, r = i + 1;
+        }
+        if (r > n) {
+            fill_uniforms();
+            gpu.begin();
+            for (uint32_t j = n; j < r; j++) encode_mtp(chain_s0 + j, chain_p0 + j, 1, mtp_x.addr, mtp_norm, true);
+            gpu.end_and_wait();
+        }
+    } else {
+        for (uint32_t i = 0; i < n; i++) p *= cf[chain_s0 + 1 + i];
+        if (n < kmax && p >= kDraftExtend) {
+            gpu.begin();
+            for (uint32_t j = n; j < kmax; j++) encode_mtp(chain_s0 + j, chain_p0 + j, 1, mtp_x.addr, mtp_norm, true);
+            gpu.end_and_wait();
+            n = kmax;
+        }
+        p = 1.0f;
+        for (uint32_t i = 0; i < n && i < 7; i++) {
+            p *= cf[chain_s0 + 1 + i];
+            e += p;
+            const float v = e / (draft_ms * (float)n + verify_ms(i));
+            if (v > best) best = v, r = i + 1;
+        }
     }
     spec.drafts.assign(t + chain_s0 + 1, t + chain_s0 + 1 + r);
+    spec.q.clear();
+    for (uint32_t i = 0; i < r && draft_sample; i++) {
+        const float *qd = (const float *)qdist.cpu + (uint64_t)(chain_s0 + 1 + i) * kTopMax * 2;
+        std::vector<Candidate> c;
+        for (uint32_t j = 0; j < kTopMax && qd[2 * j] > 0; j++) {
+            uint32_t id;
+            memcpy(&id, &qd[2 * j + 1], 4);
+            c.push_back({(int32_t)id, qd[2 * j]});
+        }
+        spec.q.push_back(std::move(c));
+    }
+}
+
+bool QwenGpu::set_draft_sampling(const SamplerParams *sp) {
+    draft_sample = sp && sp->temperature > 0 && sp->top_k > 0 && sp->top_k <= (int)kTopMax;
+    if (!draft_sample) return false;
+    draft_params = *sp;
+    draft_rng.seed(sp->seed ^ 0x9e3779b97f4a7c15ull);
+    acc_s = acc_f = 0.0f;
+    return true;
+}
+
+void QwenGpu::note_acceptance(uint32_t accepted, uint32_t drafted) {
+    acc_s = acc_s * kAcceptDecay + (float)accepted;
+    acc_f = acc_f * kAcceptDecay + (accepted < drafted ? 1.0f : 0.0f);
+}
+
+void QwenGpu::fill_uniforms() {
+    std::uniform_real_distribution<float> u(0.0f, 1.0f);
+    float *f = (float *)unif.cpu;
+    for (uint32_t i = 0; i < kMaxSteps; i++) f[i] = u(draft_rng);
 }
 
 void QwenGpu::encode_batch(const int32_t *toks, uint32_t nb) {
@@ -585,6 +651,7 @@ const QwenGpu::SpecResult &QwenGpu::spec_commit(const std::vector<int32_t> &emit
     const uint32_t a = (uint32_t)emitted.size() - 1, P = last_base, k = std::min(kmax, kDraftStage);
     if (emitted.empty() || a >= last_nb || k == 0 || kmax + 1 > kMaxBatch || a + kmax + 1 > kMaxSteps)
         MINF_FAIL("qwen gpu: commit of %zu tokens after a forward of %u tokens (k=%u)", emitted.size(), last_nb, kmax);
+    if (draft_sample) fill_uniforms();
     gpu.begin();
     if (a + 1 < last_nb)
         for (Layer &L : layers)
@@ -644,7 +711,7 @@ void QwenGpu::encode_prefill_layer(Layer &L, uint64_t xa, uint32_t p, uint32_t r
         gpu.dispatch("attn_prep", c.heads + c.kv_heads, rows, c.head_dim,
                      {pf_proj.addr, gpu.addr(*L.q_norm), gpu.addr(*L.k_norm), pf_q.addr, L.kcache.addr, L.vcache.addr}, &ap, sizeof(ap));
         gpu.barrier();
-        gpu.dispatch("attn_prefill", c.heads, (rows + 31) / 32, 128, {pf_q.addr, L.kcache.addr, L.vcache.addr, pf_proj.addr, pf_y.addr}, &ap,
+        gpu.dispatch("attn_prefill", c.heads, (rows + 15) / 16, 128, {pf_q.addr, L.kcache.addr, L.vcache.addr, pf_proj.addr, pf_y.addr}, &ap,
                      sizeof(ap));
         gpu.barrier();
         gemm(L.proj_out, pf_y.addr, (uint32_t)(c.heads * c.head_dim), nullptr, false, xa, true, rows);
