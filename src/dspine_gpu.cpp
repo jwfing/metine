@@ -36,6 +36,13 @@ struct TopParams {
 };
 
 const uint32_t kHeads = 32, kKvHeads = 8, kHead = 128, kCode = 1024, kRank = 512, kTopK = 16, kGroups = 128, kLayers = 5;
+// Measured on M5 Pro at position 64 (ms): batched verify of nb tokens (matmul2d path, and the GEMV fallback up to 8), and the draft forward of a block.
+const float kVerifyMs[17] = {0, 56, 59, 59, 62, 68, 88, 89, 90, 91, 92, 93, 94, 95, 97, 98, 100};
+const float kVerifyGemvMs[9] = {0, 56, 60, 59, 61, 68, 148, 197, 235};
+const float kDraftMs[17] = {0, 0, 7.8f, 9.0f, 9.2f, 9.9f, 11.7f, 12.2f, 12.7f, 12.9f, 13.2f, 13.5f, 13.7f, 14.0f, 14.3f, 14.6f, 14.9f};
+// Greedy acceptance of a draft whose earlier drafts were accepted, by draft confidence (851 rounds over 10 prompts, block 16).
+const float kConfEdge[8] = {0.99f, 0.95f, 0.9f, 0.8f, 0.7f, 0.5f, 0.3f, 0.0f};
+const float kConfAccept[8] = {0.985f, 0.935f, 0.856f, 0.779f, 0.684f, 0.572f, 0.43f, 0.43f};
 
 float bf16f(const uint8_t *p) {
     uint32_t u = (uint32_t)(p[0] | (p[1] << 8)) << 16;
@@ -141,6 +148,7 @@ DspineGpu::DspineGpu(QwenGpu &target, const std::string &dir) : t(target), wf(lo
     kvo = t.gpu.alloc_buffer(S * ctx_kv.rows * 4);
     logits = t.gpu.alloc_buffer(B * V * 4);
     top = t.gpu.alloc_buffer(B * kGroups * kTopK * 8);
+    lse = t.gpu.alloc_buffer(B * kGroups * 8);
     no_seen = t.gpu.alloc_buffer(V);
     memset(no_seen.cpu, 0, no_seen.bytes);
     t.set_capture(cap);
@@ -231,6 +239,7 @@ void DspineGpu::encode_draft(uint32_t T) {
         const TopParams sp{V, kTopK, kGroups, 0, 0.0f, 1.0f};
         t.gpu.dispatch("topk_partial", kGroups, 1, 128, {logits.addr + (uint64_t)b * V * 4, no_seen.addr, top.addr + (uint64_t)b * kGroups * kTopK * 8},
                        &sp, sizeof(sp));
+        t.gpu.dispatch("lse_partial", kGroups, 1, 128, {logits.addr + (uint64_t)b * V * 4, lse.addr + (uint64_t)b * kGroups * 8}, &sp, sizeof(sp));
     }
 }
 
@@ -242,6 +251,7 @@ std::vector<int32_t> DspineGpu::tail(uint32_t T) {
     std::vector<std::pair<float, uint32_t>> c;
     std::vector<float> rn(H), m(kRank);
     int32_t prev = anchor;
+    conf.clear();
     for (uint32_t i = 0; i + 1 < T; i++) {
         const float *tp = (const float *)top.cpu + (uint64_t)i * kGroups * kTopK * 2;
         c.clear();
@@ -260,7 +270,7 @@ std::vector<int32_t> DspineGpu::tail(uint32_t T) {
         for (uint32_t h = 0; h < H; h++) rn[h] = rr[h] * norm_w[h];
         const uint8_t *sv = tsv->data + (uint64_t)prev * 2 * kRank * 2;
         for (uint32_t r = 0; r < kRank; r++) m[r] = bf16f(sv + (kRank + r) * 2) / (1.0f + std::exp(-(q[r] + bf16f(sv + r * 2) + gate_b[r])));
-        float best = -INFINITY;
+        float best = -INFINITY, pick_logit = 0;
         int32_t pick = -1;
         for (uint32_t k = 0; k < kTopK; k++) {
             const uint32_t id = c[k].second;
@@ -284,12 +294,38 @@ std::vector<int32_t> DspineGpu::tail(uint32_t T) {
             float s = 0;
             for (uint32_t r = 0; r < kRank; r++) s += m[r] * bf16f(tr + r * 2);
             const float score = base + r_rms * s;
-            if (score > best) best = score, pick = (int32_t)id;
+            if (score > best) best = score, pick = (int32_t)id, pick_logit = c[k].first;
         }
+        const float *lp = (const float *)lse.cpu + (uint64_t)i * kGroups * 2;
+        float M = -INFINITY, S = 0;
+        for (uint32_t g = 0; g < kGroups; g++) {
+            if (lp[2 * g] == -INFINITY) continue;
+            const float mn = std::max(M, lp[2 * g]);
+            S = (M == -INFINITY ? 0.0f : S * std::exp(M - mn)) + lp[2 * g + 1] * std::exp(lp[2 * g] - mn), M = mn;
+        }
+        conf.push_back(std::exp(pick_logit - M) / S);
         out.push_back(pick);
         prev = pick;
     }
     return out;
+}
+
+// Verifies the prefix of [anchor, drafts] that maximizes expected tokens per ms, from calibrated draft confidences and the cost tables.
+uint32_t DspineGpu::verify_len(uint32_t T) const {
+    const float kctx = (float)ctx_len / 1024.0f, draft = kDraftMs[T];
+    float e = 1.0f, p = 1.0f, best = 0.0f;
+    uint32_t nb = 2;
+    for (uint32_t i = 0; i + 1 < T; i++) {
+        const float c = conf[i];
+        uint32_t k = 0;
+        while (c < kConfEdge[k]) k++;
+        p *= kConfAccept[k];
+        e += p;
+        const uint32_t n = i + 2;
+        const float v = e / (draft + (t.tensor ? kVerifyMs[n] : kVerifyGemvMs[n]) + kctx * (0.3f + 0.04f * (float)n));
+        if (v > best) best = v, nb = n;
+    }
+    return nb;
 }
 
 int32_t DspineGpu::prefill(const int32_t *toks, uint32_t n) {
@@ -317,14 +353,16 @@ const std::vector<int32_t> &DspineGpu::step(uint32_t T) {
     t.gpu.end_and_wait();
     std::vector<int32_t> in{anchor};
     for (int32_t d : tail(T)) in.push_back(d);
-    const std::vector<int32_t> &out = t.verify(in.data(), T);
+    const uint32_t nb = verify_len(T);
+    const std::vector<int32_t> &out = t.verify(in.data(), nb);
     uint32_t a = 0;
-    while (a + 1 < T && in[a + 1] == out[a]) a++;
+    while (a + 1 < nb && in[a + 1] == out[a]) a++;
     emitted.assign(in.begin() + 1, in.begin() + 1 + a);
     emitted.push_back(out[a]);
     pending = a + 1;
     anchor = emitted.back();
     rounds++;
     accepted += a;
+    verified += nb - 1;
     return emitted;
 }

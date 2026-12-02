@@ -241,7 +241,8 @@ int run_qwen_dspine(const Args &a, QwenGpu &model, Tokenizer &tok, const std::ve
         MINF_FAIL("--dspine needs --temp 0, --presence 0, --repeat 1 and no --prompt-cache");
     model.prefill_chunk = (uint32_t)integer(a, "--prefill-chunk", "512", 1, 1024);
     DspineGpu draft(model, a.get("--dspine", ""));
-    const uint32_t block = (uint32_t)integer(a, "--spec", "8", 2, std::min(draft.max_block, model.max_batch()));
+    const uint32_t max_block = std::min(draft.max_block, model.max_batch());
+    const uint32_t block = (uint32_t)integer(a, "--spec", std::to_string(max_block), 2, max_block);
     if (prompt.size() + (size_t)n_max + block > model.max_ctx) MINF_FAIL("prompt plus -n plus --spec exceeds --ctx %u", model.max_ctx);
     MINF_LOG("sampling path: gpu greedy, dspine speculative, block %u", block);
     const double t0 = now();
@@ -272,8 +273,9 @@ int run_qwen_dspine(const Args &a, QwenGpu &model, Tokenizer &tok, const std::ve
     MINF_LOG("prompt %zu tokens processed in %.0f ms", prompt.size(), (t1 - t0) * 1e3);
     MINF_LOG("generated %zu tokens", out.size());
     if (out.size() > 1) MINF_LOG("decode %zu tokens %.2f tok/s", out.size() - 1, (out.size() - 1) / (t2 - t1));
-    MINF_LOG("dspine: %llu verify rounds, block %u, %.2f tokens per round", (unsigned long long)draft.rounds, block,
-             draft.rounds ? 1.0 + (double)draft.accepted / draft.rounds : 0.0);
+    if (draft.rounds)
+        MINF_LOG("dspine: %llu verify rounds, block %u, %.2f drafts verified and %.2f tokens emitted per round", (unsigned long long)draft.rounds,
+                 block, (double)draft.verified / draft.rounds, 1.0 + (double)draft.accepted / draft.rounds);
     return 0;
 }
 

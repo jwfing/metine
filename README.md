@@ -180,7 +180,7 @@ build/minf run \
   --spec 7
 ```
 
-For greedy decoding, the [DSpine](https://github.com/Tencent/DSpine) block draft is usually faster than MTP (see the [Qwen model guide](docs/qwen.md#dspine-block-drafts)). Convert it against the Qwen mtw directory, then pass it with a block size:
+For greedy decoding, the [DSpine](https://github.com/Tencent/DSpine) block draft is 22% faster than MTP on average and up to 1.67× on code (see the [Qwen model guide](docs/qwen.md#dspine-block-drafts)). Convert it against the Qwen mtw directory, then pass it to `minf run`:
 
 ```sh
 .venv/bin/hf download tencent/Qwen3.8-27B-DSpine-b16 \
@@ -194,8 +194,7 @@ build/minf run \
   -m models/qwen3.8-27b-mtw \
   -p "Write a quicksort implementation in C++." \
   --temp 0 --presence 0 \
-  --dspine models/qwen3.8-27b-dspine-mtw \
-  --spec 16
+  --dspine models/qwen3.8-27b-dspine-mtw
 ```
 
 ### Serve the OpenAI-compatible API

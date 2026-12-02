@@ -34,10 +34,10 @@ for name, text, blocks in PROMPTS:
     for b in blocks:
         got, err = run(text, ["--dspine", str(DRAFT), "--spec", str(b)])
         prompt = re.search(r"prompt (\d+) tokens", err)
-        rate = re.search(r"([0-9.]+) tokens per round", err)
+        rate = re.search(r"([0-9.]+) drafts verified and ([0-9.]+) tokens emitted per round", err)
         good = got == ref
         ok &= good
-        print(f"{'OK  ' if good else 'FAIL'} block={b} {name} ({prompt.group(1)} prompt tokens): output {'identical' if good else 'DIFFERS'}, "
-              f"{rate.group(1)} tokens per round")
+        print(f"{'OK  ' if good else 'FAIL'} max block={b} {name} ({prompt.group(1)} prompt tokens): output {'identical' if good else 'DIFFERS'}, "
+              f"{rate.group(1)} drafts verified and {rate.group(2)} tokens emitted per round")
 print("OK" if ok else "FAIL")
 sys.exit(0 if ok else 1)

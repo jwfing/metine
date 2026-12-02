@@ -164,7 +164,7 @@ Result: 44.7 tok/s on the regression code prompt (2.43× the fastest non-specula
 
 ## DSpine block drafts
 
-[DSpine](https://github.com/Tencent/DSpine) (`tencent/Qwen3.8-27B-DSpine-b16`) is a 5-layer draft model that proposes a whole block of tokens in one forward pass. `minf run --dspine <dir> --spec B` uses it with block size B (2–16, default 8): B − 1 drafts plus the anchor token are verified in one batched forward. Greedy only; the server does not use it yet.
+[DSpine](https://github.com/Tencent/DSpine) (`tencent/Qwen3.8-27B-DSpine-b16`) is a 5-layer draft model that proposes a whole block of tokens in one forward pass. `minf run --dspine <dir> --spec B` drafts B − 1 tokens per round (B from 2 to 16, default 16) and verifies the prefix that the cost model picks (see Adaptive verify length). Greedy only; the server does not use it yet.
 
 Source: `src/dspine_gpu.cpp`, kernels in `src/kernels/dspine.metal`.
 
@@ -187,19 +187,37 @@ Source: `src/dspine_gpu.cpp`, kernels in `src/kernels/dspine.metal`.
 
 The same as MTP: verify [anchor, d1..d(B−1)], accept the leading matches, emit them plus the main model's token at the first mismatch. DeltaNet layers replay the accepted tokens from the history buffer; the accepted rows' captured hidden states become draft context at the start of the next round.
 
+### Adaptive verify length
+
+The draft always proposes B − 1 tokens; drafting fewer saves little (7.8 ms for B = 2, 14.9 ms for B = 16) and hides how far the draft is confident. `lse_partial` gives each row's log-sum-exp, so each draft token has a confidence c (its probability under the draft logits). Measured acceptance by confidence (851 rounds over 10 prompts, B = 16, counting only positions whose earlier drafts were all accepted):
+
+| c | ≥ 0.99 | 0.95–0.99 | 0.90–0.95 | 0.80–0.90 | 0.70–0.80 | 0.50–0.70 | < 0.50 |
+|---|---|---|---|---|---|---|---|
+| Acceptance | 0.985 | 0.935 | 0.856 | 0.779 | 0.684 | 0.572 | 0.43 |
+
+With P_i the product of the first i acceptances, `verify_len` verifies the n = r + 1 tokens that maximize `(1 + P_1 + … + P_r) / (D(B) + T_v(n) + L × (0.3 + 0.04 n))`, where D is the draft cost table, T_v the batched verify table above and L the context in thousands of tokens. An offline replay of the 851 rounds compared policies (mean tok/s over the 10 prompts): fixed B = 5: 40.6, fixed B = 16: 39.3, B = 16 with this verify length: 46.9, and switching between B = 5 and 16 on recent verify lengths: 47.5 at best, which was not worth the extra state.
+
 ### Performance
 
 `tests/check_dspine.py` checks that the output is identical to non-speculative greedy output for block sizes 2, 5, 8 and 16, including a 9937-token prompt that exceeds the draft window. Tokens per round match the MLX reference implementation (`dspine_mlx` with a 4-bit draft): 6.56 vs 6.71 (long prompt, B = 16), 10.20 vs 10.2 (code, B = 16), 4.64 vs 4.64 (code, B = 5).
 
-Decode tok/s, `--temp 0 --presence 0 --no-think -n 256` (MTP with `--spec 7`):
+Decode tok/s, `--temp 0 --presence 0 --no-think -n 256` (MTP with `--spec 7`, DSpine with the default B = 16 and adaptive verify length):
 
-| Prompt | MTP | DSpine B = 4 | 5 | 8 | 12 | 16 |
-|---|---|---|---|---|---|---|
-| Short question (24 tokens) | 35.9 | **42.9** | 42.5 | 36.0 | 35.5 | 33.8 |
-| Document summary (1743 tokens) | 46.2 | 49.0 | 50.6 | 52.2 | 54.1 | **56.2** |
-| Code (36 tokens) | 52.7 | 53.2 | 59.8 | 65.5 | 76.2 | **89.7** |
+| Prompt | MTP | DSpine | DSpine, B = 5 |
+|---|---|---|---|
+| Short question about hash maps | 36.1 | 41.2 | **42.7** |
+| Document summary (1743 tokens) | 46.0 | **63.5** | 51.3 |
+| Python ISO 8601 parser with tests | 52.5 | **87.5** | 59.8 |
+| Refrigerator for a ten-year-old | 34.4 | 33.1 | **35.5** |
+| Shanghai history (Chinese) | **31.0** | 25.8 | 27.8 |
+| Average speed, step by step | 47.6 | **65.5** | 54.4 |
+| Bash: 10 largest files | 38.0 | **50.2** | 47.2 |
+| Lighthouse short story | 29.8 | 28.3 | **30.4** |
+| English to French sentence | 34.1 | 34.5 | **37.0** |
+| C++ thread-safe LRU cache | 34.3 | **38.8** | 38.3 |
+| Mean | 38.4 | **46.8** | 42.4 |
 
-A round costs the batched verify (62 ms at B = 4, 100 ms at B = 16) plus the draft forward (8.6 ms at B = 4, 15.2 ms at B = 16). The best block size depends on how predictable the text is; there is no adaptive block size yet.
+DSpine is 22% faster than MTP on average and up to 1.67× on code. On free prose and Chinese its drafts are accepted less often (about 2 tokens per round on the Chinese prompt) and MTP is faster.
 
 ## Prompt cache and state snapshots
 
@@ -239,6 +257,6 @@ Because of int8 prefill, greedy output after a prompt can diverge from an fp32 t
 - IQ3_S decode is about 12% slower than llama.cpp on the same file, and IQ3_S has no batched prefill (about 16 tok/s prompt processing).
 - Prefill GEMM reaches 62% of the int8 × int4 `matmul2d` peak. The per-group MLX scales and biases force a readout every 64 elements of K.
 - Batched verify is limited to 16 tokens (8 without `matmul2d`); MTP drafts are limited to 7.
-- DSpine drafts are greedy only, use a fixed block size, and are not used by the server.
+- DSpine drafts are greedy only and are not used by the server. On Chinese and free prose they are slower than MTP.
 - Prompt cache reuse needs an exact token prefix. With 4 new tokens the first token takes about 0.2 s, and dozens of new tokens about 0.28 s.
 - No vision input and no concurrent requests.
