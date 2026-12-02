@@ -162,6 +162,45 @@ Policy: draft 2 tokens; if the cumulative probability P₂ = c₁·c₂ ≥ 0.7,
 
 Result: 44.7 tok/s on the regression code prompt (2.43× the fastest non-speculative baseline).
 
+## DSpine block drafts
+
+[DSpine](https://github.com/Tencent/DSpine) (`tencent/Qwen3.8-27B-DSpine-b16`) is a 5-layer draft model that proposes a whole block of tokens in one forward pass. `minf run --dspine <dir> --spec B` uses it with block size B (2–16, default 8): B − 1 drafts plus the anchor token are verified in one batched forward. Greedy only; the server does not use it yet.
+
+Source: `src/dspine_gpu.cpp`, kernels in `src/kernels/dspine.metal`.
+
+### Conversion
+
+`minf convert models/tencent__Qwen3.8-27B-DSpine-b16 models/qwen3.8-27b-dspine-mtw models/qwen3.8-27b-mtw` writes a 2.36 GB mtw file in about 2 s:
+
+- fc, attention and FFN matrices are quantized to MLX affine 4-bit (group 64) with the same layout as the main model. The k and v projections of all 5 layers are also stored fused as `ctx_kv` for context rows.
+- The code bridge (read and write projections, packed gate weights, codebook) stays BF16.
+- The greedy refinement tables `tg` = (lm_head ⊙ norm) · W_write and `tsv` = √C · codebook · [G_pred; A]ᵀ are computed from the target's 4-bit `lm_head` with Accelerate. The file records an identifier of that `lm_head`; loading with a different target is an error.
+
+### Draft
+
+- **Context.** During prefill and verify the main model copies its residual stream after layers 1, 16, 31, 46 and 61 into a capture buffer. For every committed token the draft computes `hidden_norm(fc(concat))` and appends k and v (k-norm, RoPE θ = 10⁷) to its own KV cache in each of its 5 layers.
+- **Block.** The block is [anchor, mask × (B − 1)] at positions after the context. Each layer runs the main model's batched GEMV kernels (norm, q/k/v, o, SwiGLU, down) and `spn_attn`, a `matmul2d` attention over the 8192-token sliding window with causal masking inside the block.
+- **Code bridge.** After each layer, each row's normalized state is read into a 1024-dim code, row 0 takes the anchor's codebook row, and row t receives a gated message from row t − 1 (`spn_mm` BF16 matmuls, `spn_code`, `spn_msg`, `spn_write`).
+- **Tail.** The final rows go through the shared `lm_head`; `topk_partial` gives 16 candidates per row. The CPU then walks the rows: each candidate's score is its logit from the pre-write state plus rms · m · tg[candidate], where m depends on the previous draft token through `tsv`. This takes 0.15–0.5 ms.
+
+### Verify and rollback
+
+The same as MTP: verify [anchor, d1..d(B−1)], accept the leading matches, emit them plus the main model's token at the first mismatch. DeltaNet layers replay the accepted tokens from the history buffer; the accepted rows' captured hidden states become draft context at the start of the next round.
+
+### Performance
+
+`tests/check_dspine.py` checks that the output is identical to non-speculative greedy output for block sizes 2, 5, 8 and 16, including a 9937-token prompt that exceeds the draft window. Tokens per round match the MLX reference implementation (`dspine_mlx` with a 4-bit draft): 6.56 vs 6.71 (long prompt, B = 16), 10.20 vs 10.2 (code, B = 16), 4.64 vs 4.64 (code, B = 5).
+
+Decode tok/s, `--temp 0 --presence 0 --no-think -n 256` (MTP with `--spec 7`):
+
+| Prompt | MTP | DSpine B = 4 | 5 | 8 | 12 | 16 |
+|---|---|---|---|---|---|---|
+| Short question (24 tokens) | 35.9 | **42.9** | 42.5 | 36.0 | 35.5 | 33.8 |
+| Document summary (1743 tokens) | 46.2 | 49.0 | 50.6 | 52.2 | 54.1 | **56.2** |
+| Code (36 tokens) | 52.7 | 53.2 | 59.8 | 65.5 | 76.2 | **89.7** |
+
+A round costs the batched verify (62 ms at B = 4, 100 ms at B = 16) plus the draft forward (8.6 ms at B = 4, 15.2 ms at B = 16). The best block size depends on how predictable the text is; there is no adaptive block size yet.
+
 ## Prompt cache and state snapshots
 
 `minf run --prompt-cache FILE` saves and restores the full model state.
@@ -200,6 +239,6 @@ Because of int8 prefill, greedy output after a prompt can diverge from an fp32 t
 - IQ3_S decode is about 12% slower than llama.cpp on the same file, and IQ3_S has no batched prefill (about 16 tok/s prompt processing).
 - Prefill GEMM reaches 62% of the int8 × int4 `matmul2d` peak. The per-group MLX scales and biases force a readout every 64 elements of K.
 - Batched verify is limited to 16 tokens (8 without `matmul2d`); MTP drafts are limited to 7.
-- The DFlash block-diffusion draft model is not implemented; MTP is the only Qwen draft.
+- DSpine drafts are greedy only, use a fixed block size, and are not used by the server.
 - Prompt cache reuse needs an exact token prefix. With 4 new tokens the first token takes about 0.2 s, and dozens of new tokens about 0.28 s.
 - No vision input and no concurrent requests.

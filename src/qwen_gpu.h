@@ -43,6 +43,10 @@ struct QwenGpu {
     GpuBuf e, cat, mtp_x, mtp_logits, scratch_seen, lse, conf;
     GpuBuf pf_x, pf_a, pf_as, pf_proj, pf_y, pf_q, pf_ffn;
     uint32_t prefill_chunk = 512;
+    // Hidden-state capture for DSpine: after each listed layer, x rows are copied to cap (row stride cap_layers.size() * hidden).
+    std::vector<int32_t> cap_layers;
+    GpuBuf cap;
+    std::function<void(uint32_t pos, uint32_t rows)> on_prefill_chunk;
     bool tensor = true;
     std::vector<uint8_t> snap;
 
@@ -64,6 +68,7 @@ struct QwenGpu {
     bool set_draft_sampling(const SamplerParams *sp);
     void note_acceptance(uint32_t accepted, uint32_t drafted);
     void reset();
+    void set_capture(const std::vector<int32_t> &layers);
     void warmup();
     void prefill(const int32_t *toks, uint32_t n, const int32_t *next);
     void snapshot(const std::vector<int32_t> &toks, bool with_mtp);
@@ -73,6 +78,7 @@ struct QwenGpu {
     uint32_t restore(const std::vector<uint8_t> &s, const std::vector<int32_t> &prompt, bool need_mtp, const std::string &src);
 
 private:
+    friend struct DspineGpu;
     std::vector<Candidate> top_out;
     std::vector<int32_t> greedy_out;
     SpecResult spec;
@@ -95,6 +101,8 @@ private:
     void encode_step(uint32_t slot, std::vector<float> *layer_out);
     void encode_mtp(uint32_t slot, uint32_t p, uint32_t nb, uint64_t src, const Tensor *src_norm, bool draft);
     void encode_deltanet(Layer &L, uint64_t pa, uint32_t nb, bool write_y);
+    void encode_rollback(uint32_t a);
+    void encode_capture(size_t layer, uint64_t src, uint32_t rows);
     void gemv(const char *mode, const QMat &m, uint64_t in, uint64_t out, const Tensor *norm);
     void encode_top(uint64_t logits_addr, uint32_t k, float presence, float repetition);
 };

@@ -25,6 +25,7 @@ const TypeInfo kTypes[] = {
     {DType::BF16, "BF16", 1, 2, 30},
     {DType::U32, "U32", 1, 4, -1},
     {DType::U8, "U8", 1, 1, -1},
+    {DType::I64, "I64", 1, 8, -1},
     {DType::F8_E4M3, "F8_E4M3", 1, 1, -1},
     {DType::Q8_0, "Q8_0", 32, 34, 8},
     {DType::Q2_K, "Q2_K", 256, 84, 10},
@@ -233,6 +234,12 @@ WeightFile load_weights(const std::string &path) {
         MINF_LOG("mmap %s/model.mtw", path.c_str());
         w.format = "mtw";
         w.files.push_back(std::make_unique<MappedFile>(path + "/model.mtw"));
+        load_safetensors(w, *w.files.back());
+    } else if (S_ISDIR(st.st_mode) && stat((path + "/model.safetensors.index.json").c_str(), &st) != 0 &&
+               stat((path + "/model.safetensors").c_str(), &st) == 0) {
+        MINF_LOG("mmap %s/model.safetensors", path.c_str());
+        w.format = "safetensors";
+        w.files.push_back(std::make_unique<MappedFile>(path + "/model.safetensors"));
         load_safetensors(w, *w.files.back());
     } else if (S_ISDIR(st.st_mode)) {
         std::string index = path + "/model.safetensors.index.json";

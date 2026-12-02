@@ -23,7 +23,7 @@ mINF optimizes two model families instead of providing a general model runtime. 
 ## Why mINF
 
 - **Metal-native execution.** mINF uses Metal 4 command queues, residency sets, GPU addresses, and offline-compiled kernels.
-- **Model-specific kernels.** Qwen uses int8 × int4 matrix-unit prefill and MTP speculative decoding. Inkling keeps its native NVFP4 and MXFP8 expert weights and groups prefill tokens by expert.
+- **Model-specific kernels.** Qwen uses int8 × int4 matrix-unit prefill and MTP or DSpine speculative decoding. Inkling keeps its native NVFP4 and MXFP8 expert weights and groups prefill tokens by expert.
 - **Low CPU overhead.** Decode submits once per token and keeps weight reads on the GPU. Submit and synchronization use 0.18% of Qwen decode time and 1.6% of Inkling decode time on the test machine.
 - **Local serving.** The built-in server exposes an OpenAI-compatible chat completions API with streaming, reasoning content, and tool calls.
 - **Prompt caching.** mINF can save and restore Qwen and Inkling model state for repeated prompt prefixes.
@@ -180,6 +180,24 @@ build/minf run \
   --spec 7
 ```
 
+For greedy decoding, the [DSpine](https://github.com/Tencent/DSpine) block draft is usually faster than MTP (see the [Qwen model guide](docs/qwen.md#dspine-block-drafts)). Convert it against the Qwen mtw directory, then pass it with a block size:
+
+```sh
+.venv/bin/hf download tencent/Qwen3.8-27B-DSpine-b16 \
+  --local-dir models/tencent__Qwen3.8-27B-DSpine-b16
+build/minf convert \
+  models/tencent__Qwen3.8-27B-DSpine-b16 \
+  models/qwen3.8-27b-dspine-mtw \
+  models/qwen3.8-27b-mtw
+
+build/minf run \
+  -m models/qwen3.8-27b-mtw \
+  -p "Write a quicksort implementation in C++." \
+  --temp 0 --presence 0 \
+  --dspine models/qwen3.8-27b-dspine-mtw \
+  --spec 16
+```
+
 ### Serve the OpenAI-compatible API
 
 ```sh
@@ -217,7 +235,7 @@ build/minf bench -m models/inkling-2-mini-mtw -p 512 -n 128
 
 - [Architecture](docs/architecture.md): runtime, weight format, kernels, and source layout
 - [Inkling 2 Mini](docs/inkling.md): model structure, native expert weights, MoE, and DSpark
-- [Qwen3.8-27B](docs/qwen.md): decode, prefill, and MTP speculative decoding
+- [Qwen3.8-27B](docs/qwen.md): decode, prefill, and MTP and DSpine speculative decoding
 - [Performance](docs/performance.md): benchmark method, full results, and hardware measurements
 - [Apple chip support](docs/chips.md): device detection, memory budget, fallbacks, and tuning
 - [Server](docs/server.md): HTTP endpoints and request format
@@ -239,6 +257,7 @@ Use [GitHub issues](https://github.com/jwfing/minf/issues) for reproducible bugs
 
 - Qwen prefill follows the int8 NAX GEMM structure from [MLX pull request #4802](https://github.com/ml-explore/mlx/pull/4802).
 - Confidence-based MTP draft truncation adapts the D-cut idea from [nanoattention](https://github.com/justrach/nanoattention).
+- The DSpine draft model and its greedy refinement tail follow [Tencent/DSpine](https://github.com/Tencent/DSpine) (Apache 2.0); weights are `tencent/Qwen3.8-27B-DSpine-b16`.
 - GGUF quantization formats and lookup tables come from llama.cpp and ggml under the MIT license. See [licenses/ggml-MIT.txt](licenses/ggml-MIT.txt).
 - [mlx-lm](https://github.com/ml-explore/mlx-lm), [transformers](https://github.com/huggingface/transformers), and [llama.cpp](https://github.com/ggml-org/llama.cpp) provide correctness references and performance baselines.
 

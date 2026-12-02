@@ -7,7 +7,7 @@
 #include <vector>
 
 enum class DType {
-    F32, F16, BF16, U32, U8, F8_E4M3,
+    F32, F16, BF16, U32, U8, I64, F8_E4M3,
     Q8_0, Q2_K, Q4_K, Q6_K, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ1_M, IQ4_NL, IQ4_XS,
 };
 

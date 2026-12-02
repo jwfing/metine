@@ -156,8 +156,9 @@ Status: `[ ]` open, `[x]` done, `[!]` tried and not adopted or not achieved (rea
 ## M15 DSpine drafts for Qwen
 
 - [x] T15.1 Batched verify up to 16 tokens on the `matmul2d` path (nb = 16 at position 64: 100 ms vs 90 ms for nb = 8).
-- [ ] T15.2 `DspineGpu`: convert the DSpine draft to mtw, export target hidden states from layers 1/16/31/46/61, draft forward, code bridge and refinement tail.
-- [ ] T15.3 Adaptive DSpine block size in the cost model; greedy and sampled output tests against `dspine_mlx`.
+- [x] T15.2 `DspineGpu` greedy drafts in `minf run --dspine`: mtw conversion with refinement tables, hidden-state capture from layers 1/16/31/46/61, 4-bit draft forward, code bridge, CPU refinement tail (code prompt 52.7 → 89.7 tok/s at block 16).
+- [ ] T15.3 Adaptive DSpine block size per round.
+- [ ] T15.4 DSpine sampled drafts and use in the server.
 
 ## Later
 

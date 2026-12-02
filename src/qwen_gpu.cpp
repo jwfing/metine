@@ -592,6 +592,31 @@ void QwenGpu::fill_uniforms() {
     for (uint32_t i = 0; i < kMaxSteps; i++) f[i] = u(draft_rng);
 }
 
+void QwenGpu::encode_rollback(uint32_t a) {
+    if (a >= last_nb) MINF_FAIL("qwen gpu: rollback to %u tokens after a forward of %u", a + 1, last_nb);
+    if (a + 1 < last_nb)
+        for (Layer &L : layers)
+            if (L.linear) encode_deltanet(L, L.hist.addr, a + 1, false);
+    gpu.barrier();
+    pos = last_base + a + 1;
+}
+
+void QwenGpu::set_capture(const std::vector<int32_t> &ids) {
+    for (int32_t i : ids)
+        if (i < 0 || i >= cfg.layers) MINF_FAIL("qwen gpu: capture layer %d outside 0..%d", i, cfg.layers - 1);
+    cap_layers = ids;
+    cap = gpu.alloc_buffer((uint64_t)kPrefillMax * ids.size() * cfg.hidden * 4);
+}
+
+void QwenGpu::encode_capture(size_t layer, uint64_t src, uint32_t rows) {
+    for (size_t j = 0; j < cap_layers.size(); j++) {
+        if (cap_layers[j] != (int32_t)layer) continue;
+        const uint32_t p[3] = {(uint32_t)cfg.hidden, (uint32_t)(cap_layers.size() * cfg.hidden), (uint32_t)j};
+        gpu.dispatch("spn_capture", (uint32_t)cfg.hidden / 256, rows, 256, {src, cap.addr}, p, sizeof(p));
+        gpu.barrier();
+    }
+}
+
 uint32_t QwenGpu::max_batch() const { return tensor ? kMaxVerify : kMaxBatch; }
 
 void QwenGpu::encode_batch(const int32_t *toks, uint32_t nb) {
@@ -605,7 +630,10 @@ void QwenGpu::encode_batch(const int32_t *toks, uint32_t nb) {
     last_base = pos;
     last_nb = nb;
     for (uint32_t b = 0; b < nb; b++) encode_embed(b, x.addr + b * H * 4);
-    for (Layer &L : layers) encode_layer(L, x.addr, pos, nb);
+    for (size_t i = 0; i < layers.size(); i++) {
+        encode_layer(layers[i], x.addr, pos, nb);
+        encode_capture(i, x.addr, nb);
+    }
     gemv_batch("norm", lm_head, x.addr, logits.addr, final_norm, nb);
     gpu.barrier();
     pos += nb;
@@ -655,11 +683,7 @@ const QwenGpu::SpecResult &QwenGpu::spec_commit(const std::vector<int32_t> &emit
         MINF_FAIL("qwen gpu: commit of %zu tokens after a forward of %u tokens (k=%u)", emitted.size(), last_nb, kmax);
     if (draft_sample) fill_uniforms();
     gpu.begin();
-    if (a + 1 < last_nb)
-        for (Layer &L : layers)
-            if (L.linear) encode_deltanet(L, L.hist.addr, a + 1, false);
-    gpu.barrier();
-    pos = P + a + 1;
+    encode_rollback(a);
     uint32_t *t = (uint32_t *)tokens.cpu;
     for (uint32_t i = 0; i <= a; i++) {
         if (emitted[i] < 0 || emitted[i] >= cfg.vocab) MINF_FAIL("qwen gpu: token %d out of range", emitted[i]);
@@ -745,8 +769,12 @@ void QwenGpu::prefill(const int32_t *toks, uint32_t n, const int32_t *next) {
             for (uint32_t i = 0; i < rows; i++) t[rows + i] = t[kPrefillMax + i];
             gpu.begin();
             for (uint32_t b = 0; b < rows; b++) encode_embed(b, x.addr + b * H * 4);
-            for (Layer &L : layers) encode_layer(L, x.addr, P, rows);
+            for (size_t i = 0; i < layers.size(); i++) {
+                encode_layer(layers[i], x.addr, P, rows);
+                encode_capture(i, x.addr, rows);
+            }
             if (next) encode_mtp(rows, P, rows, x.addr, final_norm, false);
+            if (on_prefill_chunk) on_prefill_chunk(P, rows);
             gpu.end_and_wait();
             pos = P + rows;
             continue;
@@ -756,7 +784,11 @@ void QwenGpu::prefill(const int32_t *toks, uint32_t n, const int32_t *next) {
         gpu.dispatch("embed_q4", ((uint32_t)H / 8 + 255) / 256, rows, 256, {gpu.addr(*embed.w), gpu.addr(*embed.sb), pf_x.addr, tokens.addr},
                      &ep, sizeof(ep));
         gpu.barrier();
-        for (Layer &L : layers) encode_prefill_layer(L, pf_x.addr, P, rows);
+        for (size_t i = 0; i < layers.size(); i++) {
+            encode_prefill_layer(layers[i], pf_x.addr, P, rows);
+            encode_capture(i, pf_x.addr, rows);
+        }
+        if (on_prefill_chunk) on_prefill_chunk(P, rows);
         if (next) {
             EmbedParams en{(uint32_t)H, kPrefillMax};
             gpu.dispatch("embed_q4", ((uint32_t)H / 8 + 255) / 256, rows, 256, {gpu.addr(*embed.w), gpu.addr(*embed.sb), e.addr, tokens.addr},

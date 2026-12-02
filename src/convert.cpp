@@ -8,6 +8,8 @@
 #include "tokenizer.h"
 #include "weights.h"
 
+#define ACCELERATE_NEW_LAPACK
+#include <Accelerate/Accelerate.h>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -17,6 +19,20 @@
 #include <unordered_map>
 
 namespace {
+
+uint16_t to_bf16(float f) {
+    uint32_t u;
+    memcpy(&u, &f, 4);
+    u += 0x7fff + ((u >> 16) & 1);
+    return (uint16_t)(u >> 16);
+}
+
+float from_bf16(uint16_t h) {
+    const uint32_t u = (uint32_t)h << 16;
+    float f;
+    memcpy(&f, &u, 4);
+    return f;
+}
 
 struct OutTensor {
     std::string name, dtype;
@@ -115,6 +131,63 @@ struct Writer {
         sb.pieces.push_back({sb.owned->data(), sb.bytes});
         out.push_back(w);
         out.push_back(sb);
+    }
+
+    // MLX affine 4-bit, group 64: one bf16 scale and bias per group, rows of all parts concatenated.
+    void q4(const std::string &dst, const std::vector<const Tensor *> &parts) {
+        const int64_t cols = tensor_cols(*parts[0]);
+        if (cols % 64) MINF_FAIL("convert: %s has %lld columns, not a multiple of 64", dst.c_str(), (long long)cols);
+        std::vector<std::pair<const Tensor *, int64_t>> rows;
+        for (const Tensor *t : parts) {
+            if (tensor_cols(*t) != cols) MINF_FAIL("convert: %s parts differ in columns", dst.c_str());
+            for (int64_t r = 0; r < tensor_rows(*t); r++) rows.push_back({t, r});
+        }
+        const size_t n = rows.size(), wrow = (size_t)cols / 2, srow = (size_t)cols / 64 * 4;
+        auto wb = std::make_shared<std::vector<uint8_t>>(n * wrow), sb = std::make_shared<std::vector<uint8_t>>(n * srow);
+        uint8_t *wbase = wb->data(), *sbase = sb->data();
+        const auto *rp = rows.data();
+        dispatch_apply(n, DISPATCH_APPLY_AUTO, ^(size_t i) {
+          std::vector<float> x((size_t)cols);
+          dequant_row(*rp[i].first, rp[i].second, x.data());
+          uint8_t *w = wbase + i * wrow;
+          uint16_t *so = (uint16_t *)(sbase + i * srow);
+          for (int64_t g = 0; g < cols / 64; g++) {
+              const float *v = x.data() + g * 64;
+              float mx = v[0], mn = v[0];
+              for (int j = 1; j < 64; j++) mx = std::max(mx, v[j]), mn = std::min(mn, v[j]);
+              float scale = std::max((mx - mn) / 15.0f, 1e-7f);
+              const bool side = std::fabs(mn) > std::fabs(mx);
+              scale = side ? scale : -scale;
+              const float edge = side ? mn : mx, q0 = std::round(edge / scale);
+              if (q0 != 0) scale = edge / q0;
+              const uint16_t s16 = to_bf16(scale), b16 = to_bf16(q0 == 0 ? 0.0f : edge);
+              const float sf = from_bf16(s16), bf = from_bf16(b16);
+              so[2 * g] = s16, so[2 * g + 1] = b16;
+              for (int j = 0; j < 64; j += 2) {
+                  const auto q = [&](float y) { return (uint8_t)std::clamp(std::lround((y - bf) / sf), 0L, 15L); };
+                  w[g * 32 + j / 2] = (uint8_t)(q(v[j]) | (q(v[j + 1]) << 4));
+              }
+          }
+        });
+        out.push_back(OutTensor{dst + ".weight", "U32", {(int64_t)n, cols / 8}, {{wbase, wb->size()}}, wb->size(), wb, true});
+        out.push_back(OutTensor{dst + ".sb", "BF16", {(int64_t)n, cols / 32}, {{sbase, sb->size()}}, sb->size(), sb});
+    }
+
+    void cat(const std::string &dst, const std::vector<const Tensor *> &parts, const std::vector<int64_t> &shape) {
+        OutTensor o{dst, dtype_name(parts[0]->dtype), shape, {}, 0, nullptr};
+        for (const Tensor *t : parts) {
+            if (t->dtype != parts[0]->dtype) MINF_FAIL("convert: %s parts differ in type", dst.c_str());
+            o.pieces.push_back({t->data, t->bytes});
+            o.bytes += t->bytes;
+        }
+        int64_t n = 2;
+        for (int64_t d : shape) n *= d;
+        if ((uint64_t)n != o.bytes) MINF_FAIL("convert: %s has %llu bytes, shape needs %lld", dst.c_str(), (unsigned long long)o.bytes, (long long)n);
+        out.push_back(o);
+    }
+
+    void owned_bf16(const std::string &dst, std::shared_ptr<std::vector<uint8_t>> buf, const std::vector<int64_t> &shape) {
+        out.push_back(OutTensor{dst, "BF16", shape, {{buf->data(), buf->size()}}, buf->size(), buf});
     }
 
     void write(const std::string &dst, const std::string &meta) const {
@@ -355,12 +428,127 @@ void convert_inkling(const std::string &src, const std::string &dst) {
     copy_files(src, dst);
 }
 
+void serial_tables(Writer &w, const Tensor &head_w, const Tensor &head_sb, int64_t V, int64_t H) {
+    const Tensor &cb = w.get("selected_prefix_bridge.codebook"), &fw = w.get("selected_prefix_bridge.feature_write_weights");
+    const int64_t C = cb.shape[1], R = fw.shape[2], L = fw.shape[0];
+    std::vector<float> norm(H), wl((size_t)(H * R)), pv((size_t)(2 * R * C));
+    dequant_row(w.get("norm.weight"), 0, norm.data());
+    for (int64_t i = 0; i < H * R; i++) wl[i] = from_bf16(((const uint16_t *)fw.data)[(L - 1) * H * R + i]);
+    for (int64_t r = 0; r < R; r++) {
+        dequant_row(w.get("selected_prefix_bridge.predecessor_gate.weight"), r, pv.data() + r * C);
+        dequant_row(w.get("selected_prefix_bridge.prev.weight"), r, pv.data() + (R + r) * C);
+    }
+    auto tg = std::make_shared<std::vector<uint8_t>>((size_t)(V * R * 2)), tsv = std::make_shared<std::vector<uint8_t>>((size_t)(V * 2 * R * 2));
+    const int64_t chunk = 4096, words = H / 8, groups = H / 64;
+    const float sqrt_c = std::sqrt((float)C);
+    std::vector<float> a((size_t)(chunk * std::max(H, C))), o((size_t)(chunk * 2 * R));
+    float *ap = a.data(), *op = o.data();
+    const float *np = norm.data();
+    for (int64_t c0 = 0; c0 < V; c0 += chunk) {
+        const int64_t n = std::min(chunk, V - c0);
+        dispatch_apply((size_t)n, DISPATCH_APPLY_AUTO, ^(size_t i) {
+          const uint32_t *wr = (const uint32_t *)head_w.data + (c0 + (int64_t)i) * words;
+          const uint16_t *sr = (const uint16_t *)head_sb.data + (c0 + (int64_t)i) * groups * 2;
+          for (int64_t k = 0; k < H; k++) {
+              const uint32_t v = wr[k / 8] ^ 0x88888888u;
+              const float x = from_bf16(sr[k / 64 * 2]) * (float)((v >> (4 * (k % 8))) & 15) + from_bf16(sr[k / 64 * 2 + 1]);
+              ap[i * H + k] = from_bf16(to_bf16(x * np[k]));
+          }
+        });
+        cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, (int)n, (int)R, (int)H, 1.0f, ap, (int)H, wl.data(), (int)R, 0.0f, op, (int)R);
+        uint16_t *t = (uint16_t *)tg->data() + c0 * R;
+        for (int64_t i = 0; i < n * R; i++) t[i] = to_bf16(op[i]);
+        const uint16_t *cr = (const uint16_t *)cb.data + c0 * C;
+        for (int64_t i = 0; i < n * C; i++) ap[i] = from_bf16(to_bf16(sqrt_c * from_bf16(cr[i])));
+        cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, (int)n, (int)(2 * R), (int)C, 1.0f, ap, (int)C, pv.data(), (int)C, 0.0f, op, (int)(2 * R));
+        t = (uint16_t *)tsv->data() + c0 * 2 * R;
+        for (int64_t i = 0; i < n * 2 * R; i++) t[i] = to_bf16(op[i]);
+    }
+    w.owned_bf16("tg", tg, {V, R});
+    w.owned_bf16("tsv", tsv, {V, 2 * R});
+}
+
+void convert_dspine(const std::string &src, const std::string &dst, const std::string &target) {
+    const Json cfg = json_parse_file(src + "/config.json");
+    const Json &d = cfg.at("dflash_config"), &br = d.at("selected_prefix_code_bridge");
+    auto num = [&](const Json &j, const char *k) { return j.at(k).as_int(); };
+    const int64_t H = num(cfg, "hidden_size"), L = num(cfg, "num_hidden_layers"), V = num(cfg, "vocab_size");
+    if (H != 5120 || L != 5 || num(cfg, "num_attention_heads") != 32 || num(cfg, "num_key_value_heads") != 8 || num(cfg, "head_dim") != 128 ||
+        num(cfg, "intermediate_size") != 17408 || num(br, "code_size") != 1024 || num(br, "rank") != 512 ||
+        num(cfg.at("code_bridge_second_pass"), "head_topk") != 16 || d.at("selected_prefix_feature_layers").arr.size() != (size_t)L ||
+        d.at("selected_prefix_feature_write_mode").as_string() != "independent" || d.at("selected_prefix_terminal").b)
+        MINF_FAIL("convert: %s is not a DSpine draft with the Qwen3.8-27B-DSpine-b16 layout", src.c_str());
+    std::string layers;
+    for (const Json &x : d.at("target_layer_ids").arr) layers += (layers.empty() ? "" : ",") + std::to_string(x.as_int());
+    const QwenConfig tc = load_qwen_config(target);
+    if (tc.hidden != H || tc.vocab != V || num(cfg, "num_target_layers") != tc.layers)
+        MINF_FAIL("convert: draft %s does not match target %s", src.c_str(), target.c_str());
+    WeightFile tw = load_weights(target), wf = load_weights(src);
+    if (tw.format != "mtw") MINF_FAIL("convert: dspine target %s must be a converted mtw directory", target.c_str());
+    Writer tgt(tw), w(wf);
+    const Tensor &head_w = tgt.get("lm_head.weight"), &head_sb = tgt.get("lm_head.sb");
+    if (head_w.dtype != DType::U32 || head_w.shape != std::vector<int64_t>{V, H / 8}) MINF_FAIL("convert: target lm_head must be MLX 4-bit");
+    for (const char *v : {"draft_block_causal_version", "last_write_refine_version", "selected_prefix_bridge.independent_write_version",
+                          "selected_prefix_bridge.terminal_disabled_version"}) {
+        const Tensor &t = w.get(v);
+        int64_t x = 0;
+        memcpy(&x, t.data, 8);
+        if (x != 1) MINF_FAIL("convert: unsupported %s %lld", v, (long long)x);
+    }
+    const Tensor &out_w = w.get("selected_prefix_bridge.out.weight");
+    for (uint64_t i = 0; i < out_w.bytes / 2; i++)
+        if (((const uint16_t *)out_w.data)[i] & 0x7fff) MINF_FAIL("convert: dspine terminal projection is not zero");
+    w.q4("fc", {&w.get("fc.weight")});
+    w.f32("hidden_norm", "hidden_norm.weight");
+    w.f32("norm", "norm.weight");
+    std::vector<const Tensor *> ctx;
+    for (int64_t l = 0; l < L; l++) {
+        const std::string p = "layers." + std::to_string(l) + ".", a = p + "self_attn.", q = "l" + std::to_string(l) + ".";
+        w.f32(q + "in_norm", p + "input_layernorm.weight");
+        w.f32(q + "post_norm", p + "post_attention_layernorm.weight");
+        w.f32(q + "q_norm", a + "q_norm.weight");
+        w.f32(q + "k_norm", a + "k_norm.weight");
+        w.q4(q + "attn_in", {&w.get(a + "q_proj.weight"), &w.get(a + "k_proj.weight"), &w.get(a + "v_proj.weight")});
+        w.q4(q + "attn_out", {&w.get(a + "o_proj.weight")});
+        w.q4(q + "gate_up", {&w.get(p + "mlp.gate_proj.weight"), &w.get(p + "mlp.up_proj.weight")});
+        w.q4(q + "down", {&w.get(p + "mlp.down_proj.weight")});
+        ctx.push_back(&w.get(a + "k_proj.weight"));
+        ctx.push_back(&w.get(a + "v_proj.weight"));
+    }
+    w.q4("ctx_kv", ctx);
+    const std::string b = "selected_prefix_bridge.";
+    w.cat("read", {&w.get(b + "early_read_weights"), &w.get(b + "read_weight")}, {L, 1024, H});
+    w.cat("packed", {&w.get(b + "gate.weight"), &w.get(b + "predecessor_gate.weight"), &w.get(b + "prev.weight")}, {1536, 1024});
+    w.f32("gate_bias", b + "gate.bias");
+    w.cat("write_w", {&w.get(b + "feature_write_weights")}, {L, H, 512});
+    w.cat("codebook", {&w.get(b + "codebook")}, {V, 1024});
+    serial_tables(w, head_w, head_sb, V, H);
+    char meta[512];
+    snprintf(meta, sizeof meta,
+             "\"model\":\"dspine\",\"q4\":\"xor8\",\"target_layers\":\"%s\",\"block\":\"%lld\",\"window\":\"%lld\",\"mask_token\":\"%lld\","
+             "\"theta\":\"%.9g\",\"eps\":\"%.9g\",\"bridge_eps\":\"%.9g\",\"target_lm_head\":\"%llu\"",
+             layers.c_str(), (long long)num(cfg, "block_size"), (long long)num(cfg, "sliding_window"), (long long)num(d, "mask_token_id"),
+             cfg.at("rope_theta").as_double(), cfg.at("rms_norm_eps").as_double(), br.at("eps").as_double(), (unsigned long long)dspine_lm_head_id(head_sb));
+    w.write(dst, meta);
+    std::error_code ec;
+    std::filesystem::copy_file(src + "/config.json", dst + "/config.json", std::filesystem::copy_options::overwrite_existing, ec);
+    if (ec) MINF_FAIL("convert: copy %s/config.json: %s", src.c_str(), ec.message().c_str());
+}
+
 }
 
 void convert_model(const std::string &src, const std::string &dst, const std::string &extra) {
     bool gguf = src.size() > 5 && src.compare(src.size() - 5, 5, ".gguf") == 0;
     if (gguf && extra.empty()) MINF_FAIL("convert: a gguf source needs the HF config directory as third argument");
     std::string cfg_dir = gguf ? extra : src;
+    if (!gguf) {
+        const Json c = json_parse_file(src + "/config.json");
+        const Json *arch = c.find("architectures");
+        if (arch && !arch->arr.empty() && arch->arr[0].as_string() == "DSpineDraftModel") {
+            if (extra.empty()) MINF_FAIL("convert: a DSpine draft needs the converted Qwen mtw directory as third argument");
+            return convert_dspine(src, dst, extra);
+        }
+    }
     if (!gguf && json_parse_file(src + "/config.json").at("model_type").as_string() == "inkling2_loop") {
         if (!extra.empty()) MINF_FAIL("convert: an inkling source takes no third argument");
         return convert_inkling(src, dst);

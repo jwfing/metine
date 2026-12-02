@@ -50,6 +50,7 @@ Generation is synchronous: encode, commit, wait, read back a few bytes. Greedy d
 | `src/inkling_ref.h`, `src/inkling_ref.cpp` | `InklingRef`: Inkling CPU fp32 reference; reads native, GGUF or mtw |
 | `src/inkling_gpu.h`, `src/inkling_gpu.cpp` | `InklingGpu`: decode, batched prefill, `InkTune`, memory budget, prompt cache |
 | `src/dspark_gpu.h`, `src/dspark_gpu.cpp` | `DsparkGpu`: DSpark draft (Inkling's MTP head) for greedy and sampled speculative decoding |
+| `src/dspine_gpu.h`, `src/dspine_gpu.cpp` | `DspineGpu`: DSpine block draft for Qwen (greedy), fed by hidden states captured from 5 Qwen layers |
 | `src/tune.h`, `src/tune.cpp` | `minf tune`: measures Inkling prefill parameters and writes the tune file |
 | `src/server.h`, `src/server.cpp` | `minf serve`: OpenAI-compatible HTTP server |
 | `src/log.h` | `MINF_LOG`, `MINF_FAIL`, `MinfError` |
@@ -71,6 +72,7 @@ Generation is synchronous: encode, commit, wait, read back a few bytes. Greedy d
 | `inkling_prefill.metal` | Inkling batched prefill: Q8_0 GEMV / `matmul2d`, gate matmuls, batched attention, convolution and residual, expert grouping |
 | `moe.metal` | Inkling MoE: routing / top-8, NVFP4 / MXFP8 expert GEMV, grouped GEMV, `matmul2d` experts |
 | `dspark.metal` | DSpark draft: context mix, QKV + RoPE, attention, Markov head |
+| `dspine.metal` | DSpine draft: hidden-state capture, head norm + RoPE, sliding-window block attention, code bridge |
 | `conv.h` | Shared short-convolution helper |
 
 Kernels are compiled ahead of time with `xcrun metal -std=metal4.1 -O3` into `build/minf.metallib` (`-mmacosx-version-min=26.0`). The binary has no runtime shader compilation; `minf_metallib()` loads the library from the directory of the resolved executable path. Host code targets `-mcpu=apple-m1` and macOS 26, so one build runs on every Apple Silicon Mac with Metal 4.
@@ -84,17 +86,18 @@ Kernels are compiled ahead of time with `xcrun metal -std=metal4.1 -O3` into `bu
 - a `.gguf` file (version 3)
 - a `.safetensors` file
 
-Files are mmapped read-only. Tensor metadata (name, dtype, shape, bytes, pointer) is checked against the file size and the dtype's block layout. Nothing is copied: the GPU paths map the same pages as no-copy buffers. Supported dtypes are F32, F16, BF16, U32, U8, F8_E4M3, Q8_0, Q2_K, Q4_K, Q6_K, IQ1_M, IQ2_XXS / XS / S, IQ3_XXS / S, IQ4_NL and IQ4_XS.
+Files are mmapped read-only. Tensor metadata (name, dtype, shape, bytes, pointer) is checked against the file size and the dtype's block layout. Nothing is copied: the GPU paths map the same pages as no-copy buffers. Supported dtypes are F32, F16, BF16, U32, U8, I64, F8_E4M3, Q8_0, Q2_K, Q4_K, Q6_K, IQ1_M, IQ2_XXS / XS / S, IQ3_XXS / S, IQ4_NL and IQ4_XS.
 
 ## Conversion (`src/convert.cpp`)
 
 ```
 minf convert <mlx_model_dir> <out_dir> [mlx_mtp_dir]   # Qwen MLX 4-bit, optional MTP head
+minf convert <dspine_dir> <out_dir> <qwen_mtw_dir>     # DSpine draft for that Qwen mtw
 minf convert <model.gguf> <out_dir> <hf_config_dir>    # Qwen GGUF; config and tokenizer from HF
 minf convert <inkling_dir> <out_dir>                   # Inkling native safetensors
 ```
 
-The converter dispatches on `model_type` (`qwen3_5` or `inkling2_loop`). For GGUF it checks the hyperparameters and the full vocabulary against the HF directory. It writes `model.mtw` and copies `config.json`, `generation_config.json`, `tokenizer.json` and `chat_template.jinja`.
+The converter dispatches on `model_type` (`qwen3_5` or `inkling2_loop`), or on the `DSpineDraftModel` architecture. For GGUF it checks the hyperparameters and the full vocabulary against the HF directory. It writes `model.mtw` and copies `config.json`, `generation_config.json`, `tokenizer.json` and `chat_template.jinja`.
 
 ## mtw format
 

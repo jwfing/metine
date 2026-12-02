@@ -1,6 +1,7 @@
 #include "chat.h"
 #include "convert.h"
 #include "dspark_gpu.h"
+#include "dspine_gpu.h"
 #include "inkling_gpu.h"
 #include "json.h"
 #include "log.h"
@@ -234,13 +235,58 @@ int run_inkling(const Args &a, const std::string &dir) {
     return 0;
 }
 
+int run_qwen_dspine(const Args &a, QwenGpu &model, Tokenizer &tok, const std::vector<int32_t> &prompt, const std::set<int32_t> &eos, int n_max,
+                    const SamplerParams &sp) {
+    if (sp.temperature != 0 || sp.presence_penalty != 0 || sp.repetition_penalty != 1 || a.kv.count("--prompt-cache"))
+        MINF_FAIL("--dspine needs --temp 0, --presence 0, --repeat 1 and no --prompt-cache");
+    model.prefill_chunk = (uint32_t)integer(a, "--prefill-chunk", "512", 1, 1024);
+    DspineGpu draft(model, a.get("--dspine", ""));
+    const uint32_t block = (uint32_t)integer(a, "--spec", "8", 2, std::min(draft.max_block, model.max_batch()));
+    if (prompt.size() + (size_t)n_max + block > model.max_ctx) MINF_FAIL("prompt plus -n plus --spec exceeds --ctx %u", model.max_ctx);
+    MINF_LOG("sampling path: gpu greedy, dspine speculative, block %u", block);
+    const double t0 = now();
+    std::vector<int32_t> out;
+    std::string shown;
+    size_t printed = 0;
+    auto emit = [&](int32_t id) {
+        if (eos.count(id) || (int)out.size() >= n_max) return false;
+        if (out.empty()) MINF_LOG("first token %.0f ms after start of prompt processing", (now() - t0) * 1e3);
+        out.push_back(id);
+        tok.decode_append(id, shown);
+        const size_t done = complete_utf8(shown);
+        fwrite(shown.data() + printed, 1, done - printed, stdout);
+        fflush(stdout);
+        printed = done;
+        return (int)out.size() < n_max;
+    };
+    std::vector<int32_t> pend{draft.prefill(prompt.data(), (uint32_t)prompt.size())};
+    const double t1 = now();
+    for (bool go = true; go;) {
+        for (int32_t id : pend)
+            if (!(go = emit(id))) break;
+        if (go) pend = draft.step(std::min(block, (uint32_t)(n_max - (int)out.size()) + 1));
+    }
+    const double t2 = now();
+    fwrite(shown.data() + printed, 1, shown.size() - printed, stdout);
+    printf("\n");
+    MINF_LOG("prompt %zu tokens processed in %.0f ms", prompt.size(), (t1 - t0) * 1e3);
+    MINF_LOG("generated %zu tokens", out.size());
+    if (out.size() > 1) MINF_LOG("decode %zu tokens %.2f tok/s", out.size() - 1, (out.size() - 1) / (t2 - t1));
+    MINF_LOG("dspine: %llu verify rounds, block %u, %.2f tokens per round", (unsigned long long)draft.rounds, block,
+             draft.rounds ? 1.0 + (double)draft.accepted / draft.rounds : 0.0);
+    return 0;
+}
+
 int cmd_run(int argc, char **argv) {
     Args a = parse(argc, argv, {"--raw", "--no-think"},
                    {"-m", "-p", "-n", "--effort", "--temp", "--top-k", "--top-p", "--min-p", "--presence", "--repeat",
-                    "--seed", "--ctx", "--spec", "--prefill-chunk", "--prompt-cache", "--dspark"});
+                    "--seed", "--ctx", "--spec", "--prefill-chunk", "--prompt-cache", "--dspark", "--dspine"});
     std::string dir = a.get("-m", "");
     if (dir.empty() || !a.kv.count("-p")) MINF_FAIL("run needs -m <model_dir> and -p <prompt>");
-    if (json_parse_file(dir + "/config.json").at("model_type").as_string() == "inkling2_loop") return run_inkling(a, dir);
+    if (json_parse_file(dir + "/config.json").at("model_type").as_string() == "inkling2_loop") {
+        if (a.kv.count("--dspine")) MINF_FAIL("--dspine applies to qwen models only");
+        return run_inkling(a, dir);
+    }
     if (a.kv.count("--dspark")) MINF_FAIL("--dspark applies to inkling models only");
     check_qwen(dir);
     bool think = !a.flags.count("--no-think");
@@ -267,6 +313,7 @@ int cmd_run(int argc, char **argv) {
     std::set<int32_t> eos = eos_ids(dir);
     QwenGpu model(dir, (uint32_t)integer(a, "--ctx", "32768", 256, 262144));
     model.warmup();
+    if (a.kv.count("--dspine")) return run_qwen_dspine(a, model, tok, prompt, eos, n_max, sp);
     Sampler sampler(sp);
     const bool greedy = sp.temperature == 0, gpu_top = !greedy && sp.top_k >= 1 && sp.top_k <= 32;
     const int spec_k = (int)integer(a, "--spec", model.has_mtp ? std::to_string(kMtpDraft) : "0", 0, 7);
@@ -471,11 +518,12 @@ void usage() {
                     "  minf tune -m <inkling_mtw_dir>\n"
                     "  minf run -m <mtw_dir> -p <prompt> [--raw] [--no-think] [--effort none|minimal|low|medium|high|xhigh|max] [-n N] [--ctx N]\n"
                     "          [--temp T] [--top-k K] [--top-p P] [--min-p P] [--presence X] [--repeat X] [--seed S] [--spec K] [--prefill-chunk N]\n"
-                    "          [--prompt-cache FILE]\n"
+                    "          [--prompt-cache FILE] [--dspine <dspine_mtw_dir>]\n"
                     "  minf bench -m <mtw_dir> [-p N] [-n N] [--prefill-chunk N]\n"
                     "  minf convert <mlx_model_dir> <out_dir> [mlx_mtp_dir]\n"
                     "  minf convert <model.gguf> <out_dir> <hf_config_dir>\n"
                     "  minf convert <inkling_dir> <out_dir>\n"
+                    "  minf convert <dspine_draft_dir> <out_dir> <qwen_mtw_dir>\n"
                     "  minf serve --models name=mtw_dir[,name=mtw_dir...] [--port 8080] [--ctx N] [--cache-gb 8]\n"
                     "          [--dspark <inkling draft gguf>]\n");
     exit(1);
