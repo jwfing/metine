@@ -237,14 +237,16 @@ int run_inkling(const Args &a, const std::string &dir) {
 
 int run_qwen_dspine(const Args &a, QwenGpu &model, Tokenizer &tok, const std::vector<int32_t> &prompt, const std::set<int32_t> &eos, int n_max,
                     const SamplerParams &sp) {
-    if (sp.temperature != 0 || sp.presence_penalty != 0 || sp.repetition_penalty != 1 || a.kv.count("--prompt-cache"))
-        MINF_FAIL("--dspine needs --temp 0, --presence 0, --repeat 1 and no --prompt-cache");
+    if (a.kv.count("--prompt-cache")) MINF_FAIL("--dspine does not support --prompt-cache");
     model.prefill_chunk = (uint32_t)integer(a, "--prefill-chunk", "512", 1, 1024);
     DspineGpu draft(model, a.get("--dspine", ""));
     const uint32_t max_block = std::min(draft.max_block, model.max_batch());
     const uint32_t block = (uint32_t)integer(a, "--spec", std::to_string(max_block), 2, max_block);
     if (prompt.size() + (size_t)n_max + block > model.max_ctx) MINF_FAIL("prompt plus -n plus --spec exceeds --ctx %u", model.max_ctx);
-    MINF_LOG("sampling path: gpu greedy, dspine speculative, block %u", block);
+    const bool gpu_greedy = sp.temperature == 0 && sp.presence_penalty == 0 && sp.repetition_penalty == 1;
+    Sampler sampler(sp);
+    Sampler *smp = gpu_greedy ? nullptr : &sampler;
+    MINF_LOG("sampling path: %s, dspine speculative, block %u", gpu_greedy ? "gpu greedy" : "cpu acceptance", block);
     const double t0 = now();
     std::vector<int32_t> out;
     std::string shown;
@@ -260,12 +262,13 @@ int run_qwen_dspine(const Args &a, QwenGpu &model, Tokenizer &tok, const std::ve
         printed = done;
         return (int)out.size() < n_max;
     };
-    std::vector<int32_t> pend{draft.prefill(prompt.data(), (uint32_t)prompt.size())};
+    draft.prefill(prompt.data(), (uint32_t)prompt.size() - 1);
+    std::vector<int32_t> pend{draft.first(prompt.back(), smp)};
     const double t1 = now();
     for (bool go = true; go;) {
         for (int32_t id : pend)
             if (!(go = emit(id))) break;
-        if (go) pend = draft.step(std::min(block, (uint32_t)(n_max - (int)out.size()) + 1));
+        if (go) pend = draft.step(std::min(block, (uint32_t)(n_max - (int)out.size()) + 1), smp);
     }
     const double t2 = now();
     fwrite(shown.data() + printed, 1, shown.size() - printed, stdout);
@@ -494,7 +497,7 @@ int cmd_bench(int argc, char **argv) {
 }
 
 int cmd_serve(int argc, char **argv) {
-    Args a = parse(argc, argv, {}, {"--models", "--port", "--ctx", "--cache-gb", "--dspark"});
+    Args a = parse(argc, argv, {}, {"--models", "--port", "--ctx", "--cache-gb", "--dspark", "--dspine"});
     const std::string spec = a.get("--models", "");
     if (spec.empty()) MINF_FAIL("serve needs --models name=dir[,name=dir...]");
     std::map<std::string, std::string> models;
@@ -510,7 +513,7 @@ int cmd_serve(int argc, char **argv) {
         b = e + 1;
     }
     return serve(models, first, (uint32_t)integer(a, "--ctx", "32768", 256, 1 << 20), (int)integer(a, "--port", "8080", 1, 65535),
-                 num(a, "--cache-gb", "8", 0, 1024), a.get("--dspark", ""));
+                 num(a, "--cache-gb", "8", 0, 1024), a.get("--dspark", ""), a.get("--dspine", ""));
 }
 
 void usage() {
@@ -527,7 +530,7 @@ void usage() {
                     "  minf convert <inkling_dir> <out_dir>\n"
                     "  minf convert <dspine_draft_dir> <out_dir> <qwen_mtw_dir>\n"
                     "  minf serve --models name=mtw_dir[,name=mtw_dir...] [--port 8080] [--ctx N] [--cache-gb 8]\n"
-                    "          [--dspark <inkling draft gguf>]\n");
+                    "          [--dspark <inkling draft gguf>] [--dspine <dspine_mtw_dir>]\n");
     exit(1);
 }
 

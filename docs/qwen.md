@@ -164,7 +164,7 @@ Result: 44.7 tok/s on the regression code prompt (2.43× the fastest non-specula
 
 ## DSpine block drafts
 
-[DSpine](https://github.com/Tencent/DSpine) (`tencent/Qwen3.8-27B-DSpine-b16`) is a 5-layer draft model that proposes a whole block of tokens in one forward pass. `minf run --dspine <dir> --spec B` drafts B − 1 tokens per round (B from 2 to 16, default 16) and verifies the prefix that the cost model picks (see Adaptive verify length). Greedy only; the server does not use it yet.
+[DSpine](https://github.com/Tencent/DSpine) (`tencent/Qwen3.8-27B-DSpine-b16`) is a 5-layer draft model that proposes a whole block of tokens in one forward pass. `minf run --dspine <dir> --spec B` drafts B − 1 tokens per round (B from 2 to 16, default 16) and verifies the prefix that the cost model picks (see Adaptive verify length). It works with greedy decoding and with sampling. `minf serve --dspine <dir>` uses it for every request to a Qwen model whose `lm_head` matches the draft; that model then does not use MTP.
 
 Source: `src/dspine_gpu.cpp`, kernels in `src/kernels/dspine.metal`.
 
@@ -174,18 +174,20 @@ Source: `src/dspine_gpu.cpp`, kernels in `src/kernels/dspine.metal`.
 
 - fc, attention and FFN matrices are quantized to MLX affine 4-bit (group 64) with the same layout as the main model. The k and v projections of all 5 layers are also stored fused as `ctx_kv` for context rows.
 - The code bridge (read and write projections, packed gate weights, codebook) stays BF16.
-- The greedy refinement tables `tg` = (lm_head ⊙ norm) · W_write and `tsv` = √C · codebook · [G_pred; A]ᵀ are computed from the target's 4-bit `lm_head` with Accelerate. The file records an identifier of that `lm_head`; loading with a different target is an error.
+- The refinement tables `tg` = (lm_head ⊙ norm) · W_write and `tsv` = √C · codebook · [G_pred; A]ᵀ are computed from the target's 4-bit `lm_head` with Accelerate. The file records an identifier of that `lm_head`; loading with a different target is an error.
 
 ### Draft
 
 - **Context.** During prefill and verify the main model copies its residual stream after layers 1, 16, 31, 46 and 61 into a capture buffer. For every committed token the draft computes `hidden_norm(fc(concat))` and appends k and v (k-norm, RoPE θ = 10⁷) to its own KV cache in each of its 5 layers.
 - **Block.** The block is [anchor, mask × (B − 1)] at positions after the context. Each layer runs the main model's batched GEMV kernels (norm, q/k/v, o, SwiGLU, down) and `spn_attn`, a `matmul2d` attention over the 8192-token sliding window with causal masking inside the block.
 - **Code bridge.** After each layer, each row's normalized state is read into a 1024-dim code, row 0 takes the anchor's codebook row, and row t receives a gated message from row t − 1 (`spn_mm` BF16 matmuls, `spn_code`, `spn_msg`, `spn_write`).
-- **Tail.** The final rows go through the shared `lm_head`; `topk_partial` gives 16 candidates per row. The CPU then walks the rows: each candidate's score is its logit from the pre-write state plus rms · m · tg[candidate], where m depends on the previous draft token through `tsv`. This takes 0.15–0.5 ms.
+- **Tail.** The final rows go through the shared `lm_head`; `topk_partial` gives 16 candidates per row. The CPU then walks the rows: each candidate's score is its logit from the pre-write state plus rms · m · tg[candidate], where m depends on the previous draft token through `tsv`. Greedy decoding takes the best score. With sampling the CPU applies the request's penalties, temperature, top-k and top-p to the 16 scores, draws the draft from that distribution q and keeps q for the acceptance test. This takes 0.15–0.5 ms.
 
 ### Verify and rollback
 
 The same as MTP: verify [anchor, d1..d(B−1)], accept the leading matches, emit them plus the main model's token at the first mismatch. DeltaNet layers replay the accepted tokens from the history buffer; the accepted rows' captured hidden states become draft context at the start of the next round.
+
+Greedy decoding without penalties picks the main model's tokens on the GPU. Sampling, and greedy decoding with presence or repetition penalties, read the verify logits on the CPU: `Sampler::speculate` accepts each draft x with probability min(1, p(x) / q(x)) and samples the residual max(p − q, 0) at the first rejection, so the output follows the main model's distribution. This costs 0.17 ms per round with top-k 20 and 1.5 ms with top-k 0.
 
 ### Adaptive verify length
 
@@ -196,6 +198,8 @@ The draft always proposes B − 1 tokens; drafting fewer saves little (7.8 ms fo
 | Acceptance | 0.985 | 0.935 | 0.856 | 0.779 | 0.684 | 0.572 | 0.43 |
 
 With P_i the product of the first i acceptances, `verify_len` verifies the n = r + 1 tokens that maximize `(1 + P_1 + … + P_r) / (D(B) + T_v(n) + L × (0.3 + 0.04 n))`, where D is the draft cost table, T_v the batched verify table above and L the context in thousands of tokens. An offline replay of the 851 rounds compared policies (mean tok/s over the 10 prompts): fixed B = 5: 40.6, fixed B = 16: 39.3, B = 16 with this verify length: 46.9, and switching between B = 5 and 16 on recent verify lengths: 47.5 at best, which was not worth the extra state.
+
+Sampling uses the same table. Under sampling the measured acceptance is lower below c = 0.95 (0.77 at 0.90–0.95, 0.28 below 0.30, 4350 drafts), but a table fitted to those numbers verifies shorter prefixes and was not faster: over two seeds and two sampling settings the means were within run-to-run noise (±3 tok/s).
 
 ### Performance
 
@@ -218,6 +222,29 @@ Decode tok/s, `--temp 0 --presence 0 --no-think -n 256` (MTP with `--spec 7`, DS
 | Mean | 38.4 | **46.8** | 42.4 |
 
 DSpine is 22% faster than MTP on average and up to 1.67× on code. On free prose and Chinese its drafts are accepted less often (about 2 tokens per round on the Chinese prompt) and MTP is faster.
+
+Sampled decode tok/s, `--no-think -n 256 --seed 1`, A = `--temp 0.7 --top-p 0.8 --presence 1.5` (the non-thinking defaults), B = `--temp 1.0 --top-p 0.95 --presence 0`. Each run samples a different text, so single prompts vary by several tok/s:
+
+| Prompt | MTP, A | DSpine, A | MTP, B | DSpine, B |
+|---|---|---|---|---|
+| Short question about hash maps | 37.4 | 37.1 | 40.0 | 36.4 |
+| Document summary (1743 tokens) | 44.8 | 64.6 | 46.9 | 55.7 |
+| Python ISO 8601 parser with tests | 48.1 | 79.2 | 46.9 | 72.8 |
+| Refrigerator for a ten-year-old | 33.7 | 29.9 | 36.1 | 29.2 |
+| Shanghai history (Chinese) | 26.4 | 23.4 | 27.6 | 23.4 |
+| Average speed, step by step | 51.3 | 57.1 | 52.4 | 60.2 |
+| Bash: 10 largest files | 39.8 | 62.5 | 43.4 | 40.0 |
+| Lighthouse short story | 29.8 | 22.8 | 30.4 | 25.3 |
+| English to French sentence | 39.5 | 35.1 | 35.6 | 34.9 |
+| C++ thread-safe LRU cache | 38.5 | 46.2 | 39.4 | 36.6 |
+| Mean, seed 1 | 38.9 | **45.8** | 39.9 | **41.5** |
+| Mean, seed 2 | 38.4 | **42.0** | 40.5 | **44.7** |
+
+With sampling DSpine is about 10% faster than MTP on average (14% for A, 7% for B over both seeds); fewer drafts are accepted than with greedy decoding.
+
+### Server
+
+`minf serve --dspine <dir>` loads the draft next to each Qwen model it fits and logs drafts verified and tokens emitted per request. The prompt cache stores the draft's KV rows (20 KB per token) with the main model's state and no MTP state. `tests/check_serve_dspine.py` checks greedy replies against the MTP server, prompt-cache hits, seeded sampling and sampling with top-k 0 and penalties.
 
 ## Prompt cache and state snapshots
 
@@ -257,6 +284,7 @@ Because of int8 prefill, greedy output after a prompt can diverge from an fp32 t
 - IQ3_S decode is about 12% slower than llama.cpp on the same file, and IQ3_S has no batched prefill (about 16 tok/s prompt processing).
 - Prefill GEMM reaches 62% of the int8 × int4 `matmul2d` peak. The per-group MLX scales and biases force a readout every 64 elements of K.
 - Batched verify is limited to 16 tokens (8 without `matmul2d`); MTP drafts are limited to 7.
-- DSpine drafts are greedy only and are not used by the server. On Chinese and free prose they are slower than MTP.
+- DSpine does not support `--prompt-cache` in `minf run`. On Chinese and free prose it is slower than MTP.
+- Greedy decoding with penalties under DSpine picks tokens from batched verify logits, which can differ from token-by-token logits at near ties: the Chinese prompt with presence 1.5 diverges after 183 tokens at a top-2 logit gap of 3 × 10⁻⁴.
 - Prompt cache reuse needs an exact token prefix. With 4 new tokens the first token takes about 0.2 s, and dozens of new tokens about 0.28 s.
 - No vision input and no concurrent requests.

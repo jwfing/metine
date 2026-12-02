@@ -180,7 +180,7 @@ build/minf run \
   --spec 7
 ```
 
-For greedy decoding, the [DSpine](https://github.com/Tencent/DSpine) block draft is 22% faster than MTP on average and up to 1.67× on code (see the [Qwen model guide](docs/qwen.md#dspine-block-drafts)). Convert it against the Qwen mtw directory, then pass it to `minf run`:
+The [DSpine](https://github.com/Tencent/DSpine) block draft is faster than MTP on average: 22% for greedy decoding (up to 1.67× on code) and about 10% with sampling (see the [Qwen model guide](docs/qwen.md#dspine-block-drafts)). Convert it against the Qwen mtw directory, then pass it to `minf run` or `minf serve` with `--dspine`:
 
 ```sh
 .venv/bin/hf download tencent/Qwen3.8-27B-DSpine-b16 \
@@ -256,7 +256,7 @@ Use [GitHub issues](https://github.com/jwfing/minf/issues) for reproducible bugs
 
 - Qwen prefill follows the int8 NAX GEMM structure from [MLX pull request #4802](https://github.com/ml-explore/mlx/pull/4802).
 - Confidence-based MTP draft truncation adapts the D-cut idea from [nanoattention](https://github.com/justrach/nanoattention).
-- The DSpine draft model and its greedy refinement tail follow [Tencent/DSpine](https://github.com/Tencent/DSpine) (Apache 2.0); weights are `tencent/Qwen3.8-27B-DSpine-b16`.
+- The DSpine draft model and its refinement tail follow [Tencent/DSpine](https://github.com/Tencent/DSpine) (Apache 2.0); weights are `tencent/Qwen3.8-27B-DSpine-b16`.
 - GGUF quantization formats and lookup tables come from llama.cpp and ggml under the MIT license. See [licenses/ggml-MIT.txt](licenses/ggml-MIT.txt).
 - [mlx-lm](https://github.com/ml-explore/mlx-lm), [transformers](https://github.com/huggingface/transformers), and [llama.cpp](https://github.com/ggml-org/llama.cpp) provide correctness references and performance baselines.
 

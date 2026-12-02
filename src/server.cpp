@@ -2,6 +2,7 @@
 
 #include "chat.h"
 #include "dspark_gpu.h"
+#include "dspine_gpu.h"
 #include "inkling_gpu.h"
 #include "json.h"
 #include "log.h"
@@ -48,8 +49,9 @@ struct Engine {
     uint32_t ctx = 0;
     std::unique_ptr<QwenGpu> qwen;
     std::unique_ptr<InklingGpu> ink;
-    std::string dspark;
+    std::string dspark, dspine;
     std::unique_ptr<DsparkGpu> draft;
+    std::unique_ptr<DspineGpu> spine;
     std::unique_ptr<Tokenizer> tok;
     std::set<int32_t> eos;
     std::unordered_map<int32_t, std::string> markers;
@@ -75,6 +77,7 @@ std::set<int32_t> read_eos(const std::string &dir) {
 void load(Engine &e, const std::string &name, const std::string &dir, uint32_t ctx) {
     const double t0 = now();
     e.draft.reset();
+    e.spine.reset();
     e.qwen.reset();
     e.ink.reset();
     e.name = name, e.dir = dir, e.ctx = ctx;
@@ -94,10 +97,14 @@ void load(Engine &e, const std::string &name, const std::string &dir, uint32_t c
     } else {
         e.qwen = std::make_unique<QwenGpu>(dir, ctx);
         e.qwen->warmup();
+        if (!e.dspine.empty() && DspineGpu::fits(*e.qwen, e.dspine)) e.spine = std::make_unique<DspineGpu>(*e.qwen, e.dspine);
+        else if (!e.dspine.empty()) MINF_LOG("serve: dspine draft %s was converted for another Qwen model, %s uses mtp", e.dspine.c_str(), name.c_str());
     }
     MINF_LOG("serve: model %s (%s) ready in %.2f s, GPU memory %.2f GB", name.c_str(), dir.c_str(), now() - t0,
             (e.inkling ? e.ink->gpu.allocated() : e.qwen->gpu.allocated()) / 1e9);
 }
+
+bool use_mtp(const Engine &e) { return !e.inkling && e.qwen->has_mtp && !e.spine; }
 
 uint32_t cache_restore(Engine &e, const std::vector<int32_t> &head) {
     auto best = e.cache.end();
@@ -108,9 +115,9 @@ uint32_t cache_restore(Engine &e, const std::vector<int32_t> &head) {
     if (best == e.cache.end()) return 0;
     e.cache.splice(e.cache.begin(), e.cache, best);
     const Engine::Cached &c = e.cache.front();
-    if (!e.inkling) return e.qwen->restore(c.state, head, e.qwen->has_mtp, "memory");
-    const uint32_t n = e.ink->restore(c.state, head, "memory");
+    const uint32_t n = e.inkling ? e.ink->restore(c.state, head, "memory") : e.qwen->restore(c.state, head, use_mtp(e), "memory");
     if (n && e.draft) e.draft->restore(c.draft, n);
+    if (n && e.spine) e.spine->restore(c.draft, n);
     return n;
 }
 
@@ -123,8 +130,9 @@ void cache_save(Engine &e, const std::vector<int32_t> &head) {
             ++it;
     std::vector<uint8_t> st, dr;
     if (e.inkling) e.ink->snapshot(head), st.swap(e.ink->snap);
-    else e.qwen->snapshot(head, e.qwen->has_mtp), st.swap(e.qwen->snap);
+    else e.qwen->snapshot(head, use_mtp(e)), st.swap(e.qwen->snap);
     if (e.draft) e.draft->snapshot((uint32_t)head.size(), dr);
+    if (e.spine) e.spine->snapshot((uint32_t)head.size(), dr);
     const uint64_t bytes = st.size() + dr.size();
     if (bytes > e.cache_budget) {
         MINF_LOG("prompt cache: state of %zu tokens (%.2f GB) exceeds the cache budget, not kept", head.size(), bytes / 1e9);
@@ -416,8 +424,8 @@ void chat(int fd, Engine &e, const Json &req, const std::map<std::string, std::s
     Sampler sampler(sp);
     minf_throw = false;
     const bool greedy = sp.temperature == 0;
-    const bool spec = !e.inkling && greedy && e.qwen->has_mtp && sp.presence_penalty == 0 && sp.repetition_penalty == 1;
-    const bool spec_sample = !e.inkling && !greedy && e.qwen->has_mtp;
+    const bool spec = use_mtp(e) && greedy && sp.presence_penalty == 0 && sp.repetition_penalty == 1;
+    const bool spec_sample = use_mtp(e) && !greedy;
     const bool ink_greedy = greedy && sp.presence_penalty == 0 && sp.repetition_penalty == 1;
     std::vector<int32_t> spec_in;
     std::vector<std::vector<Candidate>> spec_q;
@@ -426,6 +434,8 @@ void chat(int fd, Engine &e, const Json &req, const std::map<std::string, std::s
     const double t0 = now();
     const std::vector<int32_t> head(prompt.begin(), prompt.end() - 1);
     const uint64_t rounds0 = e.draft ? e.draft->rounds : 0, accepted0 = e.draft ? e.draft->accepted : 0;
+    const uint64_t spn_r0 = e.spine ? e.spine->rounds : 0, spn_a0 = e.spine ? e.spine->accepted : 0, spn_v0 = e.spine ? e.spine->verified : 0;
+    Sampler *spn_s = greedy && sp.presence_penalty == 0 && sp.repetition_penalty == 1 ? nullptr : &sampler;
     int32_t next;
     std::vector<int32_t> pending;
     const uint32_t cached = cache_restore(e, head);
@@ -437,7 +447,8 @@ void chat(int fd, Engine &e, const Json &req, const std::map<std::string, std::s
         else if (cached < head.size()) e.ink->prefill(head.data() + cached, (uint32_t)(head.size() - cached));
     } else {
         if (!cached) e.qwen->reset();
-        if (cached < head.size())
+        if (e.spine) e.spine->prefill(head.data() + cached, (uint32_t)(head.size() - cached));
+        else if (cached < head.size())
             e.qwen->prefill(head.data() + cached, (uint32_t)(head.size() - cached), e.qwen->has_mtp ? prompt.data() + 1 + cached : nullptr);
     }
     if (cached < head.size()) cache_save(e, head);
@@ -550,6 +561,16 @@ void chat(int fd, Engine &e, const Json &req, const std::map<std::string, std::s
             pending.pop_back();
         } else if (e.inkling) {
             tokid = greedy ? next : sampler.sample(e.ink->read_logits());
+        } else if (e.spine) {
+            if (pending.empty() && n_out == 0) {
+                pending.assign(1, e.spine->first(last, spn_s));
+            } else if (pending.empty()) {
+                const uint32_t block = std::min(std::min(e.spine->max_block, e.qwen->max_batch()), (uint32_t)(max_tokens - n_out) + 1);
+                const std::vector<int32_t> &em = e.spine->step(block, spn_s);
+                pending.assign(em.rbegin(), em.rend());
+            }
+            tokid = pending.back();
+            pending.pop_back();
         } else if (spec) {
             if (pending.empty() && spec_in.empty()) {
                 spec_in = e.qwen->greedy_draft(last, kDraftStage);
@@ -623,6 +644,11 @@ void chat(int fd, Engine &e, const Json &req, const std::map<std::string, std::s
     if (mtp_rounds)
         MINF_LOG("serve: mtp %llu verify rounds, %.2f drafts and %.2f tokens per round", (unsigned long long)mtp_rounds, (double)mtp_drafts / mtp_rounds,
                  (double)mtp_tokens / mtp_rounds);
+    if (e.spine && e.spine->rounds > spn_r0) {
+        const double r = (double)(e.spine->rounds - spn_r0);
+        MINF_LOG("serve: dspine %.0f verify rounds, %.2f drafts verified and %.2f tokens emitted per round", r, (double)(e.spine->verified - spn_v0) / r,
+                 1.0 + (double)(e.spine->accepted - spn_a0) / r);
+    }
     if (e.draft && e.draft->rounds > rounds0)
         MINF_LOG("serve: dspark %llu rounds, %.2f tokens per round", (unsigned long long)(e.draft->rounds - rounds0),
                  1.0 + (double)(e.draft->accepted - accepted0) / (double)(e.draft->rounds - rounds0));
@@ -653,10 +679,12 @@ void chat(int fd, Engine &e, const Json &req, const std::map<std::string, std::s
 
 }
 
-int serve(const std::map<std::string, std::string> &models, const std::string &first, uint32_t ctx, int port, double cache_gb, const std::string &dspark) {
+int serve(const std::map<std::string, std::string> &models, const std::string &first, uint32_t ctx, int port, double cache_gb, const std::string &dspark,
+          const std::string &dspine) {
     Engine e;
     e.cache_budget = (uint64_t)(cache_gb * 1e9);
     e.dspark = dspark;
+    e.dspine = dspine;
     signal(SIGPIPE, SIG_IGN);
     load(e, first, models.at(first), ctx);
     const int srv = socket(AF_INET, SOCK_STREAM, 0);

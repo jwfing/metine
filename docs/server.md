@@ -1,12 +1,13 @@
 # HTTP server
 
 ```
-minf serve --models inkling=models/inkling-2-mini-mtw,qwen=models/qwen3.8-27b-mtw [--port 8080] [--ctx 32768] [--cache-gb 8] [--dspark <draft gguf>]
+minf serve --models inkling=models/inkling-2-mini-mtw,qwen=models/qwen3.8-27b-mtw [--port 8080] [--ctx 32768] [--cache-gb 8] [--dspark <draft gguf>] [--dspine <dspine mtw dir>]
 ```
 
 - The server listens on 127.0.0.1 only. The default port is 8080 and the default context is 32768 tokens.
 - `--cache-gb` is the memory budget of the prompt cache (default 8 GB; 0 turns it off).
 - `--dspark` loads the DSpark draft (Inkling's MTP head as a Q8_0 GGUF) with every Inkling model and decodes Inkling speculatively, draft length 2. It is off by default: with sampling at temperature 1 it is slower than plain decoding ([inkling.md](inkling.md#dspark-speculative-decoding)).
+- `--dspine` loads the DSpine block draft (converted with `minf convert`) with every Qwen model whose `lm_head` it was converted against; a model it does not fit logs this and keeps MTP. With the draft loaded, all requests to that model decode with DSpine instead of MTP ([qwen.md](qwen.md#dspine-block-drafts)).
 - SIGPIPE is ignored; a failed send is treated as a client disconnect.
 - It loads the first model in `--models` at startup.
 - One model is resident at a time. When a request names a different model, the server frees the current one, then loads and warms up the new one.
@@ -81,7 +82,7 @@ The server keeps model states in memory so a request that extends an earlier pro
 - After prefilling the prompt minus its last token, the server snapshots the model state (the same layout as `minf run --prompt-cache`) and stores it with its tokens.
 - A request restores the longest stored entry whose tokens are a prefix of its prompt, then prefills the rest. A full hit prefills nothing.
 - A new entry replaces stored entries that are prefixes of it. When the budget is exceeded, the least recently used entries are dropped. Switching models clears the cache.
-- Qwen always prefills its MTP layer when the model has one, so entries serve both greedy MTP and other paths.
+- Qwen always prefills its MTP layer when the model has one, so entries serve both greedy MTP and other paths. With `--dspine` the entries hold the DSpine draft's KV rows instead of MTP state.
 - Each request logs the prompt length, the cached token count, prefill time and the cache size.
 
 Measured with pi on Inkling (ctx 65536): a 22,717-token prompt with 22,432 tokens cached prefilled in 0.63 s instead of about 25 s; restoring took 30–70 ms. A 22K-token Inkling state takes about 0.9 GB. Outputs equal a cold prefill (`tests/check_server.py`).
@@ -101,7 +102,9 @@ The prompt, minus its last token, is batch-prefilled (after restoring a cached p
 
 With `--dspark`, Inkling greedy requests without penalties compare drafts with the GPU argmax, and all other requests use CPU speculative sampling over the verified rows; the log reports tokens per round. Without it Inkling decodes one token per step.
 
-Qwen sampling requests use MTP speculative sampling with sampled drafts ([qwen.md](qwen.md#sampling-mode)); the log line `serve: mtp N verify rounds, D drafts and T tokens per round` reports the average draft length and tokens per verify round.
+With `--dspine`, Qwen greedy requests without penalties compare drafts with the GPU argmax and all other requests use CPU speculative sampling over the verified rows, with draft blocks of up to 16 tokens; the log line `serve: dspine N verify rounds, D drafts verified and T tokens emitted per round` reports each request.
+
+Without `--dspine`, Qwen sampling requests use MTP speculative sampling with sampled drafts ([qwen.md](qwen.md#sampling-mode)); the log line `serve: mtp N verify rounds, D drafts and T tokens per round` reports the average draft length and tokens per verify round.
 
 ## Errors
 

@@ -158,7 +158,7 @@ Status: `[ ]` open, `[x]` done, `[!]` tried and not adopted or not achieved (rea
 - [x] T15.1 Batched verify up to 16 tokens on the `matmul2d` path (nb = 16 at position 64: 100 ms vs 90 ms for nb = 8).
 - [x] T15.2 `DspineGpu` greedy drafts in `minf run --dspine`: mtw conversion with refinement tables, hidden-state capture from layers 1/16/31/46/61, 4-bit draft forward, code bridge, CPU refinement tail (code prompt 52.7 → 89.7 tok/s at block 16).
 - [x] T15.3 DSpine verify length from calibrated draft confidence and cost tables, block 16 by default (10-prompt mean 38.4 tok/s with MTP → 46.8).
-- [ ] T15.4 DSpine sampled drafts and use in the server.
+- [x] T15.4 DSpine sampled drafts (draft distribution over the 16 refined candidates, CPU acceptance) and `minf serve --dspine` with draft state in the prompt cache (sampled 10-prompt mean, two seeds and two settings: MTP 39.4 tok/s → DSpine 43.5).
 
 ## Later
 

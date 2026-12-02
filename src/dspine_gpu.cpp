@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstring>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace {
 
@@ -51,6 +52,13 @@ float bf16f(const uint8_t *p) {
     return f;
 }
 
+}
+
+bool DspineGpu::fits(const QwenGpu &target, const std::string &dir) {
+    const WeightFile w = load_weights(dir);
+    for (const auto &kv : w.st_meta)
+        if (kv.first == "target_lm_head") return target.lm_head.sb && std::stoull(kv.second) == dspine_lm_head_id(*target.lm_head.sb);
+    return false;
 }
 
 DspineGpu::DspineGpu(QwenGpu &target, const std::string &dir) : t(target), wf(load_weights(dir)) {
@@ -243,8 +251,8 @@ void DspineGpu::encode_draft(uint32_t T) {
     }
 }
 
-// Serial last-write refinement (greedy): walk the rows, scoring each row's top-16 candidates given the previous draft token.
-std::vector<int32_t> DspineGpu::tail(uint32_t T) {
+// Serial last-write refinement: walk the rows, scoring each row's top-16 candidates given the previous draft token, then pick or sample one.
+std::vector<int32_t> DspineGpu::tail(uint32_t T, const Sampler *s) {
     const uint32_t H = (uint32_t)t.cfg.hidden, words = H / 8, groups = H / 64;
     const uint8_t *hw = t.lm_head.w->data, *hs = t.lm_head.sb->data;
     std::vector<int32_t> out;
@@ -252,6 +260,12 @@ std::vector<int32_t> DspineGpu::tail(uint32_t T) {
     std::vector<float> rn(H), m(kRank);
     int32_t prev = anchor;
     conf.clear();
+    q.clear();
+    const bool sample = s && s->params.temperature > 0;
+    const bool pen = s && (s->params.presence_penalty != 0 || s->params.repetition_penalty != 1);
+    std::unordered_set<int32_t> seen;
+    if (pen) seen.insert(s->seen.begin(), s->seen.end());
+    std::uniform_real_distribution<double> uni(0.0, 1.0);
     for (uint32_t i = 0; i + 1 < T; i++) {
         const float *tp = (const float *)top.cpu + (uint64_t)i * kGroups * kTopK * 2;
         c.clear();
@@ -266,12 +280,11 @@ std::vector<int32_t> DspineGpu::tail(uint32_t T) {
         std::sort(c.begin(), c.begin() + kTopK, [](const auto &a, const auto &b) { return a.second < b.second; });
         const uint32_t row = i + 1;
         const float *rr = (const float *)raw.cpu + (uint64_t)row * H, r_rms = ((const float *)rms.cpu)[row];
-        const float *q = (const float *)pk.cpu + (uint64_t)row * 3 * kRank;
+        const float *gq = (const float *)pk.cpu + (uint64_t)row * 3 * kRank;
         for (uint32_t h = 0; h < H; h++) rn[h] = rr[h] * norm_w[h];
         const uint8_t *sv = tsv->data + (uint64_t)prev * 2 * kRank * 2;
-        for (uint32_t r = 0; r < kRank; r++) m[r] = bf16f(sv + (kRank + r) * 2) / (1.0f + std::exp(-(q[r] + bf16f(sv + r * 2) + gate_b[r])));
-        float best = -INFINITY, pick_logit = 0;
-        int32_t pick = -1;
+        for (uint32_t r = 0; r < kRank; r++) m[r] = bf16f(sv + (kRank + r) * 2) / (1.0f + std::exp(-(gq[r] + bf16f(sv + r * 2) + gate_b[r])));
+        std::vector<Candidate> d(kTopK);
         for (uint32_t k = 0; k < kTopK; k++) {
             const uint32_t id = c[k].second;
             const uint32_t *wr = (const uint32_t *)hw + (uint64_t)id * words;
@@ -291,11 +304,23 @@ std::vector<int32_t> DspineGpu::tail(uint32_t T) {
                 base += sc * acc + bi * sum;
             }
             const uint8_t *tr = tg->data + (uint64_t)id * kRank * 2;
-            float s = 0;
-            for (uint32_t r = 0; r < kRank; r++) s += m[r] * bf16f(tr + r * 2);
-            const float score = base + r_rms * s;
-            if (score > best) best = score, pick = (int32_t)id, pick_logit = c[k].first;
+            float w = 0;
+            for (uint32_t r = 0; r < kRank; r++) w += m[r] * bf16f(tr + r * 2);
+            float score = base + r_rms * w;
+            if (pen && seen.count((int32_t)id)) {
+                if (s->params.repetition_penalty != 1) score = score > 0 ? score / s->params.repetition_penalty : score * s->params.repetition_penalty;
+                score -= s->params.presence_penalty;
+            }
+            d[k] = {(int32_t)id, score};
         }
+        std::sort(d.begin(), d.end(), [](const Candidate &a, const Candidate &b) { return a.p > b.p || (a.p == b.p && a.id < b.id); });
+        if (sample && s->params.top_k > 0 && s->params.top_k < (int)kTopK) d.resize((size_t)s->params.top_k);
+        d = sample ? s->finish(d) : std::vector<Candidate>{{d[0].id, 1.0f}};
+        const int32_t pick = sample ? s->pick(d, uni(rng)) : d[0].id;
+        q.push_back(std::move(d));
+        float pick_logit = 0;
+        for (uint32_t k = 0; k < kTopK; k++)
+            if ((int32_t)c[k].second == pick) pick_logit = c[k].first;
         const float *lp = (const float *)lse.cpu + (uint64_t)i * kGroups * 2;
         float M = -INFINITY, S = 0;
         for (uint32_t g = 0; g < kGroups; g++) {
@@ -305,6 +330,7 @@ std::vector<int32_t> DspineGpu::tail(uint32_t T) {
         }
         conf.push_back(std::exp(pick_logit - M) / S);
         out.push_back(pick);
+        if (pen) seen.insert(pick);
         prev = pick;
     }
     return out;
@@ -328,23 +354,51 @@ uint32_t DspineGpu::verify_len(uint32_t T) const {
     return nb;
 }
 
-int32_t DspineGpu::prefill(const int32_t *toks, uint32_t n) {
-    if (n == 0) MINF_FAIL("dspine: empty prompt");
-    ctx_len = 0;
-    if (n > 1) {
-        t.on_prefill_chunk = [this](uint32_t P, uint32_t rows) {
-            if (P != ctx_len) MINF_FAIL("dspine: prefill chunk at %u but the draft context has %u rows", P, ctx_len);
-            encode_append(rows);
-        };
-        t.prefill(toks, n - 1, nullptr);
-        t.on_prefill_chunk = nullptr;
-    }
-    anchor = t.verify(toks + n - 1, 1)[0];
+void DspineGpu::sync() {
+    if (t.pos == 0) ctx_len = 0;
+    if (ctx_len != t.pos) MINF_FAIL("dspine: draft context has %u rows but the target %u", ctx_len, t.pos);
+}
+
+void DspineGpu::prefill(const int32_t *toks, uint32_t n) {
+    sync();
+    if (n == 0) return;
+    t.on_prefill_chunk = [this](uint32_t P, uint32_t rows) {
+        if (P != ctx_len) MINF_FAIL("dspine: prefill chunk at %u but the draft context has %u rows", P, ctx_len);
+        encode_append(rows);
+    };
+    t.prefill(toks, n, nullptr);
+    t.on_prefill_chunk = nullptr;
+}
+
+int32_t DspineGpu::first(int32_t last, Sampler *s) {
+    sync();
+    if (s) rng.seed(s->params.seed ^ 0x9e3779b97f4a7c15ull);
+    anchor = s ? s->speculate(t.forward_batch(&last, 1), (size_t)t.cfg.vocab, {last}).back() : t.verify(&last, 1)[0];
     pending = 1;
     return anchor;
 }
 
-const std::vector<int32_t> &DspineGpu::step(uint32_t T) {
+void DspineGpu::snapshot(uint32_t n, std::vector<uint8_t> &out) const {
+    if (n != ctx_len) MINF_FAIL("dspine: snapshot of %u tokens but the draft context has %u", n, ctx_len);
+    const uint64_t row = (uint64_t)n * kHead * 2, stride = (uint64_t)cache_ctx * kHead * 2;
+    out.resize(kLayers * 2 * kKvHeads * row);
+    uint8_t *o = out.data();
+    for (const Layer &L : layers)
+        for (const GpuBuf *b : {&L.kc, &L.vc})
+            for (uint32_t h = 0; h < kKvHeads; h++) memcpy(o, (const uint8_t *)b->cpu + h * stride, row), o += row;
+}
+
+void DspineGpu::restore(const std::vector<uint8_t> &s, uint32_t n) {
+    const uint64_t row = (uint64_t)n * kHead * 2, stride = (uint64_t)cache_ctx * kHead * 2;
+    if (n > t.max_ctx || s.size() != kLayers * 2 * kKvHeads * row) MINF_FAIL("dspine: saved draft state does not hold %u tokens", n);
+    const uint8_t *o = s.data();
+    for (Layer &L : layers)
+        for (GpuBuf *b : {&L.kc, &L.vc})
+            for (uint32_t h = 0; h < kKvHeads; h++) memcpy((uint8_t *)b->cpu + h * stride, o, row), o += row;
+    ctx_len = n;
+}
+
+const std::vector<int32_t> &DspineGpu::step(uint32_t T, Sampler *s) {
     if (T < 2 || T > max_block || T > t.max_batch()) MINF_FAIL("dspine: block %u outside 2..%u", T, std::min(max_block, t.max_batch()));
     t.gpu.begin();
     t.encode_rollback(pending - 1);
@@ -352,13 +406,20 @@ const std::vector<int32_t> &DspineGpu::step(uint32_t T) {
     encode_draft(T);
     t.gpu.end_and_wait();
     std::vector<int32_t> in{anchor};
-    for (int32_t d : tail(T)) in.push_back(d);
+    for (int32_t d : tail(T, s)) in.push_back(d);
     const uint32_t nb = verify_len(T);
-    const std::vector<int32_t> &out = t.verify(in.data(), nb);
-    uint32_t a = 0;
-    while (a + 1 < nb && in[a + 1] == out[a]) a++;
-    emitted.assign(in.begin() + 1, in.begin() + 1 + a);
-    emitted.push_back(out[a]);
+    in.resize(nb);
+    if (s) {
+        const std::vector<std::vector<Candidate>> qn(q.begin(), q.begin() + nb - 1);
+        emitted = s->speculate(t.forward_batch(in.data(), nb), (size_t)t.cfg.vocab, in, &qn);
+    } else {
+        const std::vector<int32_t> &out = t.verify(in.data(), nb);
+        uint32_t a = 0;
+        while (a + 1 < nb && in[a + 1] == out[a]) a++;
+        emitted.assign(in.begin() + 1, in.begin() + 1 + a);
+        emitted.push_back(out[a]);
+    }
+    const uint32_t a = (uint32_t)emitted.size() - 1;
     pending = a + 1;
     anchor = emitted.back();
     rounds++;
