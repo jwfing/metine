@@ -59,11 +59,11 @@ IQ3_S decode runs at 16.0 tok/s (181 GB/s), versus 18.2 tok/s for llama.cpp on t
 
 ## Batched verify
 
-`QwenGpu::verify` runs nb ≤ 8 tokens in one forward pass and reads the weights once. The weight matrices use three kernels:
+`QwenGpu::verify` runs nb ≤ 16 tokens (≤ 8 without `matmul2d`) in one forward pass and reads the weights once. MTP drafts use at most 8. The weight matrices use three kernels:
 
 - **nb = 2: fp32 batched GEMV** (`gemv_batch.metal`, `gemv_q4b2_*`). Same access pattern as the single-token GEMV: each lane reads 16 bytes (32 weights) of a row per step and decodes them once for both tokens.
 - **nb = 3–5: half2 batched GEMV** (`verify.metal`, `gemv_h4b{NB}_*`). `half_rows` converts the inputs to half (after RMSNorm when the matrix has one) in the order that matches the nibble decode. Each 4-bit pair is decoded with the `0x6400` exponent trick and dequantized with one half2 FMA, then multiplied by every token's inputs in half2; 8 products are summed in half and the rest in fp32. fp32 batched GEMV is compute bound from nb = 3 (each weight costs a decode plus nb FMAs); half2 halves the instruction count, and the dequantized weights are small, so the half products do not overflow. It needs no `matmul2d`.
-- **nb = 6–8: half weights in threadgroup memory + `matmul2d`** (`verify_h4`). 32 rows per threadgroup, K in steps of 64: each thread decodes two 4-bit weights per half2 operation, applies scale and bias, and writes them into double-buffered threadgroup memory; `matmul2d` (16 × 32 × 64) accumulates across the whole K. Without `matmul2d` these sizes use the older fp32 batched GEMV.
+- **nb = 6–16: half weights in threadgroup memory + `matmul2d`** (`verify_h4`). 32 rows per threadgroup, K in steps of 64: each thread decodes two 4-bit weights per half2 operation, applies scale and bias, and writes them into double-buffered threadgroup memory; `matmul2d` (16 × 32 × 64) accumulates across the whole K. Without `matmul2d` these sizes use the older fp32 batched GEMV.
 
 DeltaNet runs the nb tokens sequentially inside `deltanet_fused` with the state in registers. Attention reads the KV cache once for the whole batch: `attn_prep` writes q grouped by kv head, so the 6 q heads of a kv head times nb tokens form one matrix of at most 48 rows. `attn_partial_mm` gives each threadgroup one kv head, one 256-position chunk and one block of 16 of those rows, computes QKᵀ and PV with `matmul2d` (16 × 64 blocks, causal mask per token), and writes the same partials as `attn_partial`; `attn_combine` merges them per token. Without `matmul2d`, `attn_partial` covers the whole batch in one dispatch. Argmax uses the single-token kernels, one dispatch per token.
 
@@ -71,11 +71,13 @@ Decode attention (`attn_partial`) reads 8 consecutive positions per SIMD group s
 
 Cost per forward (`build/verify_bench models/qwen3.8-27b-mtw 64 4096 32768`, best of 12, ms):
 
-| Position | nb = 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 |
-|---|---|---|---|---|---|---|---|---|
-| 64 | 56 | 60 | 59 | 61 | 68 | 88 | 90 | 91 |
-| 4096 | 57 | 61 | 60 | 63 | 69 | 90 | 91 | 92 |
-| 32768 | 66 | 70 | 71 | 74 | 80 | 104 | 106 | 107 |
+| Position | nb = 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 10 | 12 | 14 | 16 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 64 | 56 | 59 | 59 | 62 | 68 | 88 | 89 | 90 | 92 | 94 | 97 | 100 |
+| 4096 | 58 | 61 | 61 | 63 | 70 | 90 | 91 | 92 | 94 | 97 | 101 | 103 |
+| 32768 | 66 | 70 | 71 | 74 | 80 | 104 | 106 | 107 | 114 | 120 | 127 | 131 |
+
+From 8 to 16 tokens each extra token costs about 1.2 ms at position 64 and 3 ms at 32768: the GEMVs already use 16-row `matmul2d` tiles, so only DeltaNet steps and attention grow.
 
 Before these kernels the same table read 56 / 65 / 79 / 86 / 87 / 88 / 89 / 91 at position 64 and 73 / 99 / … / 233 at position 32768 (one attention dispatch per token).
 
@@ -197,7 +199,7 @@ Because of int8 prefill, greedy output after a prompt can diverge from an fp32 t
 - Token-by-token decode (17.3–17.8 tok/s) is about 3–6% slower than MLX (18.4 tok/s). The remaining gap is dependency barriers and DeltaNet state traffic.
 - IQ3_S decode is about 12% slower than llama.cpp on the same file, and IQ3_S has no batched prefill (about 16 tok/s prompt processing).
 - Prefill GEMM reaches 62% of the int8 × int4 `matmul2d` peak. The per-group MLX scales and biases force a readout every 64 elements of K.
-- Batched verify is limited to 8 tokens (draft limit 7).
+- Batched verify is limited to 16 tokens (8 without `matmul2d`); MTP drafts are limited to 7.
 - The DFlash block-diffusion draft model is not implemented; MTP is the only Qwen draft.
 - Prompt cache reuse needs an exact token prefix. With 4 new tokens the first token takes about 0.2 s, and dozens of new tokens about 0.28 s.
 - No vision input and no concurrent requests.

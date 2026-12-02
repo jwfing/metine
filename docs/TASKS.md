@@ -153,6 +153,12 @@ Status: `[ ]` open, `[x]` done, `[!]` tried and not adopted or not achieved (rea
 
 - [x] T14.1 Relocatable build: `minf.metallib` is loaded next to the executable; host code targets `-mcpu=apple-m1` and macOS 26; `scripts/release.sh` packages `minf-macos-arm64.tar.gz` for GitHub releases.
 
+## M15 DSpine drafts for Qwen
+
+- [x] T15.1 Batched verify up to 16 tokens on the `matmul2d` path (nb = 16 at position 64: 100 ms vs 90 ms for nb = 8).
+- [ ] T15.2 `DspineGpu`: convert the DSpine draft to mtw, export target hidden states from layers 1/16/31/46/61, draft forward, code bridge and refinement tail.
+- [ ] T15.3 Adaptive DSpine block size in the cost model; greedy and sampled output tests against `dspine_mlx`.
+
 ## Later
 
 - Vision input.

@@ -15,7 +15,7 @@ const uint32_t kChunk = 256;
 const uint32_t kTopGroups = 128;
 const uint32_t kTopMax = 32;
 const uint32_t kMaxSteps = 256;
-const uint32_t kMaxBatch = 8, kHalfGemvMax = 5;
+const uint32_t kMaxBatch = 8, kHalfGemvMax = 5, kMaxVerify = 16;
 const float kDraftExtend = 0.7f, kDraftMs = 3.45f;
 // Attention cost per 1024 context tokens: one decode token, one batched verify (matmul2d path), one MTP draft step.
 const float kAttnMsPerK = 0.31f, kVerifyAttnMsPerK = 0.5f, kMtpAttnMsPerK = 0.02f;
@@ -187,7 +187,7 @@ QwenGpu::QwenGpu(const std::string &dir, uint32_t max_ctx_)
     }
     gpu.map_weights(wf, UINT64_MAX);
     const uint64_t H = (uint64_t)c.hidden;
-    const uint64_t B = kMaxBatch;
+    const uint64_t B = kMaxVerify;
     x = gpu.alloc_buffer(B * H * 4);
     proj = gpu.alloc_buffer(B * max_proj * 4);
     lin_y = gpu.alloc_buffer(B * c.lin_v_heads * c.lin_v_dim * 4);
@@ -592,8 +592,10 @@ void QwenGpu::fill_uniforms() {
     for (uint32_t i = 0; i < kMaxSteps; i++) f[i] = u(draft_rng);
 }
 
+uint32_t QwenGpu::max_batch() const { return tensor ? kMaxVerify : kMaxBatch; }
+
 void QwenGpu::encode_batch(const int32_t *toks, uint32_t nb) {
-    if (nb == 0 || nb > kMaxBatch) MINF_FAIL("qwen gpu: batch of %u tokens outside 1..%u", nb, kMaxBatch);
+    if (nb == 0 || nb > max_batch()) MINF_FAIL("qwen gpu: batch of %u tokens outside 1..%u", nb, max_batch());
     if (pos + nb > max_ctx) MINF_FAIL("qwen gpu: context full (%u tokens)", max_ctx);
     for (uint32_t b = 0; b < nb; b++) {
         if (toks[b] < 0 || toks[b] >= cfg.vocab) MINF_FAIL("qwen gpu: token %d out of range", toks[b]);

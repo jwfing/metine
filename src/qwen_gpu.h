@@ -51,6 +51,7 @@ struct QwenGpu {
     const std::vector<Candidate> &forward_top(int32_t token, uint32_t k, float presence, float repetition);
     const std::vector<int32_t> &greedy(int32_t token, uint32_t n, float presence, float repetition);
     const std::vector<int32_t> &greedy_draft(int32_t token, uint32_t k);
+    uint32_t max_batch() const;
     const float *forward_batch(const int32_t *toks, uint32_t nb);
     const std::vector<int32_t> &verify(const int32_t *toks, uint32_t nb);
     struct SpecResult {

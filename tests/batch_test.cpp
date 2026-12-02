@@ -11,7 +11,7 @@ int main(int argc, char **argv) {
     QwenGpu m(argv[1], 512);
     const size_t V = (size_t)m.cfg.vocab;
     std::vector<int32_t> seq;
-    for (int i = 0; i < 270; i++) seq.push_back(1000 + (i * 7919) % 50000);
+    for (int i = 0; i < 280; i++) seq.push_back(1000 + (i * 7919) % 50000);
     std::vector<std::vector<float>> ref;
     for (int i = 0; i < 40; i++) {
         const float *l = m.forward(seq[i]);
@@ -25,11 +25,11 @@ int main(int argc, char **argv) {
         m.snapshot(std::vector<int32_t>(seq.begin(), seq.begin() + (long)start), false);
         const std::vector<uint8_t> state = m.snap;
         std::vector<std::vector<float>> sref(start);
-        for (size_t i = start; i < start + 11; i++) {
+        for (size_t i = start; i < start + m.max_batch() + 3; i++) {
             const float *l = m.forward(seq[i]);
             sref.emplace_back(l, l + V);
         }
-        for (uint32_t nb : {2u, 3u, 4u, 5u, 6u, 7u, 8u}) {
+        for (uint32_t nb = 2; nb <= m.max_batch(); nb++) {
             for (int mode = 0; mode < 2; mode++) {
                 m.restore(state, seq, false, "batch_test");
                 double worst = 0, scale = 0;
